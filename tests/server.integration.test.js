@@ -527,9 +527,13 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, { affectedRows: 1 });
                 }
 
-                if (normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':m%')")) {
+                if (
+                    normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':m%')") ||
+                    normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')")
+                ) {
                     const targetUid = Number(params[0]);
-                    const seriesPrefix = `${String(params[1] || '')}:m`;
+                    const suffix = normalized.includes("':s%'") ? ':s' : ':m';
+                    const seriesPrefix = `${String(params[1] || '')}${suffix}`;
                     const excludeKey = normalized.includes('AND clave_unica <> ?') ? String(params[2] || '') : null;
                     let deleted = 0;
                     for (const [mapKey, val] of Array.from(reminderStatesMap.entries())) {
@@ -8342,6 +8346,317 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         assert.strictEqual(afterSingle[2].hora, '17:30');
         assert.strictEqual(afterSingle[3].actividad, 'Rutina Actualizada — Enfoque profundo');
         assert.strictEqual(afterSingle[3].hora, '17:30');
+    });
+
+    it('valida Pre-recordatorio, Pos-recordatorio, intervalo, computeAgendaReminderTimeline y disparo tolerante ntfy (+20s, retry 5xx, no-duplicación, OK/ack, completada y EN/ES)', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        assert.strictEqual(typeof srv.computeAgendaReminderTimeline, 'function');
+        assert.strictEqual(typeof srv.runReminderSchedulerTick, 'function');
+        assert.strictEqual(typeof srv.zonedDateTimeToUtcMs, 'function');
+
+        // 1. Tests puros de computeAgendaReminderTimeline (Pre+Pos, solo Pre, solo Pos, aviso único y desactivado)
+        assert.deepStrictEqual(
+            srv.computeAgendaReminderTimeline({
+                enabled: true,
+                preEnabled: true,
+                preDurationMinutes: 15,
+                postEnabled: true,
+                postDurationMinutes: 20,
+                repeatIntervalMinutes: 5
+            }),
+            [-15, -10, -5, 0, 5, 10, 15, 20]
+        );
+        assert.deepStrictEqual(
+            srv.computeAgendaReminderTimeline({
+                enabled: true,
+                preEnabled: true,
+                preDurationMinutes: 20,
+                postEnabled: false,
+                postDurationMinutes: 30,
+                repeatIntervalMinutes: 10
+            }),
+            [-20, -10, 0]
+        );
+        assert.deepStrictEqual(
+            srv.computeAgendaReminderTimeline({
+                enabled: true,
+                preEnabled: false,
+                preDurationMinutes: 15,
+                postEnabled: true,
+                postDurationMinutes: 30,
+                repeatIntervalMinutes: 10
+            }),
+            [0, 10, 20, 30]
+        );
+        assert.deepStrictEqual(
+            srv.computeAgendaReminderTimeline({
+                enabled: false,
+                preEnabled: true,
+                preDurationMinutes: 15,
+                postEnabled: true,
+                postDurationMinutes: 30,
+                repeatIntervalMinutes: 5
+            }),
+            []
+        );
+        assert.deepStrictEqual(
+            srv.computeAgendaReminderTimeline({
+                enabled: true,
+                preEnabled: true,
+                preDurationMinutes: 15,
+                postEnabled: true,
+                postDurationMinutes: 25,
+                repeatIntervalMinutes: 0
+            }),
+            [-15, 0, 25]
+        );
+
+        // 2. Persistencia y validación de nuevos ajustes en PUT /api/settings y GET /api/settings
+        const badIntervalRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie },
+            body: { agendaRepeatIntervalMinutes: 95 }
+        });
+        assert.strictEqual(badIntervalRes.status, 400);
+
+        const badPreDurRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie },
+            body: { preReminderDurationMinutes: 0 }
+        });
+        assert.strictEqual(badPreDurRes.status, 400);
+
+        const badPostDurRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie },
+            body: { postReminderDurationMinutes: 300 }
+        });
+        assert.strictEqual(badPostDurRes.status, 400);
+
+        const saveNewCfgRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie },
+            body: {
+                uiLanguage: 'es',
+                timezone: 'America/Monterrey',
+                phoneNotificationsEnabled: true,
+                ntfyServerUrl: 'https://ntfy.sh',
+                ntfyTopic: 'hub_flavio_prepost_26',
+                ntfyPriority: 4,
+                publicBaseUrl: 'https://hub.example.com',
+                ntfyRemindersEnabled: true,
+                agendaRemindersEnabled: true,
+                agendaNotifyEvents: true,
+                agendaNotifyTasks: true,
+                agendaRepeatIntervalMinutes: 5,
+                preReminderEnabled: true,
+                preReminderDurationMinutes: 15,
+                postReminderEnabled: true,
+                postReminderDurationMinutes: 20,
+                moodRemindersEnabled: false,
+                sleepReminderEnabled: false,
+                commuteRemindersEnabled: false,
+                wordEodReminderEnabled: false,
+                englishReminderEnabled: false
+            }
+        });
+        assert.strictEqual(saveNewCfgRes.status, 200);
+
+        const getSavedCfgRes = await request({
+            port,
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie }
+        });
+        assert.strictEqual(getSavedCfgRes.status, 200);
+        const loadedCfg = JSON.parse(getSavedCfgRes.body).settings;
+        assert.strictEqual(loadedCfg.ntfyRemindersEnabled, true);
+        assert.strictEqual(loadedCfg.agendaRepeatIntervalMinutes, 5);
+        assert.strictEqual(loadedCfg.preReminderEnabled, true);
+        assert.strictEqual(loadedCfg.preReminderDurationMinutes, 15);
+        assert.strictEqual(loadedCfg.postReminderEnabled, true);
+        assert.strictEqual(loadedCfg.postReminderDurationMinutes, 20);
+        assert.ok(loadedCfg.ntfyStatus && loadedCfg.ntfyStatus.configured === true);
+
+        // 3. Ejecución real del scheduler con ventana tolerante (+20s después del minuto exacto), emojis/acentos en JSON, retry 5xx y parada en OK/completada
+        const backupAgenda = [...agendaInserts];
+        const backupStates = new Map(reminderStatesMap);
+        const originalFetch = globalThis.fetch;
+        const ntfyCalls = [];
+        let failNextWith503 = false;
+
+        globalThis.fetch = async (url, options) => {
+            if (String(url).startsWith('https://ntfy.sh')) {
+                ntfyCalls.push({ url, options });
+                if (failNextWith503) {
+                    failNextWith503 = false;
+                    return { ok: false, status: 503, text: async () => 'upstream temporary error' };
+                }
+                return { ok: true, status: 200, text: async () => '{"id":"ntfy_step_ok"}' };
+            }
+            return { ok: true, status: 200, text: async () => '{}' };
+        };
+
+        try {
+            agendaInserts.length = 0;
+            reminderStatesMap.clear();
+
+            const targetDate = '2026-11-25';
+            const createTask1 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'ntfy-step-task-1' },
+                body: {
+                    fecha: targetDate,
+                    bloque: 'manana',
+                    hora: '10:00',
+                    titulo: 'Revisión de tesis 🚀 con acentos áéíóú ñ',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'todo'
+                }
+            });
+            assert.strictEqual(createTask1.status, 201);
+            const task1Id = JSON.parse(createTask1.body).item.id;
+
+            // Tick a las 09:45:20 (+20 segundos desfasado del minuto exacto -15) + simular fallo 503 inicial para probar retry
+            failNextWith503 = true;
+            const tMinus15Plus20s = new Date(srv.zonedDateTimeToUtcMs(targetDate, '09:45', 'America/Monterrey', 20));
+            await srv.runReminderSchedulerTick({ nowDate: tMinus15Plus20s, bypassSlotCheck: true });
+
+            assert.strictEqual(ntfyCalls.length, 2, 'Debe reintentar 1 vez ante HTTP 503 y entregar la notificación');
+            const prePayload = JSON.parse(ntfyCalls[1].options.body);
+            assert.strictEqual(ntfyCalls[1].url, 'https://ntfy.sh/');
+            assert.strictEqual(ntfyCalls[1].options.headers['Content-Type'], 'application/json');
+            for (const [hKey, hVal] of Object.entries(ntfyCalls[1].options.headers)) {
+                for (let idx = 0; idx < String(hVal).length; idx++) {
+                    assert.ok(String(hVal).charCodeAt(idx) <= 127, `Header ${hKey} debe ser ASCII puro sin emojis crudos`);
+                }
+            }
+            assert.strictEqual(prePayload.topic, 'hub_flavio_prepost_26');
+            assert.ok(prePayload.message.startsWith('En 15 min: Revisión de tesis 🚀'), `Mensaje inesperado: ${prePayload.message}`);
+            assert.ok(Array.isArray(prePayload.actions) && prePayload.actions.some((a) => a.label === 'OK'));
+
+            // Segundo tick en el mismo paso (09:46:10) -> NO debe duplicar envío del paso -15
+            const tMinus14 = new Date(srv.zonedDateTimeToUtcMs(targetDate, '09:46', 'America/Monterrey', 10));
+            await srv.runReminderSchedulerTick({ nowDate: tMinus14, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 2, 'Nunca debe enviar dos veces el mismo paso (-15)');
+
+            // Tick en hora exacta +25s (10:00:25) -> dispara paso 0 (¡Es hora!)
+            const tZeroPlus25s = new Date(srv.zonedDateTimeToUtcMs(targetDate, '10:00', 'America/Monterrey', 25));
+            await srv.runReminderSchedulerTick({ nowDate: tZeroPlus25s, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 3);
+            const zeroPayload = JSON.parse(ntfyCalls[2].options.body);
+            assert.ok(zeroPayload.message.startsWith('¡Es hora! Revisión de tesis 🚀'), `Mensaje hora exacta inesperado: ${zeroPayload.message}`);
+
+            // Cambiar idioma a EN y evaluar en ventana Pos (+10 min y 20s -> 10:10:20)
+            const patchEn = await request({
+                port,
+                method: 'PATCH',
+                reqPath: '/api/settings/language',
+                headers: { Cookie: adminCookie },
+                body: { uiLanguage: 'en' }
+            });
+            assert.strictEqual(patchEn.status, 200);
+
+            const tPlus10Plus20s = new Date(srv.zonedDateTimeToUtcMs(targetDate, '10:10', 'America/Monterrey', 20));
+            await srv.runReminderSchedulerTick({ nowDate: tPlus10Plus20s, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 4);
+            const postEnPayload = JSON.parse(ntfyCalls[3].options.body);
+            assert.ok(postEnPayload.title.includes('[Personal Task]'), `Título EN inesperado: ${postEnPayload.title}`);
+            assert.ok(postEnPayload.message.startsWith('10 min overdue: Revisión de tesis 🚀'), `Mensaje pos EN inesperado: ${postEnPayload.message}`);
+
+            // Verificar endpoint de diagnóstico GET /api/reminders/ntfy-status
+            const ntfyDiagRes = await request({
+                port,
+                reqPath: '/api/reminders/ntfy-status',
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(ntfyDiagRes.status, 200);
+            const ntfyDiag = JSON.parse(ntfyDiagRes.body).ntfyStatus;
+            assert.strictEqual(ntfyDiag.configured, true);
+            assert.strictEqual(ntfyDiag.enabled, true);
+            assert.strictEqual(ntfyDiag.lastStatusCode, 200);
+            assert.strictEqual(ntfyDiag.lastError, null);
+            assert.ok(ntfyDiag.lastSuccessAt);
+
+            // Pulsar botón OK (ack) desde ntfy -> detiene inmediatamente futuros pasos (+15, +20)
+            const okActionObj = postEnPayload.actions.find((a) => a.label === 'OK');
+            assert.ok(okActionObj, 'Debe incluir acción OK firmada en ntfy');
+            const okUrl = new URL(okActionObj.url);
+            const ackHttpRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `${okUrl.pathname}${okUrl.search}`
+            });
+            assert.strictEqual(ackHttpRes.status, 200);
+            assert.strictEqual(JSON.parse(ackHttpRes.body).action, 'acknowledged');
+
+            const tPlus15 = new Date(srv.zonedDateTimeToUtcMs(targetDate, '10:15', 'America/Monterrey', 15));
+            await srv.runReminderSchedulerTick({ nowDate: tPlus15, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 4, 'Tras presionar OK no debe enviar ningún pos-recordatorio adicional');
+
+            // 4. Segunda tarea: verificar que marcar completada detiene los recordatorios y que al superar postDurationMinutes ya no notifica
+            const createTask2 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'ntfy-step-task-2' },
+                body: {
+                    fecha: targetDate,
+                    bloque: 'tarde',
+                    hora: '14:00',
+                    titulo: 'Entregar reporte final',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'todo'
+                }
+            });
+            assert.strictEqual(createTask2.status, 201);
+            const task2Id = JSON.parse(createTask2.body).item.id;
+
+            // Fuera de postDuration (14:25 > 14:00 + 20m) -> 0 envíos
+            const tPastPostWindow = new Date(srv.zonedDateTimeToUtcMs(targetDate, '14:25', 'America/Monterrey', 10));
+            await srv.runReminderSchedulerTick({ nowDate: tPastPostWindow, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 4, 'No debe enviar recordatorios después de eventStartMs + postDurationMs');
+
+            // Disparo en pre-ventana (13:55:10) -> envía 1 aviso, luego marcar completada -> detiene a las 14:00
+            const t2Pre = new Date(srv.zonedDateTimeToUtcMs(targetDate, '13:55', 'America/Monterrey', 10));
+            await srv.runReminderSchedulerTick({ nowDate: t2Pre, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 5);
+
+            const completeT2 = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${task2Id}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done' }
+            });
+            assert.strictEqual(completeT2.status, 200);
+
+            const t2Zero = new Date(srv.zonedDateTimeToUtcMs(targetDate, '14:00', 'America/Monterrey', 15));
+            await srv.runReminderSchedulerTick({ nowDate: t2Zero, bypassSlotCheck: true });
+            assert.strictEqual(ntfyCalls.length, 5, 'Al marcar la tarea como completada no debe volver a notificar');
+
+            // Verificar que el lock distribuido pdh_reminder_scheduler se liberó siempre en finally
+            assert.strictEqual(activeAdvisoryLocks.has('pdh_reminder_scheduler'), false);
+        } finally {
+            globalThis.fetch = originalFetch;
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+        }
     });
 
     it('aplica rate limit contra fuerza bruta en login y saturación DoS en endpoints API', async () => {

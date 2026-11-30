@@ -4376,6 +4376,199 @@ body.modal-scroll-locked {
     flex-wrap: wrap;
 }
 
+/* ==========================================
+   NTFY AGENDA PRE/POST TIMELINE & LIVE STATUS
+   ========================================== */
+.ntfy-agenda-timeline-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 4px;
+    padding: 13px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border-color, #334155);
+    background: rgba(15, 23, 42, 0.42);
+    box-sizing: border-box;
+    min-width: 0;
+}
+
+.ntfy-agenda-timeline-head strong {
+    display: block;
+    font-size: 0.92rem;
+    margin-bottom: 3px;
+}
+
+.ntfy-agenda-timeline-head .form-hint {
+    margin: 0;
+}
+
+.ntfy-interval-row {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+}
+
+.ntfy-interval-row > label {
+    font-size: 0.84rem;
+    font-weight: 600;
+    margin: 0;
+}
+
+.ntfy-interval-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.ntfy-interval-presets,
+.ntfy-mini-presets {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.ntfy-interval-controls input[type="number"] {
+    width: 96px;
+    min-width: 82px;
+    padding: 7px 10px;
+    box-sizing: border-box;
+}
+
+.ntfy-preset-chip.is-active {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: #3b82f6;
+    color: #93c5fd;
+    font-weight: 700;
+}
+
+.ntfy-prepost-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
+}
+
+.ntfy-prepost-card {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 11px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color, #334155);
+    background: rgba(30, 41, 59, 0.55);
+    min-width: 0;
+    box-sizing: border-box;
+    transition: opacity 0.16s ease;
+}
+
+.ntfy-prepost-card.is-disabled {
+    opacity: 0.58;
+}
+
+.ntfy-duration-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.ntfy-duration-row label {
+    font-size: 0.82rem;
+    font-weight: 600;
+    margin: 0;
+}
+
+.ntfy-duration-row input[type="number"] {
+    width: 92px;
+    min-width: 78px;
+    padding: 6px 10px;
+    box-sizing: border-box;
+}
+
+.ntfy-live-preview-box {
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px dashed rgba(56, 189, 248, 0.42);
+    background: rgba(14, 116, 144, 0.14);
+    color: #bae6fd;
+    font-size: 0.82rem;
+    line-height: 1.45;
+    word-break: break-word;
+}
+
+.ntfy-live-preview-box.is-muted {
+    border-color: rgba(148, 163, 184, 0.35);
+    background: rgba(30, 41, 59, 0.4);
+    color: #94a3b8;
+}
+
+.ntfy-test-status-row {
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.ntfy-delivery-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.3;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: rgba(30, 41, 59, 0.65);
+    color: #cbd5e1;
+    max-width: 100%;
+    word-break: break-word;
+}
+
+.ntfy-delivery-status-pill.is-ok {
+    border-color: rgba(16, 185, 129, 0.48);
+    background: rgba(16, 185, 129, 0.14);
+    color: #6ee7b7;
+}
+
+.ntfy-delivery-status-pill.is-ready {
+    border-color: rgba(59, 130, 246, 0.45);
+    background: rgba(59, 130, 246, 0.14);
+    color: #93c5fd;
+}
+
+.ntfy-delivery-status-pill.is-warn {
+    border-color: rgba(245, 158, 11, 0.48);
+    background: rgba(245, 158, 11, 0.14);
+    color: #fde68a;
+}
+
+.ntfy-delivery-status-pill.is-err {
+    border-color: rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.15);
+    color: #fca5a5;
+}
+
+@media (max-width: 640px) {
+    .ntfy-prepost-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .ntfy-test-status-row {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .ntfy-test-status-row .btn-view,
+    .ntfy-delivery-status-pill {
+        width: 100%;
+        justify-content: center;
+        box-sizing: border-box;
+    }
+}
+
 .settings-save-bar {
     display: flex;
     flex-direction: column;

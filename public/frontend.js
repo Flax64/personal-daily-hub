@@ -17227,14 +17227,22 @@ function renderReminderTray(data) {
             reminder.ackKey || ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
         );
         if (isCommuteAckCard) {
+            const isAgendaAck = String(reminder.type || '') === 'agenda';
             const ackBtn = document.createElement('button');
             ackBtn.type = 'button';
             ackBtn.className = 'reminder-btn done';
-            ackBtn.textContent = tUi('✓ OK (Got it)', '✓ OK (Enterado)');
-            ackBtn.title = tUi(
-                'Confirm and stop remaining commute alerts for this class/shift today',
-                'Confirmar enterado y detener los siguientes avisos de esta clase/turno hoy'
-            );
+            ackBtn.textContent = isAgendaAck
+                ? tUi('✓ OK', '✓ OK')
+                : tUi('✓ OK (Got it)', '✓ OK (Enterado)');
+            ackBtn.title = isAgendaAck
+                ? tUi(
+                    'Confirm and stop remaining pre/post reminders for this activity',
+                    'Confirmar enterado y detener los recordatorios restantes de esta actividad'
+                )
+                : tUi(
+                    'Confirm and stop remaining commute alerts for this class/shift today',
+                    'Confirmar enterado y detener los siguientes avisos de esta clase/turno hoy'
+                );
             ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
             actions.appendChild(ackBtn);
         }
@@ -17315,6 +17323,7 @@ function acknowledgeCommuteReminder(reminder, triggerBtn, cardEl = null) {
                     key: targetKey,
                     action: 'ack',
                     type: reminder.type,
+                    refId: reminder.refId || null,
                     title: reminder.title,
                     message: reminder.message || ''
                 }),
@@ -17656,6 +17665,235 @@ function setSettingsBanner(type, message) {
     banner.hidden = false;
 }
 
+let lastKnownNtfyStatus = null;
+
+function computeAgendaReminderTimelineClient({
+    enabled = true,
+    preEnabled = true,
+    preDurationMinutes = 15,
+    postEnabled = true,
+    postDurationMinutes = 30,
+    repeatIntervalMinutes = 5
+} = {}) {
+    if (!enabled || (!preEnabled && !postEnabled)) {
+        return [];
+    }
+    const rawInterval = Number(repeatIntervalMinutes);
+    const interval = Number.isFinite(rawInterval) && rawInterval >= 0
+        ? Math.min(60, Math.round(rawInterval))
+        : 5;
+    const preDur = Math.max(1, Math.min(240, Math.round(Number(preDurationMinutes) || 15)));
+    const postDur = Math.max(1, Math.min(240, Math.round(Number(postDurationMinutes) || 30)));
+
+    const steps = new Set();
+    if (preEnabled) {
+        if (interval > 0) {
+            for (let offset = -preDur; offset < 0; offset += interval) {
+                steps.add(offset);
+            }
+            steps.add(0);
+        } else {
+            steps.add(-preDur);
+            steps.add(0);
+        }
+    }
+    if (postEnabled) {
+        steps.add(0);
+        if (interval > 0) {
+            for (let offset = interval; offset <= postDur; offset += interval) {
+                steps.add(offset);
+            }
+            if (postDur > 0) steps.add(postDur);
+        } else {
+            steps.add(postDur);
+        }
+    }
+    return Array.from(steps).sort((a, b) => a - b);
+}
+
+function syncNtfyPresetChipsUI() {
+    const intervalVal = Number(document.getElementById('setAgendaRepeatIntervalMin')?.value ?? 5);
+    const preVal = Number(document.getElementById('setPreReminderDurationMin')?.value ?? 15);
+    const postVal = Number(document.getElementById('setPostReminderDurationMin')?.value ?? 30);
+    const masterEnabled = document.getElementById('setNtfyRemindersEnabled')
+        ? Boolean(document.getElementById('setNtfyRemindersEnabled').checked)
+        : true;
+    const preEnabled = document.getElementById('setPreReminderEnabled')
+        ? Boolean(document.getElementById('setPreReminderEnabled').checked)
+        : true;
+    const postEnabled = document.getElementById('setPostReminderEnabled')
+        ? Boolean(document.getElementById('setPostReminderEnabled').checked)
+        : true;
+
+    document.querySelectorAll('[data-interval-preset]').forEach((btn) => {
+        btn.classList.toggle('is-active', Number(btn.dataset.intervalPreset) === intervalVal);
+    });
+    document.querySelectorAll('[data-pre-preset]').forEach((btn) => {
+        btn.classList.toggle('is-active', preEnabled && Number(btn.dataset.prePreset) === preVal);
+    });
+    document.querySelectorAll('[data-post-preset]').forEach((btn) => {
+        btn.classList.toggle('is-active', postEnabled && Number(btn.dataset.postPreset) === postVal);
+    });
+
+    const preBox = document.getElementById('ntfyPreReminderBox');
+    const postBox = document.getElementById('ntfyPostReminderBox');
+    if (preBox) preBox.classList.toggle('is-disabled', !masterEnabled || !preEnabled);
+    if (postBox) postBox.classList.toggle('is-disabled', !masterEnabled || !postEnabled);
+
+    const preInput = document.getElementById('setPreReminderDurationMin');
+    const postInput = document.getElementById('setPostReminderDurationMin');
+    if (preInput) preInput.disabled = !masterEnabled || !preEnabled;
+    if (postInput) postInput.disabled = !masterEnabled || !postEnabled;
+}
+
+function renderAgendaReminderLivePreview() {
+    const previewEl = document.getElementById('agendaReminderLivePreview');
+    if (!previewEl) return;
+
+    syncNtfyPresetChipsUI();
+
+    const masterEnabled = document.getElementById('setNtfyRemindersEnabled')
+        ? Boolean(document.getElementById('setNtfyRemindersEnabled').checked)
+        : true;
+    const preEnabled = document.getElementById('setPreReminderEnabled')
+        ? Boolean(document.getElementById('setPreReminderEnabled').checked)
+        : true;
+    const postEnabled = document.getElementById('setPostReminderEnabled')
+        ? Boolean(document.getElementById('setPostReminderEnabled').checked)
+        : true;
+    const preDurationMinutes = Math.max(1, Math.min(240, Number(document.getElementById('setPreReminderDurationMin')?.value || 15)));
+    const postDurationMinutes = Math.max(1, Math.min(240, Number(document.getElementById('setPostReminderDurationMin')?.value || 30)));
+    const rawInt = Number(document.getElementById('setAgendaRepeatIntervalMin')?.value ?? 5);
+    const repeatIntervalMinutes = Number.isFinite(rawInt) ? Math.max(0, Math.min(60, Math.round(rawInt))) : 5;
+
+    const offsets = computeAgendaReminderTimelineClient({
+        enabled: masterEnabled,
+        preEnabled,
+        preDurationMinutes,
+        postEnabled,
+        postDurationMinutes,
+        repeatIntervalMinutes
+    });
+
+    if (!masterEnabled) {
+        previewEl.classList.add('is-muted');
+        previewEl.textContent = tUi(
+            '⏸️ Automatic Agenda push reminders on ntfy are disabled.',
+            '⏸️ Recordatorios automáticos de Agenda en ntfy desactivados.'
+        );
+        return;
+    }
+
+    if (offsets.length === 0) {
+        previewEl.classList.add('is-muted');
+        previewEl.textContent = tUi(
+            '⏸️ Enable Pre-reminder or Post-reminder above to schedule ntfy alerts.',
+            '⏸️ Activa Pre-recordatorio o Pos-recordatorio arriba para programar avisos.'
+        );
+        return;
+    }
+
+    previewEl.classList.remove('is-muted');
+    const baseBaseMin = 10 * 60; // 10:00 example anchor
+    const formatSampleTime = (offsetMin) => {
+        const total = ((baseBaseMin + offsetMin) % 1440 + 1440) % 1440;
+        const hh = String(Math.floor(total / 60)).padStart(2, '0');
+        const mm = String(total % 60).padStart(2, '0');
+        return `${hh}:${mm}`;
+    };
+
+    const sampleTimes = offsets.length <= 14
+        ? offsets.map(formatSampleTime).join(', ')
+        : `${offsets.slice(0, 6).map(formatSampleTime).join(', ')} … ${offsets.slice(-4).map(formatSampleTime).join(', ')} (${offsets.length})`;
+
+    previewEl.textContent = tUi(
+        `⏱️ For a task at 10:00 → alerts at ${sampleTimes} until tapping OK`,
+        `⏱️ Para una tarea a las 10:00 → avisará a las ${sampleTimes} hasta presionar OK`
+    );
+}
+
+function renderNtfyDeliveryStatusUI(statusObj = null) {
+    if (statusObj && typeof statusObj === 'object') {
+        lastKnownNtfyStatus = statusObj;
+    }
+    const badge = document.getElementById('ntfyDeliveryStatusBadge');
+    if (!badge) return;
+
+    const st = lastKnownNtfyStatus || currentSettings?.ntfyStatus || null;
+    const phoneChecked = document.getElementById('setPhoneEnabled')
+        ? Boolean(document.getElementById('setPhoneEnabled').checked)
+        : Boolean(st?.enabled);
+    const typedTopic = String(document.getElementById('setNtfyTopic')?.value || '').trim();
+    const hasTopic = Boolean(typedTopic || st?.configured);
+
+    const fmtClock = (iso) => {
+        if (!iso) return '';
+        const dt = new Date(iso);
+        if (Number.isNaN(dt.getTime())) return '';
+        return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    };
+
+    if (!phoneChecked && !st?.enabled) {
+        badge.className = 'ntfy-delivery-status-pill is-idle';
+        badge.textContent = tUi(
+            '⚪ Phone notifications disabled',
+            '⚪ Notificaciones al celular desactivadas'
+        );
+        return;
+    }
+
+    if (!hasTopic) {
+        badge.className = 'ntfy-delivery-status-pill is-warn';
+        badge.textContent = tUi(
+            '⚠️ Error: Empty topic (enter or generate one)',
+            '⚠️ Error: Tópico vacío (ingresa o genera uno)'
+        );
+        return;
+    }
+
+    if (st && st.lastError) {
+        badge.className = 'ntfy-delivery-status-pill is-err';
+        const codePart = st.lastStatusCode ? `HTTP ${st.lastStatusCode} · ` : '';
+        badge.textContent = tUi(
+            `⚠️ Last delivery error: ${codePart}${st.lastError}`,
+            `⚠️ Error en último envío: ${codePart}${st.lastError}`
+        );
+        return;
+    }
+
+    if (st && st.lastSuccessAt) {
+        badge.className = 'ntfy-delivery-status-pill is-ok';
+        const clock = fmtClock(st.lastSuccessAt);
+        const topicHint = st.topicMasked ? ` (${st.topicMasked})` : '';
+        badge.textContent = tUi(
+            `✅ Last successful send: ${clock}${topicHint}`,
+            `✅ Último envío exitoso: ${clock}${topicHint}`
+        );
+        return;
+    }
+
+    badge.className = 'ntfy-delivery-status-pill is-ready';
+    const mask = st?.topicMasked ? ` (${st.topicMasked})` : '';
+    badge.textContent = tUi(
+        `🟢 Ready${mask} · Click Test to verify delivery`,
+        `🟢 Listo${mask} · Pulsa Enviar Prueba para verificar`
+    );
+}
+
+async function refreshNtfyDeliveryStatusFromServer() {
+    if (!currentUser || currentUser.rol !== 'admin') return;
+    try {
+        const res = await fetch('/api/reminders/ntfy-status', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.ntfyStatus) {
+            renderNtfyDeliveryStatusUI(data.ntfyStatus);
+        }
+    } catch (_) {
+        // Ignore transient status check errors
+    }
+}
+
 function populateSettingsForm(settings = {}) {
     const setCheck = (id, val) => {
         const el = document.getElementById(id);
@@ -17689,6 +17927,16 @@ function populateSettingsForm(settings = {}) {
     setCheck('setAgendaTasks', settings.agendaNotifyTasks !== false);
     setCheck('setAgendaNotifyPendingTasks', settings.agendaNotifyPendingTasks !== false);
     setVal('setAgendaLeadMin', settings.agendaLeadMinutes ?? 10);
+
+    setCheck('setNtfyRemindersEnabled', settings.ntfyRemindersEnabled !== false);
+    setVal('setAgendaRepeatIntervalMin', settings.agendaRepeatIntervalMinutes ?? 5);
+    setCheck('setPreReminderEnabled', settings.preReminderEnabled !== false);
+    setVal('setPreReminderDurationMin', settings.preReminderDurationMinutes ?? (settings.agendaLeadMinutes > 0 ? settings.agendaLeadMinutes : 15));
+    setCheck('setPostReminderEnabled', settings.postReminderEnabled !== false);
+    setVal('setPostReminderDurationMin', settings.postReminderDurationMinutes ?? 30);
+
+    renderAgendaReminderLivePreview();
+    renderNtfyDeliveryStatusUI(settings.ntfyStatus || null);
 
     const plannerCfg = settings.academicPlanner || {};
     const commuteEnabled = settings.commuteRemindersEnabled !== undefined
@@ -17827,6 +18075,19 @@ function collectSettingsFormPayload() {
         agendaNotifyTasks: Boolean(document.getElementById('setAgendaTasks')?.checked),
         agendaNotifyPendingTasks: Boolean(document.getElementById('setAgendaNotifyPendingTasks')?.checked),
         agendaLeadMinutes: Number(document.getElementById('setAgendaLeadMin')?.value ?? 10),
+
+        ntfyRemindersEnabled: document.getElementById('setNtfyRemindersEnabled')
+            ? Boolean(document.getElementById('setNtfyRemindersEnabled').checked)
+            : true,
+        agendaRepeatIntervalMinutes: Math.max(0, Math.min(60, Math.round(Number(document.getElementById('setAgendaRepeatIntervalMin')?.value ?? 5) || 0))),
+        preReminderEnabled: document.getElementById('setPreReminderEnabled')
+            ? Boolean(document.getElementById('setPreReminderEnabled').checked)
+            : true,
+        preReminderDurationMinutes: Math.max(1, Math.min(240, Math.round(Number(document.getElementById('setPreReminderDurationMin')?.value ?? 15) || 15))),
+        postReminderEnabled: document.getElementById('setPostReminderEnabled')
+            ? Boolean(document.getElementById('setPostReminderEnabled').checked)
+            : true,
+        postReminderDurationMinutes: Math.max(1, Math.min(240, Math.round(Number(document.getElementById('setPostReminderDurationMin')?.value ?? 30) || 30))),
 
         commuteRemindersEnabled: Boolean(document.getElementById('setCommuteRemindersEnabled')?.checked),
         commuteExtraBufferMinutes: Number(document.getElementById('setCommuteExtraBufferMin')?.value ?? 30),
@@ -17969,6 +18230,96 @@ function initSettingsHandlers() {
     const btnClearE2ee = document.getElementById('btnClearE2eeKey');
     const btnSaveSettings = document.getElementById('btnSaveSettings');
 
+    const ntfyLiveInputIds = [
+        'setNtfyRemindersEnabled',
+        'setAgendaRepeatIntervalMin',
+        'setPreReminderEnabled',
+        'setPreReminderDurationMin',
+        'setPostReminderEnabled',
+        'setPostReminderDurationMin'
+    ];
+    ntfyLiveInputIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('input', renderAgendaReminderLivePreview);
+        el.addEventListener('change', () => {
+            if (id === 'setPreReminderDurationMin') {
+                const leadSel = document.getElementById('setAgendaLeadMin');
+                const valStr = String(el.value || '');
+                if (leadSel && Array.from(leadSel.options).some((o) => o.value === valStr)) {
+                    leadSel.value = valStr;
+                }
+            }
+            renderAgendaReminderLivePreview();
+        });
+    });
+
+    const leadMinSelect = document.getElementById('setAgendaLeadMin');
+    if (leadMinSelect) {
+        leadMinSelect.addEventListener('change', () => {
+            const leadNum = Number(leadMinSelect.value);
+            const preCheck = document.getElementById('setPreReminderEnabled');
+            const preInput = document.getElementById('setPreReminderDurationMin');
+            if (leadNum === 0 && preCheck) {
+                preCheck.checked = false;
+            } else if (leadNum > 0) {
+                if (preCheck) preCheck.checked = true;
+                if (preInput) preInput.value = String(leadNum);
+            }
+            renderAgendaReminderLivePreview();
+        });
+    }
+
+    document.querySelectorAll('[data-interval-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const inp = document.getElementById('setAgendaRepeatIntervalMin');
+            if (inp) {
+                inp.value = String(btn.dataset.intervalPreset || '5');
+                renderAgendaReminderLivePreview();
+            }
+        });
+    });
+    document.querySelectorAll('[data-pre-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const chk = document.getElementById('setPreReminderEnabled');
+            const inp = document.getElementById('setPreReminderDurationMin');
+            const leadSel = document.getElementById('setAgendaLeadMin');
+            if (chk) chk.checked = true;
+            if (inp) inp.value = String(btn.dataset.prePreset || '15');
+            if (leadSel && Array.from(leadSel.options).some((o) => o.value === String(btn.dataset.prePreset))) {
+                leadSel.value = String(btn.dataset.prePreset);
+            }
+            renderAgendaReminderLivePreview();
+        });
+    });
+    document.querySelectorAll('[data-post-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const chk = document.getElementById('setPostReminderEnabled');
+            const inp = document.getElementById('setPostReminderDurationMin');
+            if (chk) chk.checked = true;
+            if (inp) inp.value = String(btn.dataset.postPreset || '30');
+            renderAgendaReminderLivePreview();
+        });
+    });
+
+    ['setPhoneEnabled', 'setNtfyTopic'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', () => renderNtfyDeliveryStatusUI());
+            el.addEventListener('change', () => renderNtfyDeliveryStatusUI());
+        }
+    });
+
+    if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
+        window.DailyHubI18n.onChange(() => {
+            renderAgendaReminderLivePreview();
+            renderNtfyDeliveryStatusUI();
+        });
+    }
+
+    renderAgendaReminderLivePreview();
+    renderNtfyDeliveryStatusUI();
+
     if (btnGenTopic) {
         btnGenTopic.addEventListener('click', () => {
             const input = document.getElementById('setNtfyTopic');
@@ -18068,9 +18419,15 @@ function initSettingsHandlers() {
                         },
                         parseJson: true
                     });
+                    if (resData && resData.ntfyStatus) {
+                        renderNtfyDeliveryStatusUI(resData.ntfyStatus);
+                    } else {
+                        await refreshNtfyDeliveryStatusFromServer();
+                    }
                     setSettingsBanner('ok', resData.message || 'Test push notification sent to your phone!');
                     showToast('ok', 'Test notification sent to your phone!');
                 } catch (err) {
+                    await refreshNtfyDeliveryStatusFromServer();
                     const errMsg = 'Failed to send test push: ' + err.message;
                     setSettingsBanner('err', errMsg);
                     showToast('err', errMsg);

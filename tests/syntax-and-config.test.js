@@ -2999,3 +2999,80 @@ describe('Agenda V6: Modal y Alcance al Editar Actividades Repetitivas (Google C
         assert.ok(frontendJs.includes('payload.scope = editScope'));
     });
 });
+
+describe('Ntfy Reliable Delivery + Pre/Post Agenda Reminder Controls (#view-settings)', () => {
+    it('incluye controles de Pre/Pos-recordatorio, intervalo, vista previa en vivo, estado ntfy, CSS responsivo e i18n EN/ES', () => {
+        const indexHtml = readText('public/index.html');
+        const styleCss = readText('public/style.css');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverJs = readText('server.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        for (const requiredId of [
+            'id="ntfyAgendaTimelineSection"',
+            'id="setNtfyRemindersEnabled"',
+            'id="setAgendaRepeatIntervalMin"',
+            'id="ntfyPreReminderBox"',
+            'id="setPreReminderEnabled"',
+            'id="setPreReminderDurationMin"',
+            'id="ntfyPostReminderBox"',
+            'id="setPostReminderEnabled"',
+            'id="setPostReminderDurationMin"',
+            'id="agendaReminderLivePreview"',
+            'id="ntfyDeliveryStatusBadge"'
+        ]) {
+            assert.ok(indexHtml.includes(requiredId), `public/index.html debe contener ${requiredId}`);
+        }
+
+        assert.ok(styleCss.includes('.ntfy-prepost-grid'));
+        assert.ok(styleCss.includes('.ntfy-live-preview-box'));
+        assert.ok(styleCss.includes('.ntfy-delivery-status-pill'));
+        assert.match(styleCss, /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?\.ntfy-prepost-grid\s*\{[\s\S]*?grid-template-columns:\s*1fr;/);
+
+        for (const fnName of [
+            'function computeAgendaReminderTimelineClient(',
+            'function renderAgendaReminderLivePreview(',
+            'function renderNtfyDeliveryStatusUI(',
+            'function refreshNtfyDeliveryStatusFromServer('
+        ]) {
+            assert.ok(frontendJs.includes(fnName), `public/frontend.js debe definir ${fnName}`);
+        }
+        assert.ok(serverJs.includes('function computeAgendaReminderTimeline('));
+        assert.ok(serverJs.includes("app.get('/api/reminders/ntfy-status'"));
+
+        assert.equal(
+            serverI18n.tServer('es', 'agenda.step_pre_message', { minutes: 10, activity: 'Clase' }),
+            'En 10 min: Clase'
+        );
+        assert.equal(
+            serverI18n.tServer('en', 'agenda.step_pre_message', { minutes: 10, activity: 'Clase' }),
+            'In 10 min: Clase'
+        );
+        assert.equal(
+            serverI18n.tServer('es', 'agenda.step_now_message', { activity: 'Clase' }),
+            '¡Es hora! Clase'
+        );
+        assert.equal(
+            serverI18n.tServer('en', 'agenda.step_now_message', { activity: 'Clase' }),
+            'Starting now: Clase'
+        );
+        assert.equal(
+            serverI18n.tServer('es', 'agenda.step_post_message', { minutes: 10, activity: 'Clase' }),
+            'Hace 10 min (pendiente): Clase'
+        );
+        assert.equal(
+            serverI18n.tServer('en', 'agenda.step_post_message', { minutes: 10, activity: 'Clase' }),
+            '10 min overdue: Clase'
+        );
+
+        for (const expectedI18n of [
+            "['Enable automatic Agenda reminders on ntfy', 'Activar recordatorios automáticos de Agenda en ntfy']",
+            "['Repeat interval between reminders (min):', 'Intervalo entre cada recordatorio (min):']",
+            "['Enable pre-reminder (before event/task)', 'Activar pre-recordatorio (antes del evento/tarea)']",
+            "['Enable post-reminder (after event/task)', 'Activar pos-recordatorio (después del evento/tarea)']"
+        ]) {
+            assert.ok(i18nJs.includes(expectedI18n), `public/i18n.js debe incluir ${expectedI18n}`);
+        }
+    });
+});
