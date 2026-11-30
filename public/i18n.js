@@ -970,6 +970,31 @@
         ['Also show desktop browser notifications', 'Mostrar también notificaciones en el navegador de PC'],
         ["(Optional — off by default since PC alerts aren't needed)", '(Opcional — desactivado por defecto si usas alertas en celular)'],
         ['🔔 Send Test to Phone', '🔔 Enviar Prueba al Celular'],
+        ['⏰ Agenda Pre-Reminder, Post-Reminder & Repeat Interval', '⏰ Pre-recordatorio, Pos-recordatorio e Intervalo de Agenda'],
+        ['Choose whether ntfy sends Agenda alerts, how often they repeat, and how long before and after each event/task they keep notifying until you tap OK or mark it Done.', 'Elige si ntfy envía recordatorios de Agenda, cada cuántos minutos se repiten y durante cuánto tiempo antes y después de cada evento/tarea siguen avisando hasta presionar OK o marcarla como completada.'],
+        ['Enable automatic Agenda reminders on ntfy', 'Activar recordatorios automáticos de Agenda en ntfy'],
+        ['Repeat interval between reminders (min):', 'Intervalo entre cada recordatorio (min):'],
+        ['Quick interval presets', 'Opciones rápidas de intervalo'],
+        ['Repeat interval between reminders in minutes', 'Intervalo entre cada recordatorio en minutos'],
+        ['5 min', '5 min'],
+        ['10 min', '10 min'],
+        ['15 min', '15 min'],
+        ['30 min', '30 min'],
+        ['Single alert', 'Aviso único'],
+        ['Enable pre-reminder (before event/task)', 'Activar pre-recordatorio (antes del evento/tarea)'],
+        ['Duration before (min):', 'Duración antes (min):'],
+        ['Pre-reminder duration in minutes', 'Duración del pre-recordatorio en minutos'],
+        ['Enable post-reminder (after event/task)', 'Activar pos-recordatorio (después del evento/tarea)'],
+        ['Duration after (min):', 'Duración después (min):'],
+        ['Post-reminder duration in minutes', 'Duración del pos-recordatorio en minutos'],
+        ['15m', '15m'],
+        ['30m', '30m'],
+        ['60m', '60m'],
+        ['Agenda repeat interval must be an integer between 0 and 60 minutes.', 'El intervalo entre recordatorios de Agenda debe ser un entero entre 0 y 60 minutos.'],
+        ['Pre-reminder duration must be an integer between 1 and 240 minutes.', 'La duración del pre-recordatorio debe ser un entero entre 1 y 240 minutos.'],
+        ['Post-reminder duration must be an integer between 1 and 240 minutes.', 'La duración del pos-recordatorio debe ser un entero entre 1 y 240 minutos.'],
+        ['In-progress reminder interval must be an integer between 5 and 240 minutes.', 'El intervalo de seguimiento en progreso debe ser un entero entre 5 y 240 minutos.'],
+        ['Got it (OK). Reminders stopped for this activity.', 'Entendido (OK). Recordatorios detenidos para esta actividad.'],
         ['🔔 Reminder Schedule & Rules', '🔔 Horarios y Reglas de Recordatorios'],
         ["Notifies automatically at Morning (09:00), Noon (13:00), Afternoon (17:00), and Night (22:00) only if you haven't logged that block yet.", 'Notifica automáticamente en Mañana (09:00), Mediodía (13:00), Tarde (17:00) y Noche (22:00) solo si aún no registras ese bloque.'],
         ['Also notify if an earlier Mood block today is still pending', 'Notificar también si un bloque anterior de Ánimo de hoy sigue pendiente'],
@@ -2677,6 +2702,16 @@
         }
         if ((m = trim.match(/^⏳\s*(?:1 hour in progress|Llevas 1 hora en progreso):\s*(.+)$/i))) {
             return pick('⏳ 1 hour in progress: ', '⏳ Llevas 1 hora en progreso: ') + m[1];
+        }
+        if ((m = trim.match(/^(?:In|En)\s+(\d+)\s*min:\s*(.+)$/i))) {
+            return pick('In ' + m[1] + ' min: ', 'En ' + m[1] + ' min: ') + m[2];
+        }
+        if ((m = trim.match(/^(?:Starting now:|¡Es hora!)\s*(.+)$/i))) {
+            return pick('Starting now: ', '¡Es hora! ') + m[1];
+        }
+        if ((m = trim.match(/^(\d+)\s*min overdue:\s*(.+)$/i))
+            || (m = trim.match(/^Hace\s+(\d+)\s*min\s*\(pendiente\):\s*(.+)$/i))) {
+            return pick(m[1] + ' min overdue: ', 'Hace ' + m[1] + ' min (pendiente): ') + m[2];
         }
         if ((m = trim.match(/^(?:Score|Aciertos):\s*(\d+)\s*\/\s*(\d+)$/i))) {
             return pick('Score: ', 'Aciertos: ') + m[1] + ' / ' + m[2];

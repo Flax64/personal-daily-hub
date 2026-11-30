@@ -2631,8 +2631,75 @@
                                 <span>Also show desktop browser notifications <small class="muted-text">(Optional — off by default since PC alerts aren't needed)</small></span>
                             </label>
 
-                            <div class="settings-inline-actions">
+                            <div class="ntfy-agenda-timeline-section" id="ntfyAgendaTimelineSection">
+                                <div class="ntfy-agenda-timeline-head">
+                                    <strong>⏰ Agenda Pre-Reminder, Post-Reminder &amp; Repeat Interval</strong>
+                                    <p class="form-hint">Choose whether ntfy sends Agenda alerts, how often they repeat, and how long before and after each event/task they keep notifying until you tap OK or mark it Done.</p>
+                                </div>
+
+                                <label class="switch-row">
+                                    <input type="checkbox" id="setNtfyRemindersEnabled" checked>
+                                    <span>Enable automatic Agenda reminders on ntfy</span>
+                                </label>
+
+                                <div class="ntfy-interval-row">
+                                    <label for="setAgendaRepeatIntervalMin">Repeat interval between reminders (min):</label>
+                                    <div class="ntfy-interval-controls">
+                                        <div class="ntfy-interval-presets" role="group" aria-label="Quick interval presets">
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip is-active" data-interval-preset="5">5 min</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-interval-preset="10">10 min</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-interval-preset="15">15 min</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-interval-preset="30">30 min</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-interval-preset="0">Single alert</button>
+                                        </div>
+                                        <input type="number" id="setAgendaRepeatIntervalMin" min="0" max="60" step="1" value="5" aria-label="Repeat interval between reminders in minutes">
+                                    </div>
+                                </div>
+
+                                <div class="ntfy-prepost-grid">
+                                    <div class="ntfy-prepost-card" id="ntfyPreReminderBox">
+                                        <label class="switch-row">
+                                            <input type="checkbox" id="setPreReminderEnabled" checked>
+                                            <span>Enable pre-reminder (before event/task)</span>
+                                        </label>
+                                        <div class="ntfy-duration-row">
+                                            <label for="setPreReminderDurationMin">Duration before (min):</label>
+                                            <input type="number" id="setPreReminderDurationMin" min="1" max="240" step="1" value="15" aria-label="Pre-reminder duration in minutes">
+                                        </div>
+                                        <div class="ntfy-mini-presets">
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-pre-preset="15">15m</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-pre-preset="30">30m</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-pre-preset="60">60m</button>
+                                        </div>
+                                    </div>
+
+                                    <div class="ntfy-prepost-card" id="ntfyPostReminderBox">
+                                        <label class="switch-row">
+                                            <input type="checkbox" id="setPostReminderEnabled" checked>
+                                            <span>Enable post-reminder (after event/task)</span>
+                                        </label>
+                                        <div class="ntfy-duration-row">
+                                            <label for="setPostReminderDurationMin">Duration after (min):</label>
+                                            <input type="number" id="setPostReminderDurationMin" min="1" max="240" step="1" value="30" aria-label="Post-reminder duration in minutes">
+                                        </div>
+                                        <div class="ntfy-mini-presets">
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-post-preset="15">15m</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-post-preset="30">30m</button>
+                                            <button type="button" class="agenda-chip-btn ntfy-preset-chip" data-post-preset="60">60m</button>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="ntfy-live-preview-box" id="agendaReminderLivePreview" data-no-i18n="true" aria-live="polite">
+                                    ⏱️ For a task at 10:00 → alerts at 09:45, 09:50, 09:55, 10:00, 10:05, 10:10, 10:15, 10:20, 10:25, 10:30 until tapping OK
+                                </div>
+                            </div>
+
+                            <div class="settings-inline-actions ntfy-test-status-row">
                                 <button type="button" class="btn-view" id="btnTestPhonePush">🔔 Send Test to Phone</button>
+                                <div class="ntfy-delivery-status-pill is-idle" id="ntfyDeliveryStatusBadge" data-no-i18n="true" aria-live="polite">
+                                    ⚪ Checking ntfy status...
+                                </div>
                             </div>
                         </section>
 

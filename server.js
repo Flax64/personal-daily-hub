@@ -6283,7 +6283,98 @@ function sanitizeAcademicPlanner(rawPlanner = {}, basePlanner = getDefaultAcadem
     return out;
 }
 
+function sanitizeTopicValue(rawTopic) {
+    return String(rawTopic || '')
+        .trim()
+        .replace(/\s+/g, '')
+        .replace(/^\/+|\/+$/g, '');
+}
+
+function maskNtfyTopic(topic) {
+    const clean = sanitizeTopicValue(topic);
+    if (!clean) return '';
+    if (clean.length <= 6) return `${clean.slice(0, 2)}••••`;
+    return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+const ntfyDiagnosticsByUser = new Map();
+
+function recordNtfyAttemptResult(userId, { statusCode = null, error = null, ok = false } = {}) {
+    const uid = Number(userId) || 1;
+    const prev = ntfyDiagnosticsByUser.get(uid) || {
+        lastAttemptAt: null,
+        lastSuccessAt: null,
+        lastStatusCode: null,
+        lastError: null
+    };
+    const nowIso = new Date().toISOString();
+    const updated = {
+        lastAttemptAt: nowIso,
+        lastSuccessAt: ok ? nowIso : prev.lastSuccessAt,
+        lastStatusCode: statusCode !== null && statusCode !== undefined ? Number(statusCode) : prev.lastStatusCode,
+        lastError: ok ? null : String(error || 'Unknown error').slice(0, 220)
+    };
+    ntfyDiagnosticsByUser.set(uid, updated);
+    return updated;
+}
+
+function resolveEffectiveNtfyConfig(settings = {}) {
+    const envTopic = sanitizeTopicValue(process.env.NTFY_TOPIC || '');
+    const envUrl = String(process.env.NTFY_URL || process.env.NTFY_SERVER_URL || '').trim();
+    const envToken = String(process.env.NTFY_TOKEN || '').trim().replace(/[\r\n\t]+/g, '');
+
+    const userTopic = sanitizeTopicValue(settings?.ntfyTopic || '');
+    const topic = userTopic || envTopic;
+
+    const rawServerUrl = String(settings?.ntfyServerUrl || '').trim() || envUrl || 'https://ntfy.sh';
+    const urlCheck = validatePushServerUrl(rawServerUrl);
+
+    const rawToken = String(settings?.ntfyToken || '').trim().replace(/[\r\n\t]+/g, '') || envToken;
+    const asciiToken = /^[\x21-\x7E]+$/.test(rawToken) ? rawToken : '';
+
+    const enabled = settings?.phoneNotificationsEnabled !== undefined
+        ? Boolean(settings.phoneNotificationsEnabled)
+        : Boolean(envTopic);
+
+    const priorityNum = Number(settings?.ntfyPriority);
+    const priority = Number.isInteger(priorityNum) && priorityNum >= 1 && priorityNum <= 5 ? priorityNum : 4;
+
+    return {
+        enabled,
+        ntfyRemindersEnabled: settings?.ntfyRemindersEnabled !== false,
+        topic,
+        serverUrl: urlCheck.url || 'https://ntfy.sh',
+        urlError: urlCheck.error || null,
+        token: asciiToken,
+        priority
+    };
+}
+
+function getNtfyDiagnosticsSnapshot(userId = 1, settings = {}) {
+    const uid = Number(userId) || 1;
+    const eff = resolveEffectiveNtfyConfig(settings);
+    const rec = ntfyDiagnosticsByUser.get(uid) || null;
+    const configProblem = eff.enabled && !eff.topic
+        ? 'Empty topic'
+        : (eff.urlError || null);
+    return {
+        configured: Boolean(eff.topic && !eff.urlError),
+        enabled: Boolean(eff.enabled),
+        ntfyRemindersEnabled: Boolean(eff.ntfyRemindersEnabled),
+        topicMasked: eff.topic ? maskNtfyTopic(eff.topic) : '',
+        serverUrl: eff.serverUrl,
+        hasAuthToken: Boolean(eff.token),
+        lastAttemptAt: rec ? rec.lastAttemptAt : null,
+        lastSuccessAt: rec ? rec.lastSuccessAt : null,
+        lastStatusCode: rec ? rec.lastStatusCode : null,
+        lastError: rec && rec.lastError ? rec.lastError : configProblem
+    };
+}
+
 function getDefaultUserSettings() {
+    const envNtfyTopic = sanitizeTopicValue(process.env.NTFY_TOPIC || '');
+    const envNtfyUrlRaw = String(process.env.NTFY_URL || process.env.NTFY_SERVER_URL || '').trim();
+    const envUrlCheck = envNtfyUrlRaw ? validatePushServerUrl(envNtfyUrlRaw) : null;
     return {
         uiLanguage: 'en',
         defaultAgendaCategory: 'all',
@@ -6292,10 +6383,11 @@ function getDefaultUserSettings() {
         timezone: process.env.TZ || 'America/Monterrey',
         publicBaseUrl: '',
         youtubePlatformMode: 'auto',
-        phoneNotificationsEnabled: false,
-        ntfyServerUrl: 'https://ntfy.sh',
-        ntfyTopic: '',
+        phoneNotificationsEnabled: Boolean(envNtfyTopic),
+        ntfyServerUrl: (envUrlCheck && envUrlCheck.url) ? envUrlCheck.url : 'https://ntfy.sh',
+        ntfyTopic: envNtfyTopic,
         ntfyPriority: 4,
+        ntfyRemindersEnabled: true,
         desktopNotificationsEnabled: false,
         moodRemindersEnabled: true,
         moodNotifyPending: true,
@@ -6309,6 +6401,13 @@ function getDefaultUserSettings() {
         agendaNotifyTasks: true,
         agendaNotifyPendingTasks: true,
         agendaLeadMinutes: 10,
+        agendaRepeatIntervalMinutes: 5,
+        preReminderEnabled: true,
+        preReminderDurationMinutes: 15,
+        postReminderEnabled: true,
+        postReminderDurationMinutes: 30,
+        inProgressReminderEnabled: true,
+        inProgressReminderIntervalMinutes: 60,
         commuteRemindersEnabled: true,
         commuteExtraBufferMinutes: 30,
         commuteRepeatEveryMinutes: 5,
@@ -6379,20 +6478,37 @@ function maskGeminiApiKey(key) {
     return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
 }
 
-function sanitizeSettingsForClient(settings = {}) {
-    const { geminiApiKey, journalDownloadPassword, ...rest } = settings;
+function sanitizeSettingsForClient(settings = {}, userId = 1) {
+    const { geminiApiKey, journalDownloadPassword, ntfyToken, ...rest } = settings;
     const hasUserKey = Boolean(String(geminiApiKey || '').trim());
     const hasEnvKey = Boolean(String(process.env.GEMINI_API_KEY || '').trim());
     const hasJournalDownloadPwd = Boolean(resolveJournalDownloadPasswordFromSettings({ journalDownloadPassword }));
     return {
         ...rest,
+        ntfyRemindersEnabled: rest.ntfyRemindersEnabled !== false,
+        agendaRepeatIntervalMinutes: Number.isInteger(Number(rest.agendaRepeatIntervalMinutes))
+            ? Math.max(0, Math.min(60, Number(rest.agendaRepeatIntervalMinutes)))
+            : 5,
+        preReminderEnabled: rest.preReminderEnabled !== false,
+        preReminderDurationMinutes: Number.isInteger(Number(rest.preReminderDurationMinutes))
+            ? Math.max(1, Math.min(240, Number(rest.preReminderDurationMinutes)))
+            : 15,
+        postReminderEnabled: rest.postReminderEnabled !== false,
+        postReminderDurationMinutes: Number.isInteger(Number(rest.postReminderDurationMinutes))
+            ? Math.max(1, Math.min(240, Number(rest.postReminderDurationMinutes)))
+            : 30,
+        inProgressReminderEnabled: rest.inProgressReminderEnabled !== false,
+        inProgressReminderIntervalMinutes: Number.isInteger(Number(rest.inProgressReminderIntervalMinutes))
+            ? Math.max(5, Math.min(240, Number(rest.inProgressReminderIntervalMinutes)))
+            : 60,
         uiLanguage: normalizeUiLang(rest.uiLanguage, 'en'),
         geminiApiKeyConfigured: hasUserKey || hasEnvKey,
         geminiKeySource: hasUserKey ? 'user' : (hasEnvKey ? 'server_env' : 'none'),
         geminiApiKeyHint: hasUserKey
             ? maskGeminiApiKey(geminiApiKey)
             : (hasEnvKey ? 'Server GEMINI_API_KEY active' : ''),
-        journalDownloadPasswordConfigured: hasJournalDownloadPwd
+        journalDownloadPasswordConfigured: hasJournalDownloadPwd,
+        ntfyStatus: getNtfyDiagnosticsSnapshot(userId, settings)
     };
 }
 
@@ -6433,7 +6549,7 @@ function validatePushServerUrl(rawUrl) {
     if (isBlockedPrivateHostname(parsed.hostname)) {
         return { error: 'Private or local network hosts are not allowed for notification relays.' };
     }
-    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const cleanPath = parsed.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
     return { url: `${parsed.origin}${cleanPath}` };
 }
 
@@ -6485,6 +6601,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     const boolKeys = [
         'agendaShowWeekend',
         'phoneNotificationsEnabled',
+        'ntfyRemindersEnabled',
         'desktopNotificationsEnabled',
         'moodRemindersEnabled',
         'moodNotifyPending',
@@ -6494,6 +6611,9 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         'agendaNotifyEvents',
         'agendaNotifyTasks',
         'agendaNotifyPendingTasks',
+        'preReminderEnabled',
+        'postReminderEnabled',
+        'inProgressReminderEnabled',
         'commuteRemindersEnabled',
         'wordEodReminderEnabled',
         'englishReminderEnabled'
@@ -6530,14 +6650,15 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     }
 
     if (input.ntfyTopic !== undefined) {
-        const topic = String(input.ntfyTopic || '').trim();
+        const topic = sanitizeTopicValue(input.ntfyTopic);
         if (topic && !/^[a-zA-Z0-9_-]{8,80}$/.test(topic)) {
             return { error: 'Phone notification topic must be 8–80 characters (letters, numbers, "_" or "-").' };
         }
         next.ntfyTopic = topic;
     }
 
-    if (next.phoneNotificationsEnabled && !next.ntfyTopic) {
+    const effectiveTopicForValidation = next.ntfyTopic || sanitizeTopicValue(process.env.NTFY_TOPIC || '');
+    if (next.phoneNotificationsEnabled && !effectiveTopicForValidation) {
         return { error: 'Enter or generate a private ntfy topic before enabling phone notifications.' };
     }
 
@@ -6572,11 +6693,69 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     }
 
     if (input.agendaLeadMinutes !== undefined) {
-        const mins = Number(input.agendaLeadMinutes);
+        const rawLead = input.agendaLeadMinutes;
+        const mins = typeof rawLead === 'boolean' || rawLead === null || String(rawLead).trim() === ''
+            ? NaN
+            : Number(rawLead);
         if (!Number.isInteger(mins) || mins < 0 || mins > 120) {
             return { error: 'Agenda lead minutes must be between 0 and 120.' };
         }
         next.agendaLeadMinutes = mins;
+    }
+
+    if (input.agendaRepeatIntervalMinutes !== undefined) {
+        const rawRep = input.agendaRepeatIntervalMinutes;
+        const rep = typeof rawRep === 'boolean' || rawRep === null || String(rawRep).trim() === ''
+            ? NaN
+            : Number(rawRep);
+        if (!Number.isInteger(rep) || rep < 0 || rep > 60) {
+            return { error: 'Agenda repeat interval must be an integer between 0 and 60 minutes.' };
+        }
+        next.agendaRepeatIntervalMinutes = rep;
+    }
+
+    if (input.preReminderDurationMinutes !== undefined) {
+        const rawPre = input.preReminderDurationMinutes;
+        const preMins = typeof rawPre === 'boolean' || rawPre === null || String(rawPre).trim() === ''
+            ? NaN
+            : Number(rawPre);
+        if (!Number.isInteger(preMins) || preMins < 1 || preMins > 240) {
+            return { error: 'Pre-reminder duration must be an integer between 1 and 240 minutes.' };
+        }
+        next.preReminderDurationMinutes = preMins;
+        if (input.agendaLeadMinutes === undefined) {
+            next.agendaLeadMinutes = Math.min(120, preMins);
+        }
+    } else if (input.agendaLeadMinutes !== undefined) {
+        if (next.agendaLeadMinutes === 0) {
+            if (input.preReminderEnabled === undefined) {
+                next.preReminderEnabled = false;
+            }
+        } else {
+            next.preReminderDurationMinutes = next.agendaLeadMinutes;
+        }
+    }
+
+    if (input.postReminderDurationMinutes !== undefined) {
+        const rawPost = input.postReminderDurationMinutes;
+        const postMins = typeof rawPost === 'boolean' || rawPost === null || String(rawPost).trim() === ''
+            ? NaN
+            : Number(rawPost);
+        if (!Number.isInteger(postMins) || postMins < 1 || postMins > 240) {
+            return { error: 'Post-reminder duration must be an integer between 1 and 240 minutes.' };
+        }
+        next.postReminderDurationMinutes = postMins;
+    }
+
+    if (input.inProgressReminderIntervalMinutes !== undefined) {
+        const rawInProg = input.inProgressReminderIntervalMinutes;
+        const inProgMins = typeof rawInProg === 'boolean' || rawInProg === null || String(rawInProg).trim() === ''
+            ? NaN
+            : Number(rawInProg);
+        if (!Number.isInteger(inProgMins) || inProgMins < 5 || inProgMins > 240) {
+            return { error: 'In-progress reminder interval must be an integer between 5 and 240 minutes.' };
+        }
+        next.inProgressReminderIntervalMinutes = inProgMins;
     }
 
     if (input.commuteExtraBufferMinutes !== undefined) {
@@ -6792,9 +6971,9 @@ async function saveUserSettings(userId, settings) {
     );
 }
 
-function getLocalNowParts(timeZone) {
+function getLocalNowParts(timeZone, nowDate = null) {
     const safeTz = validateTimeZoneName(timeZone, process.env.TZ || 'America/Monterrey') || 'UTC';
-    const now = new Date();
+    const now = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate : new Date();
     const parts = new Intl.DateTimeFormat('en-US', {
         timeZone: safeTz,
         year: 'numeric',
@@ -6803,6 +6982,7 @@ function getLocalNowParts(timeZone) {
         weekday: 'short',
         hour: '2-digit',
         minute: '2-digit',
+        second: '2-digit',
         hour12: false
     }).formatToParts(now);
 
@@ -6812,12 +6992,14 @@ function getLocalNowParts(timeZone) {
     });
     const hourNum = Number(map.hour) % 24;
     const minNum = Number(map.minute) || 0;
+    const secNum = Number(map.second) || 0;
     const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
     return {
         dateStr: `${map.year}-${map.month}-${map.day}`,
         weekday: dayMap[map.weekday] !== undefined ? dayMap[map.weekday] : now.getDay(),
         hhmm: `${String(hourNum).padStart(2, '0')}:${String(minNum).padStart(2, '0')}`,
         minutesOfDay: hourNum * 60 + minNum,
+        seconds: secNum,
         timeZone: safeTz,
         nowMs: now.getTime()
     };
@@ -6826,6 +7008,114 @@ function getLocalNowParts(timeZone) {
 function hhmmToMinutes(hhmm) {
     const [h, m] = String(hhmm || '00:00').split(':').map(Number);
     return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
+
+function zonedDateTimeToUtcMs(dateStr, hhmm = '00:00', timeZone = 'America/Monterrey', seconds = 0) {
+    const safeTz = validateTimeZoneName(timeZone, process.env.TZ || 'America/Monterrey') || 'UTC';
+    const [yRaw, mRaw, dRaw] = String(dateStr || '2026-01-01').slice(0, 10).split('-').map(Number);
+    const [hRaw, minRaw] = String(hhmm || '00:00').slice(0, 5).split(':').map(Number);
+    const year = Number.isFinite(yRaw) ? yRaw : 2026;
+    const month = Number.isFinite(mRaw) && mRaw >= 1 && mRaw <= 12 ? mRaw : 1;
+    const day = Number.isFinite(dRaw) && dRaw >= 1 && dRaw <= 31 ? dRaw : 1;
+    const hour = Number.isFinite(hRaw) && hRaw >= 0 && hRaw <= 23 ? hRaw : 0;
+    const minute = Number.isFinite(minRaw) && minRaw >= 0 && minRaw <= 59 ? minRaw : 0;
+    const sec = Number.isFinite(Number(seconds)) ? Math.max(0, Math.min(59, Math.floor(Number(seconds)))) : 0;
+
+    const desiredUtcLike = Date.UTC(year, month - 1, day, hour, minute, sec);
+    const dtf = new Intl.DateTimeFormat('en-US', {
+        timeZone: safeTz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+    });
+
+    const getOffsetAt = (utcMs) => {
+        const parts = dtf.formatToParts(new Date(utcMs));
+        const map = {};
+        parts.forEach((p) => { map[p.type] = p.value; });
+        const asUtc = Date.UTC(
+            Number(map.year) || year,
+            (Number(map.month) || month) - 1,
+            Number(map.day) || day,
+            (Number(map.hour) || 0) % 24,
+            Number(map.minute) || 0,
+            Number(map.second) || 0
+        );
+        return asUtc - utcMs;
+    };
+
+    const offset1 = getOffsetAt(desiredUtcLike);
+    const candidate1 = desiredUtcLike - offset1;
+    const offset2 = getOffsetAt(candidate1);
+    return desiredUtcLike - offset2;
+}
+
+function resolveLocalNowEpochMs(localNow, fallbackTz = 'America/Monterrey') {
+    if (localNow && Number.isFinite(Number(localNow.nowMs))) {
+        return Number(localNow.nowMs);
+    }
+    const tz = (localNow && localNow.timeZone) ? localNow.timeZone : fallbackTz;
+    const dStr = (localNow && localNow.dateStr) ? localNow.dateStr : '2026-01-01';
+    let hhmm = (localNow && localNow.hhmm) ? String(localNow.hhmm).slice(0, 5) : '';
+    if (!hhmm && localNow && Number.isFinite(Number(localNow.minutesOfDay))) {
+        const mins = Math.max(0, Math.min(1439, Math.floor(Number(localNow.minutesOfDay))));
+        hhmm = `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
+    }
+    const sec = (localNow && Number.isFinite(Number(localNow.seconds))) ? Number(localNow.seconds) : 0;
+    return zonedDateTimeToUtcMs(dStr, hhmm || '00:00', tz, sec);
+}
+
+function computeAgendaReminderTimeline({
+    enabled = true,
+    preEnabled = true,
+    preDurationMinutes = 15,
+    postEnabled = true,
+    postDurationMinutes = 30,
+    repeatIntervalMinutes = 5
+} = {}) {
+    if (!enabled || (!preEnabled && !postEnabled)) {
+        return [];
+    }
+    const rawInterval = Number(repeatIntervalMinutes);
+    const interval = Number.isFinite(rawInterval) && rawInterval >= 0
+        ? Math.min(60, Math.round(rawInterval))
+        : 5;
+    const preDur = Math.max(1, Math.min(10080, Math.round(Number(preDurationMinutes) || 15)));
+    const postDur = Math.max(1, Math.min(10080, Math.round(Number(postDurationMinutes) || 30)));
+
+    const steps = new Set();
+
+    if (preEnabled) {
+        if (interval > 0) {
+            for (let offset = -preDur; offset < 0; offset += interval) {
+                steps.add(offset);
+            }
+            steps.add(0);
+        } else {
+            steps.add(-preDur);
+            steps.add(0);
+        }
+    }
+
+    if (postEnabled) {
+        steps.add(0);
+        if (interval > 0) {
+            for (let offset = interval; offset <= postDur; offset += interval) {
+                steps.add(offset);
+            }
+            if (postDur > 0) {
+                steps.add(postDur);
+            }
+        } else {
+            steps.add(postDur);
+        }
+    }
+
+    return Array.from(steps).sort((a, b) => a - b);
 }
 
 const MOOD_REMINDER_WINDOWS = [
@@ -6906,6 +7196,7 @@ function computeCandidateReminders({
     };
 
     // 1. Automatic Mood Tracker mid-window reminders + Pending earlier mood check-ins
+    try {
     if (settings.moodRemindersEnabled) {
         const loggedMoments = new Set(moodLogsToday.map(r => r.momento_dia));
         const activeWin = MOOD_REMINDER_WINDOWS.find(w =>
@@ -6956,8 +7247,12 @@ function computeCandidateReminders({
             }
         }
     }
+    } catch (moodErr) {
+        console.error('[REMINDER_RULE_MOOD_ERROR]', moodErr.message);
+    }
 
     // 2. Sleep Tracker morning reminder (with Postpone/Snooze + Pending Wake-up support)
+    try {
     if (settings.sleepReminderEnabled) {
         const sleepStartMin = hhmmToMinutes(settings.sleepReminderTime);
         const allSleepRows = Array.isArray(sleepLogsToday) ? sleepLogsToday : [];
@@ -7022,10 +7317,35 @@ function computeCandidateReminders({
             }
         }
     }
+    } catch (sleepErr) {
+        console.error('[REMINDER_RULE_SLEEP_ERROR]', sleepErr.message);
+    }
 
-    // 3. Weekly Agenda Events & Tasks reminders (University / Personal) + Pending Tasks
+    // 3. Weekly Agenda Events & Tasks reminders (University / Personal) + Pre/Post Step Timeline + Pending Tasks
+    try {
     if (settings.agendaRemindersEnabled) {
         const notifiedTaskIds = new Set();
+        const evalTz = validateTimeZoneName(localNow?.timeZone || settings?.timezone, process.env.TZ || 'America/Monterrey') || 'America/Monterrey';
+        const evalNowMs = resolveLocalNowEpochMs(localNow, evalTz);
+        const STEP_FINAL_GRACE_MS = 59 * 1000 + 999;
+
+        const baseRepeatInterval = settings.agendaRepeatIntervalMinutes !== undefined && settings.agendaRepeatIntervalMinutes !== null
+            ? Number(settings.agendaRepeatIntervalMinutes)
+            : 5;
+        const basePreEnabled = settings.preReminderEnabled !== undefined
+            ? Boolean(settings.preReminderEnabled)
+            : (settings.agendaLeadMinutes !== undefined ? Number(settings.agendaLeadMinutes) > 0 : true);
+        const basePreDuration = settings.preReminderDurationMinutes !== undefined && settings.preReminderDurationMinutes !== null
+            ? Number(settings.preReminderDurationMinutes)
+            : (settings.agendaLeadMinutes !== undefined && Number(settings.agendaLeadMinutes) > 0
+                ? Number(settings.agendaLeadMinutes)
+                : 15);
+        const basePostEnabled = settings.postReminderEnabled !== undefined
+            ? Boolean(settings.postReminderEnabled)
+            : true;
+        const basePostDuration = settings.postReminderDurationMinutes !== undefined && settings.postReminderDurationMinutes !== null
+            ? Number(settings.postReminderDurationMinutes)
+            : 30;
 
         agendaItemsToday.forEach(item => {
             const estado = normalizeAgendaStatusInput(item.estado) || (Number(item.completada) === 1 ? 'done' : 'todo');
@@ -7035,41 +7355,92 @@ function computeCandidateReminders({
             if (tipo === 'evento' && !settings.agendaNotifyEvents) return;
             if (tipo === 'tarea' && !settings.agendaNotifyTasks) return;
 
-            const itemLead = item.recordatorio_min !== null && item.recordatorio_min !== undefined
-                ? Number(item.recordatorio_min)
-                : Number(settings.agendaLeadMinutes || 10);
-            if (itemLead < 0) return;
+            const hasItemLeadOverride = item.recordatorio_min !== null && item.recordatorio_min !== undefined && String(item.recordatorio_min).trim() !== '';
+            const itemLeadNum = hasItemLeadOverride ? Number(item.recordatorio_min) : null;
+            if (hasItemLeadOverride && Number.isFinite(itemLeadNum) && itemLeadNum < 0) return;
 
-            const itemMin = hhmmToMinutes(item.hora);
-            const triggerMin = Math.max(0, itemMin - itemLead);
-            const windowEndMin = tipo === 'tarea' ? 1439 : Math.min(1439, itemMin + 120);
+            const effectivePreEnabled = hasItemLeadOverride && Number.isFinite(itemLeadNum)
+                ? (itemLeadNum > 0 ? Boolean(basePreEnabled) : false)
+                : Boolean(basePreEnabled);
+            const effectivePreDuration = hasItemLeadOverride && Number.isFinite(itemLeadNum) && itemLeadNum > 0
+                ? itemLeadNum
+                : basePreDuration;
 
-            if (minutesOfDay >= triggerMin && minutesOfDay <= windowEndMin) {
-                const catLabel = item.categoria === 'universidad'
-                    ? (item.materia_nombre ? String(item.materia_nombre).trim() : tServer(uiLang, 'agenda.cat.universidad'))
-                    : tServer(uiLang, 'agenda.cat.personal');
-                const isOverdueToday = tipo === 'tarea' && minutesOfDay > itemMin + 30;
-                const typeLabel = tipo === 'tarea'
-                    ? tServer(uiLang, isOverdueToday ? 'agenda.type.pending_task' : 'agenda.type.task')
-                    : tServer(uiLang, 'agenda.type.event');
-                if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
-                const suffix = itemLead > 0 && minutesOfDay < itemMin
-                    ? tServer(uiLang, 'agenda.starts_at_suffix', { time: item.hora })
-                    : (isOverdueToday ? tServer(uiLang, 'agenda.overdue_suffix') : '');
-                candidates.push(attachMeta({
-                    key: `agenda:${item.id}:${dateStr}`,
-                    type: 'agenda',
-                    refId: item.id,
-                    title: tServer(uiLang, 'agenda.item_title', { category: catLabel, typeLabel, time: item.hora }),
-                    message: `${item.actividad}${suffix}`,
-                    targetView: 'agenda',
-                    targetDate: item.fecha || dateStr,
-                    targetTime: item.hora || '',
-                    targetBlock: item.bloque || '',
-                    canSnooze: true,
-                    canComplete: true
-                }));
+            const offsets = computeAgendaReminderTimeline({
+                enabled: Boolean(settings.agendaRemindersEnabled),
+                preEnabled: effectivePreEnabled,
+                preDurationMinutes: effectivePreDuration,
+                postEnabled: basePostEnabled,
+                postDurationMinutes: basePostDuration,
+                repeatIntervalMinutes: baseRepeatInterval
+            });
+            if (offsets.length === 0) return;
+
+            const itemDate = item.fecha ? String(item.fecha).slice(0, 10) : dateStr;
+            const itemTime = String(item.hora || '09:00').slice(0, 5);
+            const eventStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
+            const firstTriggerMs = eventStartMs + offsets[0] * 60 * 1000;
+            const lastMilestoneOffset = offsets[offsets.length - 1];
+            const windowUpperMs = eventStartMs + lastMilestoneOffset * 60 * 1000 + STEP_FINAL_GRACE_MS;
+
+            if (evalNowMs < firstTriggerMs || evalNowMs > windowUpperMs) {
+                return;
             }
+
+            let activeStep = null;
+            for (const stepOffset of offsets) {
+                const triggerMs = eventStartMs + stepOffset * 60 * 1000;
+                if (triggerMs <= evalNowMs) {
+                    activeStep = stepOffset;
+                } else {
+                    break;
+                }
+            }
+            if (activeStep === null) return;
+
+            const catLabel = item.categoria === 'universidad'
+                ? (item.materia_nombre ? String(item.materia_nombre).trim() : tServer(uiLang, 'agenda.cat.universidad'))
+                : tServer(uiLang, 'agenda.cat.personal');
+            const typeLabel = tipo === 'tarea'
+                ? tServer(uiLang, 'agenda.type.task')
+                : tServer(uiLang, 'agenda.type.event');
+            if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
+
+            let stepMessage;
+            if (activeStep < 0) {
+                stepMessage = tServer(uiLang, 'agenda.step_pre_message', {
+                    minutes: Math.abs(activeStep),
+                    activity: item.actividad
+                });
+            } else if (activeStep === 0) {
+                stepMessage = tServer(uiLang, 'agenda.step_now_message', {
+                    activity: item.actividad
+                });
+            } else {
+                stepMessage = tServer(uiLang, 'agenda.step_post_message', {
+                    minutes: activeStep,
+                    activity: item.actividad
+                });
+            }
+
+            const seriesKey = `agenda:${item.id}:${itemDate}`;
+            candidates.push(attachMeta({
+                key: `${seriesKey}:s${activeStep}`,
+                seriesKey,
+                ackKey: seriesKey,
+                stepOffset: activeStep,
+                timelineOffsets: offsets,
+                type: 'agenda',
+                refId: item.id,
+                title: tServer(uiLang, 'agenda.item_title', { category: catLabel, typeLabel, time: itemTime }),
+                message: stepMessage,
+                targetView: 'agenda',
+                targetDate: itemDate,
+                targetTime: itemTime,
+                targetBlock: item.bloque || '',
+                canSnooze: true,
+                canComplete: true
+            }));
         });
 
         if (settings.agendaNotifyTasks && settings.agendaNotifyPendingTasks !== false && Array.isArray(pendingTasksWeek)) {
@@ -7080,21 +7451,23 @@ function computeCandidateReminders({
                 if (notifiedTaskIds.has(Number(task.id))) return;
                 if (task.recordatorio_min !== null && task.recordatorio_min !== undefined && Number(task.recordatorio_min) < 0) return;
 
-                const isPastDay = task.fecha && task.fecha < dateStr;
-                const taskMin = hhmmToMinutes(task.hora || '09:00');
-                if (!isPastDay && minutesOfDay < taskMin) return;
+                const isPastDay = Boolean(task.fecha && String(task.fecha).slice(0, 10) < dateStr);
+                if (!isPastDay) return;
 
                 const catLabel = task.categoria === 'universidad'
                     ? (task.materia_nombre ? String(task.materia_nombre).trim() : tServer(uiLang, 'agenda.cat.universidad'))
                     : tServer(uiLang, 'agenda.cat.personal');
+                const taskDate = String(task.fecha || dateStr).slice(0, 10);
                 candidates.push(attachMeta({
                     key: `task-pending:${task.id}:${dateStr}`,
+                    ackKey: `agenda:${task.id}:${taskDate}`,
+                    seriesKey: `agenda:${task.id}:${taskDate}`,
                     type: 'agenda',
                     refId: task.id,
-                    title: tServer(uiLang, 'agenda.pending_title', { category: catLabel, when: task.fecha === dateStr ? task.hora : task.fecha }),
+                    title: tServer(uiLang, 'agenda.pending_title', { category: catLabel, when: taskDate === dateStr ? task.hora : taskDate }),
                     message: tServer(uiLang, 'agenda.pending_message', { activity: task.actividad }),
                     targetView: 'agenda',
-                    targetDate: task.fecha || dateStr,
+                    targetDate: taskDate,
                     targetTime: task.hora || '',
                     targetBlock: task.bloque || '',
                     canSnooze: true,
@@ -7103,48 +7476,55 @@ function computeCandidateReminders({
             });
         }
 
-        // 3b. In-progress (En progreso) follow-up: silent for first 60 min, single follow-up at >= 1 hour
-        const inProgressMap = new Map();
-        [...(Array.isArray(inProgressItems) ? inProgressItems : []), ...agendaItemsToday, ...(Array.isArray(pendingTasksWeek) ? pendingTasksWeek : [])].forEach(it => {
-            if (!it || !it.id) return;
-            const st = normalizeAgendaStatusInput(it.estado) || (Number(it.completada) === 1 ? 'done' : 'todo');
-            if (st !== 'in_progress' || Number(it.completada) === 1) return;
-            if (!inProgressMap.has(Number(it.id))) {
-                inProgressMap.set(Number(it.id), it);
+        // 3b. In-progress (En progreso) follow-up: silent for first interval (default 60 min), follow-up at >= interval
+        if (settings.inProgressReminderEnabled !== false) {
+            const inProgIntervalMin = Math.max(5, Math.min(240, Number(settings.inProgressReminderIntervalMinutes || 60)));
+            const inProgressMap = new Map();
+            [...(Array.isArray(inProgressItems) ? inProgressItems : []), ...agendaItemsToday, ...(Array.isArray(pendingTasksWeek) ? pendingTasksWeek : [])].forEach(it => {
+                if (!it || !it.id) return;
+                const st = normalizeAgendaStatusInput(it.estado) || (Number(it.completada) === 1 ? 'done' : 'todo');
+                if (st !== 'in_progress' || Number(it.completada) === 1) return;
+                if (!inProgressMap.has(Number(it.id))) {
+                    inProgressMap.set(Number(it.id), it);
+                }
+            });
+            const nowCheckMs = Number.isFinite(localNow?.nowMs) ? localNow.nowMs : evalNowMs;
+            for (const item of inProgressMap.values()) {
+                const tipo = item.tipo === 'tarea' ? 'tarea' : 'evento';
+                if (tipo === 'evento' && !settings.agendaNotifyEvents) continue;
+                if (tipo === 'tarea' && !settings.agendaNotifyTasks) continue;
+                if (item.recordatorio_min !== null && item.recordatorio_min !== undefined && Number(item.recordatorio_min) < 0) continue;
+
+                const enProgresoDesdeMs = parseServerDateTimeMs(item.en_progreso_desde);
+                if (!Number.isFinite(enProgresoDesdeMs)) continue;
+                if ((nowCheckMs - enProgresoDesdeMs) < inProgIntervalMin * 60 * 1000) continue;
+
+                const cycleSec = Math.floor(enProgresoDesdeMs / 1000);
+                const followUpKey = `task-inprog:${item.id}:${cycleSec}`;
+                const actText = String(item.actividad || tServer(uiLang, 'agenda.default_task_name')).trim();
+                candidates.push(attachMeta({
+                    key: followUpKey,
+                    type: 'agenda',
+                    isInProgressFollowUp: true,
+                    refId: item.id,
+                    title: tServer(uiLang, 'agenda.in_progress_title', { activity: actText.slice(0, 95) }),
+                    message: tServer(uiLang, 'agenda.in_progress_message', { activity: actText }),
+                    targetView: 'agenda',
+                    targetDate: item.fecha || dateStr,
+                    targetTime: item.hora || '',
+                    targetBlock: item.bloque || '',
+                    canSnooze: true,
+                    canComplete: true
+                }));
             }
-        });
-        const evalNowMs = Number.isFinite(localNow?.nowMs) ? localNow.nowMs : Date.now();
-        for (const item of inProgressMap.values()) {
-            const tipo = item.tipo === 'tarea' ? 'tarea' : 'evento';
-            if (tipo === 'evento' && !settings.agendaNotifyEvents) continue;
-            if (tipo === 'tarea' && !settings.agendaNotifyTasks) continue;
-            if (item.recordatorio_min !== null && item.recordatorio_min !== undefined && Number(item.recordatorio_min) < 0) continue;
-
-            const enProgresoDesdeMs = parseServerDateTimeMs(item.en_progreso_desde);
-            if (!Number.isFinite(enProgresoDesdeMs)) continue;
-            if ((evalNowMs - enProgresoDesdeMs) < 60 * 60 * 1000) continue;
-
-            const cycleSec = Math.floor(enProgresoDesdeMs / 1000);
-            const followUpKey = `task-inprog:${item.id}:${cycleSec}`;
-            const actText = String(item.actividad || tServer(uiLang, 'agenda.default_task_name')).trim();
-            candidates.push(attachMeta({
-                key: followUpKey,
-                type: 'agenda',
-                isInProgressFollowUp: true,
-                refId: item.id,
-                title: tServer(uiLang, 'agenda.in_progress_title', { activity: actText.slice(0, 95) }),
-                message: tServer(uiLang, 'agenda.in_progress_message', { activity: actText }),
-                targetView: 'agenda',
-                targetDate: item.fecha || dateStr,
-                targetTime: item.hora || '',
-                targetBlock: item.bloque || '',
-                canSnooze: true,
-                canComplete: true
-            }));
         }
+    }
+    } catch (agendaErr) {
+        console.error('[REMINDER_RULE_AGENDA_ERROR]', agendaErr.message);
     }
 
     // 4. Smart Academic Semester Classes (Tec de Saltillo), Residencias & Work Schedule Commute Alerts
+    try {
     const planner = sanitizeAcademicPlanner(settings.academicPlanner);
     const effectiveCampusDir = getEffectiveCampusDirectory(planner);
     const activeVacation = isDateInVacation(dateStr, planner.vacations);
@@ -7375,8 +7755,12 @@ function computeCandidateReminders({
             }));
         }
     }
+    } catch (commuteErr) {
+        console.error('[REMINDER_RULE_COMMUTE_ERROR]', commuteErr.message);
+    }
 
     // 5. End-of-day Word Notes check reminder
+    try {
     if (settings.wordEodReminderEnabled) {
         const wordMin = hhmmToMinutes(settings.wordEodReminderTime);
         if (minutesOfDay >= wordMin) {
@@ -7398,8 +7782,12 @@ function computeCandidateReminders({
             }));
         }
     }
+    } catch (wordErr) {
+        console.error('[REMINDER_RULE_WORD_ERROR]', wordErr.message);
+    }
 
     // 6. Configurable Language Study reminder (OFF by default!)
+    try {
     if (settings.englishReminderEnabled) {
         const allowedDays = Array.isArray(settings.englishReminderDays) ? settings.englishReminderDays : [];
         const engMin = hhmmToMinutes(settings.englishReminderTime);
@@ -7417,6 +7805,9 @@ function computeCandidateReminders({
                 canComplete: false
             }));
         }
+    }
+    } catch (engErr) {
+        console.error('[REMINDER_RULE_ENGLISH_ERROR]', engErr.message);
     }
 
     return candidates;
@@ -7503,16 +7894,17 @@ function verifyReminderActionToken(userId, reminderKey, token) {
 }
 
 async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, lang = null }) {
-    if (!settings || !settings.phoneNotificationsEnabled || !settings.ntfyTopic) {
+    const effNtfy = resolveEffectiveNtfyConfig(settings);
+    if (!effNtfy.enabled || !effNtfy.topic) {
         return { skipped: true };
     }
-    const urlCheck = validatePushServerUrl(settings.ntfyServerUrl);
-    if (urlCheck.error) {
-        throw new Error(urlCheck.error);
+    if (effNtfy.urlError) {
+        recordNtfyAttemptResult(userId, { statusCode: 400, error: effNtfy.urlError, ok: false });
+        throw new Error(effNtfy.urlError);
     }
 
     const uiLang = normalizeUiLang(lang || reminder?.lang || settings?.uiLanguage, 'en');
-    const endpoint = `${urlCheck.url}/`;
+    const endpoint = `${effNtfy.serverUrl}/`;
     const tagMap = {
         mood: 'brain',
         sleep: 'crescent_moon',
@@ -7526,14 +7918,19 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
     };
 
     const jsonPayload = {
-        topic: settings.ntfyTopic,
+        topic: effNtfy.topic,
         title: String(reminder.title || 'Personal Daily Hub').slice(0, 140),
         message: String(reminder.message || '').slice(0, 500),
-        priority: Number(settings.ntfyPriority || 4),
+        priority: Number(effNtfy.priority || 4),
         tags: [tagMap[reminder.type] || 'bell']
     };
 
-    if (baseUrl) {
+    if (reminder.ackKey && reminder.type === 'agenda') {
+        jsonPayload.sequence_id = String(reminder.ackKey);
+    }
+
+    const cleanBaseUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
+    if (cleanBaseUrl) {
         const params = new URLSearchParams();
         if (reminder.targetDate) params.set('rDate', String(reminder.targetDate));
         if (reminder.targetMoment) params.set('rMoment', String(reminder.targetMoment));
@@ -7555,7 +7952,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             params.set('rView', String(reminder.targetView));
         }
         const qs = params.toString();
-        const targetUrl = `${baseUrl}/${qs ? `?${qs}` : ''}#${reminder.targetView || 'inicio'}`;
+        const targetUrl = `${cleanBaseUrl}/${qs ? `?${qs}` : ''}#${reminder.targetView || 'inicio'}`;
         jsonPayload.click = targetUrl;
         const hasValidMapsUrl = Boolean(reminder.mapsUrl && /^https:\/\/www\.google\.com\/maps\//.test(reminder.mapsUrl));
         const openAppLabel = reminder.extraQuery?.captureGps === '1'
@@ -7601,7 +7998,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             actions.push({
                 action: 'http',
                 label: tServer(uiLang, 'action.ok'),
-                url: `${baseUrl}/api/reminders/action?${ackQs}`,
+                url: `${cleanBaseUrl}/api/reminders/action?${ackQs}`,
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(ackPayload),
@@ -7617,32 +8014,34 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             actions.push(openAppAction);
         } else if ((reminder.canSnooze || reminder.previewActions) && userId && reminder.key) {
             const actionToken = signReminderActionToken(userId, reminder.key);
-            const buildNtfyHttpAction = ({ label, actionName, minutes = 0, clear = true }) => {
+            const buildNtfyHttpAction = ({ label, actionName, minutes = 0, clear = true, keyOverride = null }) => {
+                const targetKey = keyOverride || reminder.key;
+                const tok = keyOverride ? signReminderActionToken(userId, targetKey) : actionToken;
                 const actionPayload = {
                     userId,
-                    key: reminder.key,
+                    key: targetKey,
                     action: actionName,
                     minutes,
                     type: reminder.type || 'general',
                     refId: reminder.refId || null,
                     title: reminder.title || '',
                     message: reminder.message || '',
-                    token: actionToken
+                    token: tok
                 };
                 const actionQs = new URLSearchParams({
                     userId: String(userId),
-                    key: String(reminder.key || ''),
+                    key: String(targetKey || ''),
                     action: String(actionName),
                     minutes: String(minutes),
                     type: String(reminder.type || 'general'),
                     ...(reminder.refId ? { refId: String(reminder.refId) } : {}),
-                    token: String(actionToken)
+                    token: String(tok)
                 }).toString();
 
                 return {
                     action: 'http',
                     label,
-                    url: `${baseUrl}/api/reminders/action?${actionQs}`,
+                    url: `${cleanBaseUrl}/api/reminders/action?${actionQs}`,
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(actionPayload),
@@ -7670,6 +8069,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
                     url: reminder.mapsUrl
                 });
             } else if (reminder.canComplete && reminder.refId) {
+                const agendaAckKey = String(reminder.ackKey || '').trim();
                 actions.push(
                     buildNtfyHttpAction({
                         label: tServer(uiLang, 'action.mark_done'),
@@ -7678,12 +8078,20 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
                         clear: true
                     }),
                     snoozeAction,
-                    buildNtfyHttpAction({
-                        label: tServer(uiLang, 'action.ok'),
-                        actionName: 'dismiss',
-                        minutes: 0,
-                        clear: true
-                    })
+                    agendaAckKey
+                        ? buildNtfyHttpAction({
+                            label: tServer(uiLang, 'action.ok'),
+                            actionName: 'ack',
+                            minutes: 0,
+                            clear: true,
+                            keyOverride: agendaAckKey
+                        })
+                        : buildNtfyHttpAction({
+                            label: tServer(uiLang, 'action.ok'),
+                            actionName: 'dismiss',
+                            minutes: 0,
+                            clear: true
+                        })
                 );
             } else {
                 actions.push(openAppAction, snoozeAction, skipAction);
@@ -7703,20 +8111,76 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         jsonPayload.actions = actions.slice(0, 3);
     }
 
-    const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json; charset=utf-8'
-        },
-        body: JSON.stringify(jsonPayload),
-        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined
-    });
-
-    if (!response.ok) {
-        const errBody = await response.text().catch(() => '');
-        throw new Error(`Push relay returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 120)}` : ''}`);
+    const requestHeaders = {
+        'Content-Type': 'application/json'
+    };
+    if (effNtfy.token) {
+        requestHeaders.Authorization = `Bearer ${effNtfy.token}`;
     }
-    return { sent: true };
+
+    const bodyJson = JSON.stringify(jsonPayload);
+    const timeoutMs = Number(process.env.NTFY_FETCH_TIMEOUT_MS) > 0
+        ? Number(process.env.NTFY_FETCH_TIMEOUT_MS)
+        : 8000;
+    const retryBackoffMs = process.env.NTFY_RETRY_DELAY_MS !== undefined
+        ? Math.max(0, Number(process.env.NTFY_RETRY_DELAY_MS) || 0)
+        : (isAutomatedTestEnv() ? 60 : 2000);
+
+    let lastErr = null;
+    let lastStatus = null;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+        if (timer && typeof timer.unref === 'function') timer.unref();
+
+        try {
+            const response = await fetch(endpoint, {
+                method: 'POST',
+                headers: requestHeaders,
+                body: bodyJson,
+                ...(controller ? { signal: controller.signal } : {})
+            });
+
+            lastStatus = response.status;
+            if (response.ok) {
+                recordNtfyAttemptResult(userId, { statusCode: response.status, error: null, ok: true });
+                return { sent: true, statusCode: response.status, attempts: attempt };
+            }
+
+            const errBody = await response.text().catch(() => '');
+            const errMsg = `Push relay returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 120)}` : ''}`;
+            lastErr = new Error(errMsg);
+            lastErr.statusCode = response.status;
+
+            const isRetryableHttp = response.status >= 500 || response.status === 429;
+            if (attempt < 2 && isRetryableHttp) {
+                await new Promise((r) => setTimeout(r, retryBackoffMs));
+                continue;
+            }
+            break;
+        } catch (fetchErr) {
+            const isAbort = fetchErr && (fetchErr.name === 'AbortError' || /abort|timeout/i.test(String(fetchErr.message || '')));
+            lastStatus = isAbort ? 408 : null;
+            lastErr = isAbort
+                ? new Error(`ntfy request timed out after ${timeoutMs}ms`)
+                : fetchErr;
+            if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, retryBackoffMs));
+                continue;
+            }
+            break;
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
+    recordNtfyAttemptResult(userId, {
+        statusCode: lastStatus,
+        error: lastErr ? lastErr.message : 'ntfy delivery failed',
+        ok: false
+    });
+    throw lastErr || new Error('ntfy delivery failed');
 }
 
 function getDateStrDaysAgo(dateStr, daysAgo = 7) {
@@ -7725,13 +8189,14 @@ function getDateStrDaysAgo(dateStr, daysAgo = 7) {
     return dt.toISOString().slice(0, 10);
 }
 
-async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req = null, langOverride = null } = {}) {
+async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req = null, langOverride = null, nowDate = null } = {}) {
     const settings = await loadUserSettings(user.id);
     const uiLang = resolveRequestUiLang({ settings, req, explicitLang: langOverride });
-    const localNow = getLocalNowParts(settings.timezone);
+    const localNow = getLocalNowParts(settings.timezone, nowDate);
     const baseUrl = buildPublicBaseUrlForUser(settings, req);
     const sevenDaysAgoStr = getDateStrDaysAgo(localNow.dateStr, 7);
     const yesterdayStr = getDateStrDaysAgo(localNow.dateStr, 1);
+    const tomorrowStr = getDateStrDaysAgo(localNow.dateStr, -1);
 
     const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, stateRows] = await Promise.all([
         dbQueryAsync('SELECT momento_dia FROM RegistrosMood WHERE fecha = ?', [localNow.dateStr]),
@@ -7742,16 +8207,17 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             [yesterdayStr, localNow.dateStr]
         ),
         dbQueryAsync(
-            `SELECT id, TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
+            `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
+                    TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                     COALESCE(tipo, 'evento') AS tipo,
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     completada, recordatorio_min, en_progreso_desde
              FROM RegistrosAgenda
-             WHERE fecha = ?
-             ORDER BY hora ASC`,
-            [localNow.dateStr]
+             WHERE fecha BETWEEN ? AND ?
+             ORDER BY fecha ASC, hora ASC`,
+            [yesterdayStr, tomorrowStr]
         ),
         dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
@@ -7784,7 +8250,11 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
         )
     ]);
 
-    await warmLiveDrivingRoutesForPlanner(settings.academicPlanner, localNow);
+    try {
+        await warmLiveDrivingRoutesForPlanner(settings.academicPlanner, localNow);
+    } catch (warmErr) {
+        console.warn('[COMMUTE_WARM_WARN]', warmErr.message);
+    }
 
     const candidates = computeCandidateReminders({
         settings,
@@ -7799,7 +8269,8 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
     });
 
     const stateMap = new Map((Array.isArray(stateRows) ? stateRows : []).map(r => [r.clave_unica, r]));
-    const nowMs = Date.now();
+    const nowMs = Number.isFinite(localNow.nowMs) ? localNow.nowMs : Date.now();
+    const effNtfy = resolveEffectiveNtfyConfig(settings);
     const active = [];
     const snoozed = [];
 
@@ -7809,17 +8280,42 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             if (ackRow && ackRow.estado === 'dismissed') {
                 continue;
             }
-            const stagePrefix = `${candidate.ackKey}:m`;
-            const hasStaleStageRows = Array.from(stateMap.keys()).some(
-                (k) => k.startsWith(stagePrefix) && k !== candidate.key
+            if (ackRow && ackRow.estado === 'snoozed' && ackRow.snooze_hasta) {
+                const ackSnoozeMs = parseServerDateTimeMs(ackRow.snooze_hasta) ?? new Date(ackRow.snooze_hasta).getTime();
+                if (Number.isFinite(ackSnoozeMs) && ackSnoozeMs > nowMs) {
+                    snoozed.push({
+                        ...candidate,
+                        snoozeUntil: new Date(ackSnoozeMs).toISOString()
+                    });
+                    continue;
+                }
+            }
+            const stagePrefixM = `${candidate.ackKey}:m`;
+            const hasStaleStageRowsM = Array.from(stateMap.keys()).some(
+                (k) => k.startsWith(stagePrefixM) && k !== candidate.key
             );
-            if (hasStaleStageRows) {
+            if (hasStaleStageRowsM) {
                 await dbQueryAsync(
                     "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':m%') AND clave_unica <> ?",
                     [user.id, candidate.ackKey, candidate.key]
                 );
                 for (const k of Array.from(stateMap.keys())) {
-                    if (k.startsWith(stagePrefix) && k !== candidate.key) {
+                    if (k.startsWith(stagePrefixM) && k !== candidate.key) {
+                        stateMap.delete(k);
+                    }
+                }
+            }
+            const stepPrefixS = `${candidate.ackKey}:s`;
+            const hasStaleStepRowsS = Array.from(stateMap.keys()).some(
+                (k) => k.startsWith(stepPrefixS) && k !== candidate.key
+            );
+            if (hasStaleStepRowsS) {
+                await dbQueryAsync(
+                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%') AND clave_unica <> ?",
+                    [user.id, candidate.ackKey, candidate.key]
+                );
+                for (const k of Array.from(stateMap.keys())) {
+                    if (k.startsWith(stepPrefixS) && k !== candidate.key) {
                         stateMap.delete(k);
                     }
                 }
@@ -7831,7 +8327,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             continue;
         }
         if (existing && existing.estado === 'snoozed' && existing.snooze_hasta) {
-            const snoozeUntilMs = new Date(existing.snooze_hasta).getTime();
+            const snoozeUntilMs = parseServerDateTimeMs(existing.snooze_hasta) ?? new Date(existing.snooze_hasta).getTime();
             if (Number.isFinite(snoozeUntilMs) && snoozeUntilMs > nowMs) {
                 snoozed.push({
                     ...candidate,
@@ -7846,10 +8342,19 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             ? existing.enviado_push_en
             : null;
 
-        if (shouldMarkPush && dispatchPush && settings.phoneNotificationsEnabled && settings.ntfyTopic) {
+        const allowNtfyForCandidate = effNtfy.enabled && Boolean(effNtfy.topic) &&
+            (candidate.type !== 'agenda' || settings.ntfyRemindersEnabled !== false);
+
+        if (shouldMarkPush && dispatchPush && allowNtfyForCandidate) {
             try {
-                await sendPhonePushViaNtfy({ settings, reminder: candidate, baseUrl, userId: user.id, lang: uiLang });
-                pushSentAtSql = formatMySqlDateTime(new Date());
+                await sendPhonePushViaNtfy({
+                    settings,
+                    reminder: candidate,
+                    baseUrl,
+                    userId: user.id,
+                    lang: uiLang
+                });
+                pushSentAtSql = formatMySqlDateTime(new Date(nowMs));
             } catch (pushErr) {
                 console.error('[PHONE_PUSH_ERROR]', pushErr.message);
             }
@@ -7941,44 +8446,86 @@ async function runAutonomousJournalMidnightTick(adminTimeZone = null) {
 }
 
 let schedulerRunning = false;
-async function runReminderSchedulerTick() {
-    if (!isActiveBlueGreenSlot()) return;
-    if (schedulerRunning) return;
+async function runReminderSchedulerTick({ nowDate = null, bypassSlotCheck = false } = {}) {
+    if (!bypassSlotCheck && !isActiveBlueGreenSlot()) return { skipped: 'inactive_slot' };
+    if (schedulerRunning) return { skipped: 'already_running' };
     schedulerRunning = true;
     try {
-        const admins = await dbQueryAsync(
-            "SELECT id, nombre, email FROM Usuarios WHERE rol = 'admin' AND COALESCE(estado, 'activo') = 'activo'"
-        );
-        let adminTz = null;
-        if (Array.isArray(admins) && admins.length > 0) {
-            try {
-                const adminSettings = await loadUserSettings(admins[0].id);
-                adminTz = adminSettings?.timezone || null;
-            } catch (_) {}
-        }
-        await runAutonomousJournalMidnightTick(adminTz);
-        if (!Array.isArray(admins) || admins.length === 0) return;
-        for (const adminUser of admins) {
-            await evaluateAndDispatchUserReminders(adminUser, { dispatchPush: true });
-        }
+        return await withMySqlAdvisoryLock({
+            pool: db,
+            lockName: 'pdh_reminder_scheduler',
+            timeoutSec: 0,
+            onWarn: (msg) => console.warn('[SCHEDULER_LOCK_WARN]', msg),
+            taskFn: async () => {
+                const admins = await dbQueryAsync(
+                    "SELECT id, nombre, email FROM Usuarios WHERE rol = 'admin' AND COALESCE(estado, 'activo') = 'activo'"
+                );
+                let adminTz = null;
+                if (Array.isArray(admins) && admins.length > 0) {
+                    try {
+                        const adminSettings = await loadUserSettings(admins[0].id);
+                        adminTz = adminSettings?.timezone || null;
+                    } catch (_) {}
+                }
+                try {
+                    await runAutonomousJournalMidnightTick(adminTz);
+                } catch (journalErr) {
+                    console.warn('[MIDNIGHT_JOURNAL_TICK_WARN]', journalErr.message);
+                }
+                if (!Array.isArray(admins) || admins.length === 0) return { ok: true, usersEvaluated: 0 };
+                let evaluated = 0;
+                for (const adminUser of admins) {
+                    try {
+                        await evaluateAndDispatchUserReminders(adminUser, { dispatchPush: true, nowDate });
+                        evaluated += 1;
+                    } catch (userErr) {
+                        console.error('[REMINDER_USER_TICK_ERROR]', adminUser.id, userErr.message);
+                    }
+                }
+                return { ok: true, usersEvaluated: evaluated };
+            }
+        });
     } catch (err) {
-        if (err && err.code !== 'ER_NO_SUCH_TABLE') {
+        if (err && (err.code === 'LOCK_TIMEOUT' || err.code === 'ER_NO_SUCH_TABLE')) {
+            return { skipped: err.code };
+        }
+        if (err) {
             console.error('[REMINDER_SCHEDULER_ERROR]', err.message);
         }
+        return { ok: false, error: err ? err.message : 'Scheduler error' };
     } finally {
         schedulerRunning = false;
     }
 }
 
-if (process.env.DISABLE_REMINDER_SCHEDULER !== 'true') {
-    setTimeout(runReminderSchedulerTick, 5000).unref();
-    setInterval(runReminderSchedulerTick, 30 * 1000).unref();
+if (!isAutomatedTestEnv() && process.env.DISABLE_REMINDER_SCHEDULER !== 'true') {
+    setTimeout(() => { runReminderSchedulerTick(); }, 5000).unref();
+    setInterval(() => { runReminderSchedulerTick(); }, 30 * 1000).unref();
+} else if (isAutomatedTestEnv() && process.env.ENABLE_TEST_SCHEDULER_TIMER === 'true') {
+    setInterval(() => { runReminderSchedulerTick(); }, 30 * 1000).unref();
 }
+
+app.get('/api/reminders/ntfy-status', apiReadLimiter.middleware, requireAdmin, async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id);
+        res.json({
+            ok: true,
+            ntfyStatus: getNtfyDiagnosticsSnapshot(req.user.id, settings)
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).send('Error loading ntfy delivery status.');
+    }
+});
 
 app.get('/api/settings', apiReadLimiter.middleware, requireAdmin, async (req, res) => {
     try {
         const settings = await loadUserSettings(req.user.id);
-        res.json({ settings: sanitizeSettingsForClient(settings) });
+        const clientSettings = sanitizeSettingsForClient(settings, req.user.id);
+        res.json({
+            settings: clientSettings,
+            ntfyStatus: clientSettings.ntfyStatus
+        });
     } catch (err) {
         console.error(err);
         res.status(500).send('Error loading settings.');
@@ -8007,9 +8554,11 @@ app.put('/api/settings', apiWriteLimiter.middleware, requireAdmin, requireNonEmp
         ) {
             bumpSyncRevision('planner');
         }
+        const clientSettings = sanitizeSettingsForClient(result.settings, req.user.id);
         res.json({
             message: tServer(result.settings.uiLanguage, 'response.settings_saved'),
-            settings: sanitizeSettingsForClient(result.settings)
+            settings: clientSettings,
+            ntfyStatus: clientSettings.ntfyStatus
         });
     } catch (err) {
         console.error(err);
@@ -8032,7 +8581,7 @@ app.patch('/api/settings/language', apiWriteLimiter.middleware, requireAdmin, re
             ok: true,
             uiLanguage: nextLang,
             message: tServer(nextLang, 'response.lang_saved'),
-            settings: sanitizeSettingsForClient(updated)
+            settings: sanitizeSettingsForClient(updated, req.user.id)
         });
     } catch (err) {
         console.error(err);
@@ -8079,7 +8628,8 @@ const handleTestPhonePush = async (req, res) => {
         res.json({
             ok: true,
             uiLanguage: uiLang,
-            message: tServer(uiLang, 'test_push.sent_response')
+            message: tServer(uiLang, 'test_push.sent_response'),
+            ntfyStatus: getNtfyDiagnosticsSnapshot(req.user.id, validation.settings)
         });
     } catch (err) {
         console.error('[TEST_PUSH_ERROR]', err.message);
@@ -9554,7 +10104,18 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
         [computed.fecha, newBloque, computed.hora, resolvedAgendaId]
     );
 
+    const oldSeriesKey = `agenda:${resolvedAgendaId}:${currentRow.fecha}`;
     const nextAgendaKey = `agenda:${resolvedAgendaId}:${computed.fecha}`;
+    await dbQueryAsync(
+        "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
+        [userId, oldSeriesKey]
+    );
+    if (nextAgendaKey !== oldSeriesKey) {
+        await dbQueryAsync(
+            "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
+            [userId, nextAgendaKey]
+        );
+    }
     if (nextAgendaKey !== key) {
         await dbQueryAsync(
             `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
@@ -9575,7 +10136,7 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
 
 async function applyReminderSnoozeOrDismiss({ userId, key, type = 'general', refId = null, action = 'snooze', minutes = 15, title = 'Reminder', message = '' }) {
     if (action === 'ack') {
-        const baseSeriesKey = String(key || '').trim().replace(/:m\d+$/, '');
+        const baseSeriesKey = String(key || '').trim().replace(/:(?:m\d+|s-?\d+)$/, '');
         await dbQueryAsync(
             `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta)
              VALUES (?, ?, ?, ?, ?, ?, 'dismissed', NULL)
@@ -9584,6 +10145,10 @@ async function applyReminderSnoozeOrDismiss({ userId, key, type = 'general', ref
         );
         await dbQueryAsync(
             "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':m%')",
+            [userId, baseSeriesKey]
+        );
+        await dbQueryAsync(
+            "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
             [userId, baseSeriesKey]
         );
         return { action: 'acknowledged', key: baseSeriesKey, snoozeUntil: null };
@@ -9674,7 +10239,9 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
                 key: result.key || key,
                 action: 'acknowledged',
                 snoozeUntil: null,
-                message: tServer(uiLang, 'reminder.ack_success')
+                message: type === 'agenda'
+                    ? tServer(uiLang, 'reminder.agenda_ack_success')
+                    : tServer(uiLang, 'reminder.ack_success')
             });
         }
         res.json({
@@ -9773,6 +10340,7 @@ const handleReminderExternalAction = async (req, res) => {
 
         if ((action === 'complete_agenda' || action === 'complete') && refId) {
             await dbQueryAsync("UPDATE RegistrosAgenda SET estado = 'done', completada = 1, en_progreso_desde = NULL WHERE id = ?", [refId]);
+            await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [refId]);
             await applyReminderSnoozeOrDismiss({
                 userId: effectiveUserId,
                 key,
@@ -9799,7 +10367,9 @@ const handleReminderExternalAction = async (req, res) => {
                 ok: true,
                 action: 'acknowledged',
                 key: ackRes.key || key,
-                message: tServer(uiLang, 'reminder.ack_success')
+                message: type === 'agenda'
+                    ? tServer(uiLang, 'reminder.agenda_ack_success')
+                    : tServer(uiLang, 'reminder.ack_success')
             });
         }
 
@@ -14455,8 +15025,18 @@ module.exports = {
     computeSmartCommuteAlertSchedule,
     computeCommuteAlertMilestones,
     normalizeNearAlertMinutes,
+    computeAgendaReminderTimeline,
+    zonedDateTimeToUtcMs,
+    getLocalNowParts,
     computeCandidateReminders,
+    evaluateAndDispatchUserReminders,
+    runReminderSchedulerTick,
     sanitizeAcademicPlanner,
+    getDefaultUserSettings,
+    sanitizeUserSettings,
+    publicizeUserSettings,
     validateUserSettingsPayload,
+    resolveEffectiveNtfyConfig,
+    getNtfyDiagnosticsSnapshot,
     sendPhonePushViaNtfy
 };
