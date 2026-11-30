@@ -7557,6 +7557,23 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         });
         assert.deepStrictEqual(ackedHome.milestones, []);
 
+        const ackedAway = serverExports.computeSmartCommuteAlertSchedule({
+            zone: 'away',
+            routeMinutes: 11,
+            extraBufferMinutes: 30,
+            repeatEveryMinutes: 5,
+            acknowledged: true
+        });
+        assert.deepStrictEqual(ackedAway.milestones, []);
+
+        const ackedNear = serverExports.computeSmartCommuteAlertSchedule({
+            zone: 'near',
+            routeMinutes: 11,
+            nearAlertMinutes: [20, 15, 10],
+            acknowledged: true
+        });
+        assert.deepStrictEqual(ackedNear.milestones, []);
+
         // 2. Guardar y recuperar configuración Smart Commute en /api/settings y verificar sincronización con /api/planner
         const origSettings = JSON.parse((await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } })).body).settings;
         const origPlanner = JSON.parse((await request({ port, reqPath: '/api/planner', headers: { Cookie: adminCookie } })).body).planner;
@@ -7674,10 +7691,33 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 false,
                 'Una materia pausada/completada no debe generar alertas de clase/traslado'
             );
-            assert.strictEqual(
-                activeAfterCourses.some((r) => r.type === 'class' && r.ackKey?.includes('active-course-1')),
-                true,
+            const activeClassRem = activeAfterCourses.find((r) => r.type === 'class' && r.ackKey?.includes('active-course-1'));
+            assert.ok(
+                activeClassRem,
                 'Otra materia activa sí debe generar su alerta de clase/traslado'
+            );
+
+            // Al registrar OK (ack) sobre la alerta activa de traslado, se detienen los avisos restantes de esa clase
+            const ackNearRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: activeClassRem.ackKey || activeClassRem.key,
+                    action: 'dismiss',
+                    type: 'class',
+                    title: activeClassRem.title,
+                    message: activeClassRem.message
+                }
+            });
+            assert.strictEqual(ackNearRes.status, 200);
+
+            const activeAfterAckNear = JSON.parse((await request({ port, reqPath: '/api/reminders/active', headers: { Cookie: adminCookie } })).body).active;
+            assert.strictEqual(
+                activeAfterAckNear.some((r) => r.type === 'class' && r.ackKey?.includes('active-course-1')),
+                false,
+                'Al registrar OK (ack), deben detenerse los avisos restantes de traslado para esa clase'
             );
 
             // 4. Tareas en estado 'in_progress' (en_progreso): silenciosas < 60 min y 1 seguimiento >= 60 min
