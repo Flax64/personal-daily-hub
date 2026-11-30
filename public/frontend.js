@@ -474,6 +474,16 @@ function formatHumanNetworkError(status, rawText = '', err = null) {
             ? tUi(`Temporary network/server error (HTTP ${status}).`, `Error temporal de red/servidor (HTTP ${status}).`)
             : tUi('Unexpected network error.', 'Error de red inesperado.');
     }
+    if (cleanText.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(cleanText);
+            if (parsed && typeof parsed === 'object' && (parsed.error || parsed.message)) {
+                return tServer(String(parsed.error || parsed.message).slice(0, 260));
+            }
+        } catch (_) {
+            // Fall through to raw text
+        }
+    }
     return tServer(cleanText.slice(0, 260));
 }
 
@@ -841,7 +851,14 @@ async function submitMutationRequest({
                 if (scopeKey && !isInFlightDup && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
                     clearIdempotentSubmission(scopeKey);
                 }
-                throw new Error(formatHumanNetworkError(res.status, errText));
+                const humanErr = new Error(formatHumanNetworkError(res.status, errText));
+                humanErr.status = res.status;
+                if (errText && errText.trim().startsWith('{')) {
+                    try {
+                        humanErr.payload = JSON.parse(errText);
+                    } catch (_) {}
+                }
+                throw humanErr;
             }
 
             clearIdempotentSubmission(scopeKey);
@@ -12308,7 +12325,19 @@ function crearElementoActividad(item) {
 
     const timePill = document.createElement('span');
     timePill.className = 'agenda-time-pill';
-    timePill.textContent = item.hora;
+    const itemDurNum = Number(item.duracion_min);
+    if (Number.isInteger(itemDurNum) && itemDurNum > 0) {
+        const startM = parseAgendaHhMmToMinutes(item.hora);
+        const computedEndHora = item.endHora || (startM !== null
+            ? formatAgendaMinutesToHhMm(((startM + itemDurNum) % 1440 + 1440) % 1440)
+            : '');
+        timePill.classList.add('has-duration');
+        timePill.textContent = computedEndHora
+            ? `${String(item.hora || '').slice(0, 5)} – ${computedEndHora} · ${itemDurNum} min`
+            : `${String(item.hora || '').slice(0, 5)} · ${itemDurNum} min`;
+    } else {
+        timePill.textContent = item.hora;
+    }
 
     const parsedParts = splitAgendaActividadClient(item.actividad, item.titulo, item.descripcion);
 
@@ -13270,11 +13299,136 @@ function formatAgendaMinutesToHhMm(totalMinutes) {
     return `${hh}:${mm}`;
 }
 
+function formatAgendaMinutesModClient(totalMinutes) {
+    const mod = ((Math.round(Number(totalMinutes) || 0) % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(mod / 60)).padStart(2, '0');
+    const mm = String(mod % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+}
+
+function normalizeAgendaConflictStatusClient(rawEstado, rawCompletada) {
+    const st = String(rawEstado || '').trim().toLowerCase();
+    if (st === 'skipped' || st === 'omitida' || st === 'omitido') return 'skipped';
+    if (st === 'done' || st === 'completada' || st === 'completado') return 'done';
+    if (st === 'in_progress' || st === 'en_progreso') return 'in_progress';
+    if (st === 'todo' || st === 'pendiente' || st === 'por_hacer') return 'todo';
+    if (rawCompletada === 1 || rawCompletada === true || rawCompletada === '1' || rawCompletada === 'true') return 'done';
+    return 'todo';
+}
+
+function findAgendaTimeConflict(candidate, existingItems = []) {
+    if (!candidate || typeof candidate !== 'object') {
+        return { conflict: false, conflictingItem: null };
+    }
+    const candState = normalizeAgendaConflictStatusClient(candidate.estado, candidate.completada);
+    if (candState === 'skipped') {
+        return { conflict: false, conflictingItem: null };
+    }
+    const candFecha = String(candidate.fecha || '').trim().slice(0, 10);
+    const candHora = String(candidate.hora || '').trim().slice(0, 5);
+    const mCand = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(candHora);
+    if (!mCand) {
+        return { conflict: false, conflictingItem: null };
+    }
+    const startA = Number(mCand[1]) * 60 + Number(mCand[2]);
+    const durA = Number.isInteger(Number(candidate.duracion_min)) && Number(candidate.duracion_min) > 0
+        ? Number(candidate.duracion_min)
+        : null;
+    const endA = durA !== null ? (startA + durA) : (startA + 1);
+    const candDayMs = /^\d{4}-\d{2}-\d{2}$/.test(candFecha) ? Date.parse(`${candFecha}T00:00:00Z`) : NaN;
+
+    const excludeIds = new Set();
+    if (candidate.id !== undefined && candidate.id !== null && String(candidate.id) !== '') {
+        excludeIds.add(String(candidate.id));
+    }
+    if (Array.isArray(candidate.excludeIds)) {
+        candidate.excludeIds.forEach((eid) => {
+            if (eid !== undefined && eid !== null && String(eid) !== '') {
+                excludeIds.add(String(eid));
+            }
+        });
+    }
+
+    const list = Array.isArray(existingItems) ? existingItems : [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.id !== undefined && item.id !== null && excludeIds.has(String(item.id))) {
+            continue;
+        }
+        const itemState = normalizeAgendaConflictStatusClient(item.estado, item.completada);
+        if (itemState === 'skipped') continue;
+
+        const itemFecha = String(item.fecha || '').trim().slice(0, 10);
+        const itemHora = String(item.hora || '').trim().slice(0, 5);
+        const mItem = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(itemHora);
+        if (!mItem) continue;
+
+        const rawStartB = Number(mItem[1]) * 60 + Number(mItem[2]);
+        const durB = Number.isInteger(Number(item.duracion_min)) && Number(item.duracion_min) > 0
+            ? Number(item.duracion_min)
+            : null;
+        const rawEndB = durB !== null ? (rawStartB + durB) : (rawStartB + 1);
+
+        let dayOffsetMin = 0;
+        if (candFecha && itemFecha && itemFecha !== candFecha) {
+            const itemDayMs = /^\d{4}-\d{2}-\d{2}$/.test(itemFecha) ? Date.parse(`${itemFecha}T00:00:00Z`) : NaN;
+            if (!Number.isFinite(candDayMs) || !Number.isFinite(itemDayMs)) {
+                continue;
+            }
+            const diffDays = Math.round((itemDayMs - candDayMs) / 86400000);
+            if (Math.abs(diffDays) > 1) {
+                continue;
+            }
+            dayOffsetMin = diffDays * 1440;
+        }
+
+        const startB = rawStartB + dayOffsetMin;
+        const endB = rawEndB + dayOffsetMin;
+
+        if (startA < endB && startB < endA) {
+            const endHora = durB !== null ? formatAgendaMinutesModClient(rawEndB) : null;
+            return {
+                conflict: true,
+                conflictingItem: {
+                    id: item.id ?? null,
+                    actividad: String(item.actividad || item.titulo || '').trim(),
+                    fecha: itemFecha || candFecha,
+                    hora: itemHora,
+                    duracion_min: durB,
+                    categoria: item.categoria === 'universidad' ? 'universidad' : 'personal',
+                    endHora
+                }
+            };
+        }
+    }
+    return { conflict: false, conflictingItem: null };
+}
+
+function formatAgendaConflictMessageClient(conflictingItem) {
+    const translate = (en, es) => (typeof tUi === 'function' ? tUi(en, es) : es);
+    const catEn = conflictingItem?.categoria === 'universidad' ? 'University' : 'Personal';
+    const catEs = conflictingItem?.categoria === 'universidad' ? 'Universidad' : 'Personal';
+    const rawAct = String(conflictingItem?.actividad || '').trim();
+    const sepIdx = rawAct.indexOf(' — ');
+    const cleanAct = (sepIdx > 0 ? rawAct.slice(0, sepIdx).trim() : rawAct) || translate('Activity', 'Actividad');
+    if (conflictingItem?.endHora) {
+        return translate(
+            `Conflicts with "${cleanAct}" (${catEn} · ${conflictingItem.hora}–${conflictingItem.endHora})`,
+            `Choca con "${cleanAct}" (${catEs} · ${conflictingItem.hora}–${conflictingItem.endHora})`
+        );
+    }
+    return translate(
+        `Conflicts with "${cleanAct}" (${catEn} · ${conflictingItem?.hora || ''})`,
+        `Choca con "${cleanAct}" (${catEs} · ${conflictingItem?.hora || ''})`
+    );
+}
+
 function computeAgendaReorderTimeBounds({
     siblings = [],
     insertIndex = 0,
     targetBloque = '',
-    isPersonal = false
+    isPersonal = false,
+    draggedDurationMin = null
 } = {}) {
     const translate = (en, es) => (typeof tUi === 'function' ? tUi(en, es) : es);
     const extractTitle = (task) => {
@@ -13287,6 +13441,9 @@ function computeAgendaReorderTimeBounds({
         return sepIdx > 0 ? rawAct.slice(0, sepIdx).trim() : rawAct;
     };
     const clampMin = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const draggedDur = Number.isInteger(Number(draggedDurationMin)) && Number(draggedDurationMin) > 0
+        ? Number(draggedDurationMin)
+        : 0;
 
     const cleanSiblings = Array.isArray(siblings) ? siblings : [];
     const parsedIdx = Number(insertIndex);
@@ -13330,34 +13487,57 @@ function computeAgendaReorderTimeBounds({
         positionLabelEs = `Antes de "${nextTitle}" (${nextHora})`;
         positionLabelEn = `Before "${nextTitle}" (${nextHora})`;
 
-        if (nextMin <= 0) {
+        const maxBefore = draggedDur > 0 ? (nextMin - draggedDur) : (nextMin - 1);
+        if (maxBefore < 0 || nextMin <= 0) {
             minMin = 0;
-            maxMin = 0;
+            maxMin = Math.max(0, nextMin - 1);
             suggestedMin = 0;
             isTight = true;
         } else {
-            maxMin = nextMin - 1;
+            maxMin = maxBefore;
             minMin = (blockRange && blockRange[0] <= maxMin) ? blockRange[0] : 0;
-            suggestedMin = clampMin(nextMin - 15, minMin, maxMin);
+            const preferredGap = draggedDur > 0 ? draggedDur : 15;
+            suggestedMin = clampMin(nextMin - preferredGap, minMin, maxMin);
         }
     } else if (prevTask && !nextTask) {
         mode = 'after';
         const prevRaw = parseAgendaHhMmToMinutes(prevTask.hora);
         const prevMin = prevRaw === null ? 9 * 60 : prevRaw;
+        const prevDur = Number.isInteger(Number(prevTask.duracion_min)) && Number(prevTask.duracion_min) > 0
+            ? Number(prevTask.duracion_min)
+            : 0;
         const prevTitle = extractTitle(prevTask);
         const prevHora = formatAgendaMinutesToHhMm(prevMin);
-        positionLabelEs = `Después de "${prevTitle}" (${prevHora})`;
-        positionLabelEn = `After "${prevTitle}" (${prevHora})`;
 
-        if (prevMin >= 1439) {
-            minMin = 1439;
-            maxMin = 1439;
-            suggestedMin = 1439;
-            isTight = true;
+        if (prevDur > 0) {
+            const prevEndMin = prevMin + prevDur;
+            const prevEndHora = formatAgendaMinutesModClient(prevEndMin);
+            positionLabelEs = `Después de "${prevTitle}" (${prevHora}–${prevEndHora})`;
+            positionLabelEn = `After "${prevTitle}" (${prevHora}–${prevEndHora})`;
+            if (prevEndMin >= 1439) {
+                minMin = 1439;
+                maxMin = 1439;
+                suggestedMin = 1439;
+                isTight = true;
+            } else {
+                minMin = prevEndMin;
+                maxMin = (blockRange && blockRange[1] >= minMin) ? blockRange[1] : 1439;
+                suggestedMin = clampMin(prevEndMin, minMin, maxMin);
+            }
         } else {
-            minMin = prevMin + 1;
-            maxMin = (blockRange && blockRange[1] >= minMin) ? blockRange[1] : 1439;
-            suggestedMin = clampMin(prevMin + 15, minMin, maxMin);
+            positionLabelEs = `Después de "${prevTitle}" (${prevHora})`;
+            positionLabelEn = `After "${prevTitle}" (${prevHora})`;
+
+            if (prevMin >= 1439) {
+                minMin = 1439;
+                maxMin = 1439;
+                suggestedMin = 1439;
+                isTight = true;
+            } else {
+                minMin = prevMin + 1;
+                maxMin = (blockRange && blockRange[1] >= minMin) ? blockRange[1] : 1439;
+                suggestedMin = clampMin(prevMin + 15, minMin, maxMin);
+            }
         }
     } else if (prevTask && nextTask) {
         mode = 'between';
@@ -13365,24 +13545,47 @@ function computeAgendaReorderTimeBounds({
         const nextRaw = parseAgendaHhMmToMinutes(nextTask.hora);
         const prevMin = prevRaw === null ? 9 * 60 : prevRaw;
         const nextMin = nextRaw === null ? prevMin : nextRaw;
+        const prevDur = Number.isInteger(Number(prevTask.duracion_min)) && Number(prevTask.duracion_min) > 0
+            ? Number(prevTask.duracion_min)
+            : 0;
         const prevTitle = extractTitle(prevTask);
         const nextTitle = extractTitle(nextTask);
         const prevHora = formatAgendaMinutesToHhMm(prevMin);
         const nextHora = formatAgendaMinutesToHhMm(nextMin);
-        positionLabelEs = `Entre "${prevTitle}" (${prevHora}) y "${nextTitle}" (${nextHora})`;
-        positionLabelEn = `Between "${prevTitle}" (${prevHora}) and "${nextTitle}" (${nextHora})`;
 
-        const lowMin = Math.min(prevMin, nextMin);
-        const highMin = Math.max(prevMin, nextMin);
-        if ((highMin - lowMin) <= 1) {
-            minMin = lowMin;
-            maxMin = highMin;
-            suggestedMin = lowMin;
-            isTight = true;
+        if (prevDur > 0) {
+            const prevEndMin = prevMin + prevDur;
+            const prevEndHora = formatAgendaMinutesModClient(prevEndMin);
+            positionLabelEs = `Entre "${prevTitle}" (${prevHora}–${prevEndHora}) y "${nextTitle}" (${nextHora})`;
+            positionLabelEn = `Between "${prevTitle}" (${prevHora}–${prevEndHora}) and "${nextTitle}" (${nextHora})`;
+            const latestStart = draggedDur > 0 ? (nextMin - draggedDur) : (nextMin - 1);
+            if (prevEndMin > latestStart) {
+                minMin = Math.min(1439, prevEndMin);
+                maxMin = Math.min(1439, Math.max(prevEndMin, nextMin - 1));
+                suggestedMin = minMin;
+                isTight = true;
+            } else {
+                minMin = prevEndMin;
+                maxMin = latestStart;
+                suggestedMin = clampMin(Math.round((minMin + maxMin) / 2), minMin, maxMin);
+            }
         } else {
-            minMin = lowMin + 1;
-            maxMin = highMin - 1;
-            suggestedMin = clampMin(Math.round((lowMin + highMin) / 2), minMin, maxMin);
+            positionLabelEs = `Entre "${prevTitle}" (${prevHora}) y "${nextTitle}" (${nextHora})`;
+            positionLabelEn = `Between "${prevTitle}" (${prevHora}) and "${nextTitle}" (${nextHora})`;
+
+            const lowMin = Math.min(prevMin, nextMin);
+            const highMin = Math.max(prevMin, nextMin);
+            const highAllowed = draggedDur > 0 ? (highMin - draggedDur) : (highMin - 1);
+            if ((highMin - lowMin) <= 1 || (lowMin + 1) > highAllowed) {
+                minMin = lowMin;
+                maxMin = highMin;
+                suggestedMin = lowMin;
+                isTight = true;
+            } else {
+                minMin = lowMin + 1;
+                maxMin = highAllowed;
+                suggestedMin = clampMin(Math.round((minMin + maxMin) / 2), minMin, maxMin);
+            }
         }
     } else {
         suggestedMin = clampMin(suggestedMin, minMin, maxMin);
@@ -13415,6 +13618,7 @@ function computeAgendaReorderTimeBounds({
 }
 if (typeof window !== 'undefined') {
     window.computeAgendaReorderTimeBounds = computeAgendaReorderTimeBounds;
+    window.findAgendaTimeConflict = findAgendaTimeConflict;
 }
 
 function toggleAgendaItem(item, ui = {}, targetEstado = null) {
@@ -13496,8 +13700,14 @@ function posponerAgendaItem(item, { days = null, targetDate = '', offsetMinutes 
             if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
             cargarRecordatoriosActivos();
 
+            const cascadedCount = Number(respData?.cascadedCount) || 0;
             if (hasOffsetMins && newHora) {
-                if (newFecha && newFecha !== item.fecha) {
+                if (cascadedCount > 0) {
+                    showToast('ok', tUi(
+                        `Task postponed to ${newHora} and ${cascadedCount} ${cascadedCount === 1 ? 'upcoming activity' : 'upcoming activities'} shifted.`,
+                        `Tarea pospuesta a ${newHora} y ${cascadedCount} ${cascadedCount === 1 ? 'actividad siguiente recorrida' : 'actividades siguientes recorridas'}.`
+                    ));
+                } else if (newFecha && newFecha !== item.fecha) {
                     showToast('ok', tUi(
                         `Activity postponed to ${newFecha} at ${newHora}.`,
                         `Actividad pospuesta al ${newFecha} a las ${newHora}.`
@@ -14311,6 +14521,9 @@ function abrirAgendaModal(prefill = {}) {
     const resolvedRemMin = prefill.recordatorio_min !== undefined && prefill.recordatorio_min !== null && prefill.recordatorio_min !== ''
         ? String(prefill.recordatorio_min)
         : '';
+    const resolvedDurMin = Number.isInteger(Number(prefill.duracion_min)) && Number(prefill.duracion_min) > 0
+        ? String(Number(prefill.duracion_min))
+        : '';
     const resolvedMateriaId = resolvedCategoria === 'universidad'
         ? (prefill.materia_id
             ? String(prefill.materia_id).trim()
@@ -14332,10 +14545,22 @@ function abrirAgendaModal(prefill = {}) {
     const catEl = document.getElementById('agendaCategoria');
     const estadoEl = document.getElementById('agendaEstado');
     const remEl = document.getElementById('agendaRecordatorioMin');
+    const durInputEl = document.getElementById('agendaDurationInput');
+    const durPresetEl = document.getElementById('agendaDurationPreset');
+    const modalConflictEl = document.getElementById('agendaModalConflictAlert');
     if (tipoEl) tipoEl.value = resolvedTipo;
     if (catEl) catEl.value = resolvedCategoria;
     if (estadoEl) estadoEl.value = resolvedEstado;
     if (remEl) remEl.value = resolvedRemMin;
+    if (durInputEl) durInputEl.value = resolvedDurMin;
+    if (durPresetEl) {
+        const knownPresets = ['', '15', '30', '45', '60', '90', '120'];
+        durPresetEl.value = knownPresets.includes(resolvedDurMin) ? resolvedDurMin : 'custom';
+    }
+    if (modalConflictEl) {
+        modalConflictEl.hidden = true;
+        modalConflictEl.textContent = '';
+    }
 
     const subcatEl = document.getElementById('agendaSubcategoria');
     const repeatModeEl = document.getElementById('agendaRepeatMode');
@@ -14368,6 +14593,7 @@ function abrirAgendaModal(prefill = {}) {
     if (modalCalToggleBtn) modalCalToggleBtn.setAttribute('aria-expanded', 'false');
 
     syncAgendaMateriaFieldUI(resolvedMateriaId, prefill.materia_nombre || '');
+    updateAgendaDurationPreviewAndConflictUI();
     updateAgendaRepeatPreviewUI();
 
     const currentMateriaVal = resolvedCategoria === 'universidad'
@@ -14386,6 +14612,7 @@ function abrirAgendaModal(prefill = {}) {
             materia_id: currentMateriaVal,
             estado: resolvedEstado,
             recordatorio_min: resolvedRemMin,
+            duracion_min: resolvedDurMin,
             serie_id: prefill.serie_id ? String(prefill.serie_id).trim() : null,
             followingCount: Number.isInteger(Number(prefill.followingCount)) && Number(prefill.followingCount) >= 0
                 ? Number(prefill.followingCount)
@@ -14398,8 +14625,74 @@ function abrirAgendaModal(prefill = {}) {
     setTimeout(() => document.getElementById('agendaActividad').focus(), 40);
 }
 
+function updateAgendaDurationPreviewAndConflictUI() {
+    const durInput = document.getElementById('agendaDurationInput');
+    const durPreset = document.getElementById('agendaDurationPreset');
+    const previewEl = document.getElementById('agendaDurationRangePreview');
+    const conflictEl = document.getElementById('agendaModalConflictAlert');
+    const horaVal = String(document.getElementById('agendaHora')?.value || '').trim().slice(0, 5);
+    const fechaVal = String(document.getElementById('agendaFecha')?.value || '').trim().slice(0, 10);
+    const estadoVal = String(document.getElementById('agendaEstado')?.value || 'todo').trim();
+    const editId = String(document.getElementById('agendaEditId')?.value || '').trim();
+
+    const rawDurStr = String(durInput?.value ?? '').trim();
+    const durNum = rawDurStr === '' ? null : Number(rawDurStr);
+    const validDur = durNum !== null && Number.isInteger(durNum) && durNum >= 5 && durNum <= 720 ? durNum : null;
+
+    if (durPreset) {
+        const knownPresets = ['', '15', '30', '45', '60', '90', '120'];
+        if (rawDurStr === '') {
+            if (durPreset.value !== 'custom') durPreset.value = '';
+        } else if (knownPresets.includes(rawDurStr)) {
+            durPreset.value = rawDurStr;
+        } else {
+            durPreset.value = 'custom';
+        }
+    }
+
+    if (previewEl) {
+        const startMin = parseAgendaHhMmToMinutes(horaVal);
+        if (rawDurStr !== '' && validDur === null) {
+            previewEl.textContent = tUi('⚠️ Enter 5 to 720 minutes (or leave empty)', '⚠️ Ingresa entre 5 y 720 minutos (o déjalo vacío)');
+        } else if (validDur && startMin !== null) {
+            const endHora = formatAgendaMinutesModClient(startMin + validDur);
+            previewEl.textContent = `⏱️ ${horaVal} – ${endHora} (${validDur} min)`;
+        } else {
+            previewEl.textContent = tUi('⏱️ No fixed duration', '⏱️ Sin duración fija');
+        }
+    }
+
+    if (conflictEl) {
+        if (!fechaVal || !horaVal) {
+            conflictEl.hidden = true;
+            conflictEl.textContent = '';
+            return;
+        }
+        const check = findAgendaTimeConflict({
+            id: editId || null,
+            fecha: fechaVal,
+            hora: horaVal,
+            duracion_min: validDur,
+            estado: estadoVal
+        }, Array.isArray(agendaState?.items) ? agendaState.items : []);
+        if (check.conflict && check.conflictingItem) {
+            protectUserNode(conflictEl);
+            conflictEl.textContent = `⚠️ ${formatAgendaConflictMessageClient(check.conflictingItem)}`;
+            conflictEl.hidden = false;
+        } else {
+            conflictEl.hidden = true;
+            conflictEl.textContent = '';
+        }
+    }
+}
+
 function cerrarAgendaModal() {
     agendaOriginalSnapshot = null;
+    const conflictEl = document.getElementById('agendaModalConflictAlert');
+    if (conflictEl) {
+        conflictEl.hidden = true;
+        conflictEl.textContent = '';
+    }
     if (agendaModal) agendaModal.hidden = true;
     if (typeof syncModalScrollLock === 'function') syncModalScrollLock();
 }
@@ -14644,7 +14937,26 @@ if (agendaForm) {
         renderAgendaModalCalendar();
     });
 
-    document.getElementById('agendaFecha')?.addEventListener('change', updateAgendaRepeatPreviewUI);
+    document.getElementById('agendaFecha')?.addEventListener('change', () => {
+        updateAgendaRepeatPreviewUI();
+        updateAgendaDurationPreviewAndConflictUI();
+    });
+    document.getElementById('agendaEstado')?.addEventListener('change', updateAgendaDurationPreviewAndConflictUI);
+    document.getElementById('agendaDurationPreset')?.addEventListener('change', (ev) => {
+        const selVal = String(ev.target?.value || '');
+        const durInp = document.getElementById('agendaDurationInput');
+        if (durInp) {
+            if (selVal === 'custom') {
+                if (!durInp.value) durInp.value = '25';
+                durInp.focus();
+            } else {
+                durInp.value = selVal;
+            }
+        }
+        updateAgendaDurationPreviewAndConflictUI();
+    });
+    document.getElementById('agendaDurationInput')?.addEventListener('input', updateAgendaDurationPreviewAndConflictUI);
+    document.getElementById('agendaDurationInput')?.addEventListener('change', updateAgendaDurationPreviewAndConflictUI);
     document.getElementById('agendaRepeatMode')?.addEventListener('change', updateAgendaRepeatPreviewUI);
     document.getElementById('agendaRepeatDays')?.addEventListener('input', updateAgendaRepeatPreviewUI);
     document.getElementById('agendaRepeatDays')?.addEventListener('change', updateAgendaRepeatPreviewUI);
@@ -14656,6 +14968,7 @@ if (agendaForm) {
         window.DailyHubI18n.onChange(() => {
             if (agendaModal && !agendaModal.hidden) {
                 updateAgendaRepeatPreviewUI();
+                updateAgendaDurationPreviewAndConflictUI();
             }
         });
     }
@@ -14744,8 +15057,14 @@ if (agendaForm) {
     const agendaCatInput = document.getElementById('agendaCategoria');
     const agendaTipoInput = document.getElementById('agendaTipo');
     if (agendaHoraInput) {
-        agendaHoraInput.addEventListener('change', syncAgendaBlockFromTimeUI);
-        agendaHoraInput.addEventListener('input', syncAgendaBlockFromTimeUI);
+        agendaHoraInput.addEventListener('change', () => {
+            syncAgendaBlockFromTimeUI();
+            updateAgendaDurationPreviewAndConflictUI();
+        });
+        agendaHoraInput.addEventListener('input', () => {
+            syncAgendaBlockFromTimeUI();
+            updateAgendaDurationPreviewAndConflictUI();
+        });
     }
     if (agendaCatInput) {
         agendaCatInput.addEventListener('change', () => {
@@ -14766,7 +15085,10 @@ if (agendaForm) {
                     if (catEl) catEl.value = 'personal';
                     if (tipoEl) tipoEl.value = 'tarea';
                     if (remEl) remEl.value = '15';
+                    const durEl = document.getElementById('agendaDurationInput');
+                    if (durEl && !durEl.value) durEl.value = '15';
                     syncAgendaMateriaFieldUI();
+                    updateAgendaDurationPreviewAndConflictUI();
                 } else if (subVal === 'tarea_larga') {
                     if (catEl) catEl.value = 'universidad';
                     if (tipoEl) tipoEl.value = 'tarea';
@@ -14788,6 +15110,20 @@ if (agendaForm) {
         const estadoVal = document.getElementById('agendaEstado')?.value || 'todo';
         const remRaw = document.getElementById('agendaRecordatorioMin')?.value ?? '';
         const remVal = remRaw === '' ? null : Number(remRaw);
+        const durRaw = String(document.getElementById('agendaDurationInput')?.value ?? '').trim();
+        let durVal = null;
+        if (durRaw !== '') {
+            const parsedDur = Number(durRaw);
+            if (!Number.isInteger(parsedDur) || parsedDur < 5 || parsedDur > 720) {
+                showToast('err', tUi(
+                    'Duration must be empty or an integer between 5 and 720 minutes.',
+                    'La duración debe estar vacía o ser un entero entre 5 y 720 minutos.'
+                ));
+                document.getElementById('agendaDurationInput')?.focus();
+                return;
+            }
+            durVal = parsedDur;
+        }
         const materiaVal = catVal === 'universidad' ? (document.getElementById('agendaMateriaId')?.value || '') : '';
         const matchedCourse = materiaVal ? findPlannerCourseById(materiaVal) : null;
         const materiaNombreVal = matchedCourse?.name ? String(matchedCourse.name).trim() : '';
@@ -14827,7 +15163,8 @@ if (agendaForm) {
             materia_id: materiaVal || null,
             materia_nombre: materiaVal ? (materiaNombreVal || null) : null,
             estado: estadoVal,
-            recordatorio_min: remVal
+            recordatorio_min: remVal,
+            duracion_min: durVal
         };
 
         if (!payload.fecha || !payload.bloque || !payload.hora || !payload.actividad) {
@@ -14846,7 +15183,8 @@ if (agendaForm) {
             payload.categoria === agendaOriginalSnapshot.categoria &&
             (materiaVal || '') === (agendaOriginalSnapshot.materia_id || '') &&
             payload.estado === agendaOriginalSnapshot.estado &&
-            remRaw === agendaOriginalSnapshot.recordatorio_min
+            remRaw === agendaOriginalSnapshot.recordatorio_min &&
+            durRaw === String(agendaOriginalSnapshot.duracion_min || '')
         ) {
             cerrarAgendaModal();
             return;
@@ -14902,6 +15240,49 @@ if (agendaForm) {
             return;
         }
 
+        const movingSeriesIds = [];
+        if (editId) movingSeriesIds.push(editId);
+        if (editId && editScope === 'following' && editSerieId) {
+            const origFecha = String(seriesTargetItem?.fecha || '').slice(0, 10);
+            const origHora = String(seriesTargetItem?.hora || '').trim().slice(0, 5);
+            (Array.isArray(agendaState.items) ? agendaState.items : []).forEach((peer) => {
+                if (String(peer?.serie_id || '').trim() !== editSerieId) return;
+                const pFecha = String(peer.fecha || '').slice(0, 10);
+                const pHora = String(peer.hora || '').trim().slice(0, 5);
+                if (pFecha > origFecha || (pFecha === origFecha && pHora > origHora)) {
+                    movingSeriesIds.push(peer.id);
+                }
+            });
+        }
+
+        const checkDatesForConflict = !editId && Array.isArray(payload.fechas_repeticion) && payload.fechas_repeticion.length > 0
+            ? payload.fechas_repeticion
+            : [payload.fecha];
+        for (let dIdx = 0; dIdx < checkDatesForConflict.length; dIdx += 1) {
+            const occFecha = checkDatesForConflict[dIdx];
+            const occEstado = dIdx === 0 ? payload.estado : 'todo';
+            const localConflict = findAgendaTimeConflict({
+                id: editId || null,
+                excludeIds: movingSeriesIds,
+                fecha: occFecha,
+                hora: payload.hora,
+                duracion_min: durVal,
+                estado: occEstado
+            }, Array.isArray(agendaState.items) ? agendaState.items : []);
+            if (localConflict.conflict && localConflict.conflictingItem) {
+                const conflictMsg = formatAgendaConflictMessageClient(localConflict.conflictingItem);
+                const conflictEl = document.getElementById('agendaModalConflictAlert');
+                if (conflictEl) {
+                    protectUserNode(conflictEl);
+                    conflictEl.textContent = `⚠️ ${conflictMsg}`;
+                    conflictEl.hidden = false;
+                }
+                showToast('err', conflictMsg);
+                document.getElementById('agendaHora')?.focus();
+                return;
+            }
+        }
+
         const url = editId
             ? `/api/update-agenda/${editId}?scope=${encodeURIComponent(editScope)}`
             : '/api/insert-agenda';
@@ -14942,7 +15323,20 @@ if (agendaForm) {
                             : tUi('Activity added to your week!', '¡Actividad agregada a tu semana!')));
                 }
             } catch (err) {
-                showToast('err', `${tUi('Error', 'Error')}: ${tServer(err.message)}`);
+                const msg = err?.payload?.conflict
+                    ? formatAgendaConflictMessageClient(err.payload.conflict)
+                    : tServer(err.message);
+                if (err?.status === 409) {
+                    const conflictEl = document.getElementById('agendaModalConflictAlert');
+                    if (conflictEl) {
+                        protectUserNode(conflictEl);
+                        conflictEl.textContent = `⚠️ ${msg}`;
+                        conflictEl.hidden = false;
+                    }
+                    showToast('err', msg);
+                } else {
+                    showToast('err', `${tUi('Error', 'Error')}: ${msg}`);
+                }
             }
         }, { loadingText: tUi('Saving...', 'Guardando...') });
     });
@@ -15090,7 +15484,8 @@ function evaluateAgendaCardDrop(draggedItem, targetCardEl, clientY, todayIso = f
         siblings,
         insertIndex,
         targetBloque: targetCat === 'personal' ? targetBlock : '',
-        isPersonal: targetCat === 'personal'
+        isPersonal: targetCat === 'personal',
+        draggedDurationMin: draggedItem.duracion_min
     });
 
     return {
@@ -15768,6 +16163,23 @@ function wireAgendaCardDrag(cardEl, handleEl, item) {
         }
 
         const splitAct = splitAgendaActividadClient(item.actividad, item.titulo, item.descripcion);
+        const itemDurVal = Number.isInteger(Number(item.duracion_min)) && Number(item.duracion_min) > 0
+            ? Number(item.duracion_min)
+            : null;
+        const dropConflict = findAgendaTimeConflict({
+            id: item.id,
+            fecha: targetDate,
+            hora: newHora,
+            duracion_min: itemDurVal,
+            estado: getAgendaItemStatus(item)
+        }, Array.isArray(agendaState.items) ? agendaState.items : []);
+        if (dropConflict.conflict && dropConflict.conflictingItem) {
+            const cMsg = formatAgendaConflictMessageClient(dropConflict.conflictingItem);
+            showAgendaDropModalError(cMsg);
+            showToast('err', cMsg);
+            return;
+        }
+
         const payload = {
             fecha: targetDate,
             bloque: nextBloque,
@@ -15783,6 +16195,7 @@ function wireAgendaCardDrag(cardEl, handleEl, item) {
             recordatorio_min: item.recordatorio_min !== undefined && item.recordatorio_min !== null && item.recordatorio_min !== ''
                 ? Number(item.recordatorio_min)
                 : null,
+            duracion_min: itemDurVal,
             preventBackdate: true
         };
 
@@ -17367,7 +17780,13 @@ function snoozeOrDismissReminder(reminder, action, minutes, triggerBtn) {
                 cargarAgendaSemana({ preserveScroll: true });
                 if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
                 if (resData?.newHora) {
-                    if (resData.newFecha && reminder.targetDate && resData.newFecha !== reminder.targetDate) {
+                    const cascadedCount = Number(resData?.cascadedCount) || 0;
+                    if (cascadedCount > 0) {
+                        showToast('ok', tUi(
+                            `Task postponed to ${resData.newHora} and ${cascadedCount} ${cascadedCount === 1 ? 'upcoming activity' : 'upcoming activities'} shifted.`,
+                            `Tarea pospuesta a ${resData.newHora} y ${cascadedCount} ${cascadedCount === 1 ? 'actividad siguiente recorrida' : 'actividades siguientes recorridas'}.`
+                        ));
+                    } else if (resData.newFecha && reminder.targetDate && resData.newFecha !== reminder.targetDate) {
                         showToast('ok', tUi(
                             `Task moved +${minutes} min (now ${resData.newFecha} at ${resData.newHora}).`,
                             `Tarea recorrida +${minutes} min (ahora el ${resData.newFecha} a las ${resData.newHora}).`

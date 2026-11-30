@@ -995,6 +995,18 @@
         ['Post-reminder duration must be an integer between 1 and 240 minutes.', 'La duración del pos-recordatorio debe ser un entero entre 1 y 240 minutos.'],
         ['In-progress reminder interval must be an integer between 5 and 240 minutes.', 'El intervalo de seguimiento en progreso debe ser un entero entre 5 y 240 minutos.'],
         ['Got it (OK). Reminders stopped for this activity.', 'Entendido (OK). Recordatorios detenidos para esta actividad.'],
+        ['Duration preset:', 'Duración rápida:'],
+        ['Duration preset', 'Duración rápida'],
+        ['No duration', 'Sin duración'],
+        ['45 min', '45 min'],
+        ['1 h (60 min)', '1 h (60 min)'],
+        ['1.5 h (90 min)', '1.5 h (90 min)'],
+        ['2 h (120 min)', '2 h (120 min)'],
+        ['Custom (minutes)', 'Personalizado (minutos)'],
+        ['Duration (optional):', 'Duración (opcional):'],
+        ['Duration in minutes (optional)', 'Duración en minutos (opcional)'],
+        ['Min (5–720)', 'Min (5–720)'],
+        ['Duration must be empty or an integer between 5 and 720 minutes.', 'La duración debe estar vacía o ser un entero entre 5 y 720 minutos.'],
         ['🔔 Reminder Schedule & Rules', '🔔 Horarios y Reglas de Recordatorios'],
         ["Notifies automatically at Morning (09:00), Noon (13:00), Afternoon (17:00), and Night (22:00) only if you haven't logged that block yet.", 'Notifica automáticamente en Mañana (09:00), Mediodía (13:00), Tarde (17:00) y Noche (22:00) solo si aún no registras ese bloque.'],
         ['Also notify if an earlier Mood block today is still pending', 'Notificar también si un bloque anterior de Ánimo de hoy sigue pendiente'],
@@ -2712,6 +2724,31 @@
         if ((m = trim.match(/^(\d+)\s*min overdue:\s*(.+)$/i))
             || (m = trim.match(/^Hace\s+(\d+)\s*min\s*\(pendiente\):\s*(.+)$/i))) {
             return pick(m[1] + ' min overdue: ', 'Hace ' + m[1] + ' min (pendiente): ') + m[2];
+        }
+        if ((m = trim.match(/^⏱️\s*(?:Time's up|Tiempo terminado):\s*(.+)$/i))) {
+            return pick("⏱️ Time's up: ", '⏱️ Tiempo terminado: ') + m[1];
+        }
+        if ((m = trim.match(/^Your\s+(\d{2}:\d{2})–(\d{2}:\d{2})\s*\((\d+)\s*min\)\s*block has ended\.\s*Did you finish this activity\?$/i))
+            || (m = trim.match(/^Terminó el bloque de\s+(\d{2}:\d{2})–(\d{2}:\d{2})\s*\((\d+)\s*min\)\.\s*¿Ya terminaste esta actividad\?$/i))) {
+            return pick(
+                'Your ' + m[1] + '–' + m[2] + ' (' + m[3] + ' min) block has ended. Did you finish this activity?',
+                'Terminó el bloque de ' + m[1] + '–' + m[2] + ' (' + m[3] + ' min). ¿Ya terminaste esta actividad?'
+            );
+        }
+        if ((m = trim.match(/^(?:Conflicts with|Choca con)\s+"(.+?)"\s*\((University|Universidad|Personal)\s*·\s*([^)]+)\)$/i))) {
+            var cCat = /^uni/i.test(m[2]) ? pick('University', 'Universidad') : 'Personal';
+            return pick(
+                'Conflicts with "' + m[1] + '" (' + cCat + ' · ' + m[3] + ')',
+                'Choca con "' + m[1] + '" (' + cCat + ' · ' + m[3] + ')'
+            );
+        }
+        if ((m = trim.match(/^Task postponed to\s+(\d{2}:\d{2})\s+and\s+(\d+)\s+upcoming activit(?:y|ies) shifted\.?$/i))
+            || (m = trim.match(/^Tarea pospuesta a\s+(\d{2}:\d{2})\s+y\s+(\d+)\s+actividad(?:es)? siguientes? recorridas?\.?$/i))) {
+            var nShift = Number(m[2]);
+            return pick(
+                'Task postponed to ' + m[1] + ' and ' + nShift + ' ' + (nShift === 1 ? 'upcoming activity' : 'upcoming activities') + ' shifted.',
+                'Tarea pospuesta a ' + m[1] + ' y ' + nShift + ' ' + (nShift === 1 ? 'actividad siguiente recorrida' : 'actividades siguientes recorridas') + '.'
+            );
         }
         if ((m = trim.match(/^(?:Score|Aciertos):\s*(\d+)\s*\/\s*(\d+)$/i))) {
             return pick('Score: ', 'Aciertos: ') + m[1] + ' / ' + m[2];

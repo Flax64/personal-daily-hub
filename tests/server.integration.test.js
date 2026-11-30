@@ -163,6 +163,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         { Field: 'materia_nombre' },
                         { Field: 'estado' },
                         { Field: 'recordatorio_min' },
+                        { Field: 'duracion_min' },
                         { Field: 'en_progreso_desde' },
                         { Field: 'serie_id' }
                     ]);
@@ -321,7 +322,10 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 if (normalized.startsWith('INSERT INTO RegistrosAgenda')) {
                     const hasEnProgresoCol = normalized.includes('en_progreso_desde');
                     const hasSerieCol = normalized.includes('serie_id');
+                    const hasDuracionCol = normalized.includes('duracion_min');
                     const matOffset = hasEnProgresoCol ? 10 : 9;
+                    const serieOffset = matOffset + 2;
+                    const durOffset = hasSerieCol ? (serieOffset + 1) : serieOffset;
                     const newItem = {
                         id: agendaInserts.length + 1,
                         fecha: params[0],
@@ -333,10 +337,11 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         estado: params[6] || 'todo',
                         completada: params[7] ?? 0,
                         recordatorio_min: params[8] ?? null,
+                        duracion_min: hasDuracionCol ? (params[durOffset] ?? null) : null,
                         en_progreso_desde: hasEnProgresoCol ? (params[9] ?? null) : null,
                         materia_id: params[matOffset] ?? null,
                         materia_nombre: params[matOffset + 1] ?? null,
-                        serie_id: hasSerieCol ? (params[matOffset + 2] ?? null) : null
+                        serie_id: hasSerieCol ? (params[serieOffset] ?? null) : null
                     };
                     agendaInserts.push(newItem);
                     return finish(null, { insertId: newItem.id });
@@ -378,7 +383,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 }
 
                 if (normalized.startsWith('UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, actividad = ?')) {
-                    const id = Number(params[12]);
+                    const hasDuracionCol = normalized.includes('duracion_min = ?');
+                    const id = Number(params[hasDuracionCol ? 13 : 12]);
                     const item = agendaInserts.find((a) => a.id === id);
                     if (!item) return finish(null, { affectedRows: 0 });
                     item.fecha = params[0];
@@ -393,6 +399,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     item.en_progreso_desde = params[9] ?? null;
                     item.materia_id = params[10] ?? null;
                     item.materia_nombre = params[11] ?? null;
+                    if (hasDuracionCol) {
+                        item.duracion_min = params[12] ?? null;
+                    }
                     return finish(null, { affectedRows: 1 });
                 }
 
@@ -7815,6 +7824,13 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(backToTodoRes.status, 200);
             assert.strictEqual(JSON.parse(backToTodoRes.body).en_progreso_desde, null);
             assert.strictEqual(storedRow.en_progreso_desde, null);
+
+            await request({
+                port,
+                method: 'DELETE',
+                reqPath: `/api/delete-agenda/${inProgTaskId}`,
+                headers: { Cookie: adminCookie }
+            });
         } finally {
             await request({
                 port,
@@ -8648,6 +8664,472 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
             // Verificar que el lock distribuido pdh_reminder_scheduler se liberó siempre en finally
             assert.strictEqual(activeAdvisoryLocks.has('pdh_reminder_scheduler'), false);
+        } finally {
+            globalThis.fetch = originalFetch;
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+        }
+    });
+
+    it('valida duración opcional, bloqueo estricto 409 de empalmes (Personal/Universidad), aviso ntfy de fin de duración y posponer en cascada del mismo día', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        assert.strictEqual(typeof srv.findAgendaTimeConflict, 'function');
+        assert.strictEqual(typeof srv.computeSameDayCascadePostpone, 'function');
+
+        const backupAgenda = [...agendaInserts];
+        const backupStates = new Map(reminderStatesMap);
+        const originalFetch = globalThis.fetch;
+        const ntfyEndCalls = [];
+
+        globalThis.fetch = async (url, options) => {
+            if (String(url).startsWith('https://ntfy.sh')) {
+                ntfyEndCalls.push({ url, options });
+                return { ok: true, status: 200, text: async () => '{"id":"ntfy_end_ok"}' };
+            }
+            return { ok: true, status: 200, text: async () => '{}' };
+        };
+
+        try {
+            agendaInserts.length = 0;
+            reminderStatesMap.clear();
+
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: 'America/Monterrey',
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'hub_flavio_dur_99',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://hub.example.com',
+                    ntfyRemindersEnabled: true,
+                    agendaRemindersEnabled: true,
+                    agendaNotifyEvents: true,
+                    agendaNotifyTasks: true,
+                    moodRemindersEnabled: false,
+                    sleepReminderEnabled: false,
+                    commuteRemindersEnabled: false,
+                    wordEodReminderEnabled: false,
+                    englishReminderEnabled: false
+                }
+            });
+
+            // 1. Duración opcional y bloqueo estricto de empalmes entre Personal y Universidad
+            const conflictDate = '2026-12-21';
+
+            const invalidDurRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'manana',
+                    hora: '08:00',
+                    titulo: 'Duración inválida',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 3
+                }
+            });
+            assert.strictEqual(invalidDurRes.status, 400);
+
+            // Crear actividad Personal 10:00 con duracion_min: 60 (10:00–11:00) -> 201
+            const createPersonal60 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-conflict-p60' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'manana',
+                    hora: '10:00',
+                    titulo: 'Estudio Intensivo',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 60
+                }
+            });
+            assert.strictEqual(createPersonal60.status, 201);
+            const p60Json = JSON.parse(createPersonal60.body);
+            assert.strictEqual(p60Json.item.duracion_min, 60);
+            assert.strictEqual(p60Json.item.endHora, '11:00');
+
+            // Intentar crear actividad Universidad a las 10:00 (inicio exacto) -> HTTP 409
+            const clash1000 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-conflict-u1000' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'escuela',
+                    hora: '10:00',
+                    titulo: 'Corregir RFP',
+                    tipo: 'tarea',
+                    categoria: 'universidad'
+                }
+            });
+            assert.strictEqual(clash1000.status, 409);
+            const clash1000Body = JSON.parse(clash1000.body);
+            assert.strictEqual(clash1000Body.code, 'AGENDA_TIME_CONFLICT');
+            assert.ok(clash1000Body.error.includes('Estudio Intensivo'));
+
+            // Intentar crear actividad Universidad a las 10:30 (dentro del rango 10:00–11:00) -> HTTP 409
+            const clash1030 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-conflict-u1030' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'escuela',
+                    hora: '10:30',
+                    titulo: 'Junta Scrum',
+                    tipo: 'evento',
+                    categoria: 'universidad',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(clash1030.status, 409);
+            assert.strictEqual(JSON.parse(clash1030.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // Crear dos actividades sin duración a la misma hora 14:00 (Personal y Universidad) -> la 2da devuelve HTTP 409
+            const createNoDur1 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-nodur-p1400' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'tarde',
+                    hora: '14:00',
+                    titulo: 'Llamada rápida',
+                    tipo: 'tarea',
+                    categoria: 'personal'
+                }
+            });
+            assert.strictEqual(createNoDur1.status, 201);
+
+            const clashNoDur2 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-nodur-u1400' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'escuela',
+                    hora: '14:00',
+                    titulo: 'Subir tarea PDF',
+                    tipo: 'tarea',
+                    categoria: 'universidad'
+                }
+            });
+            assert.strictEqual(clashNoDur2.status, 409);
+            assert.strictEqual(JSON.parse(clashNoDur2.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // Crear actividad Universidad justo a las 11:00 (al terminar [10:00, 11:00)) -> HTTP 201 permitido
+            const okAt1100 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-ok-u1100' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'escuela',
+                    hora: '11:00',
+                    titulo: 'Laboratorio Redes',
+                    tipo: 'evento',
+                    categoria: 'universidad',
+                    duracion_min: 45
+                }
+            });
+            assert.strictEqual(okAt1100.status, 201);
+            const getAgendaCheck = JSON.parse((await request({
+                port,
+                reqPath: `/api/get-agenda?begin=${conflictDate}&end=${conflictDate}`,
+                headers: { Cookie: adminCookie }
+            })).body);
+            assert.strictEqual(getAgendaCheck.find((x) => x.id === JSON.parse(okAt1100.body).item.id)?.duracion_min, 45);
+
+            // 2. Notificación automática de fin de duración («¿Ya terminaste?» / «Time's up»)
+            const endAlertDate = '2027-02-10';
+            const createDur45 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-end-alert-45' },
+                body: {
+                    fecha: endAlertDate,
+                    bloque: 'escuela',
+                    hora: '09:00',
+                    titulo: 'Práctica Kubernetes',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    estado: 'in_progress',
+                    duracion_min: 45
+                }
+            });
+            assert.strictEqual(createDur45.status, 201);
+            const dur45Id = JSON.parse(createDur45.body).item.id;
+            const dur45Row = agendaInserts.find((x) => x.id === dur45Id);
+            if (dur45Row) {
+                dur45Row.en_progreso_desde = new Date(srv.zonedDateTimeToUtcMs(endAlertDate, '09:00', 'America/Monterrey', 0)).toISOString();
+            }
+
+            ntfyEndCalls.length = 0;
+            // Evaluar a las 09:45:15 (justo al terminar los 45 min, en Español)
+            const tEndEs = new Date(srv.zonedDateTimeToUtcMs(endAlertDate, '09:45', 'America/Monterrey', 15));
+            await srv.runReminderSchedulerTick({ nowDate: tEndEs, bypassSlotCheck: true });
+
+            assert.strictEqual(ntfyEndCalls.length, 1, 'Debe enviar notificación de fin de duración al cumplirse start + 45m');
+            const endPushEs = JSON.parse(ntfyEndCalls[0].options.body);
+            assert.strictEqual(endPushEs.title, '⏱️ Tiempo terminado: Práctica Kubernetes');
+            assert.ok(endPushEs.message.includes('09:00–09:45 (45 min)'));
+            assert.ok(endPushEs.message.includes('¿Ya terminaste esta actividad?'));
+
+            // Presionar OK (ack) detiene repetición del mismo fin de duración
+            const okEndAction = endPushEs.actions.find((a) => a.label === 'OK');
+            assert.ok(okEndAction);
+            const okEndUrl = new URL(okEndAction.url);
+            const ackEndRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `${okEndUrl.pathname}${okEndUrl.search}`
+            });
+            assert.strictEqual(ackEndRes.status, 200);
+
+            const tEndEsRetry = new Date(srv.zonedDateTimeToUtcMs(endAlertDate, '09:50', 'America/Monterrey', 10));
+            await srv.runReminderSchedulerTick({ nowDate: tEndEsRetry, bypassSlotCheck: true });
+            assert.strictEqual(ntfyEndCalls.length, 1, 'No debe repetir aviso de fin de duración tras presionar OK');
+
+            // Acción rápida "Marcar completada" desde el aviso de fin de duración funciona de extremo a extremo
+            const completeEndAction = endPushEs.actions.find((a) => a.label.includes('Completar') || a.label.includes('completada') || a.url.includes('action=complete'));
+            assert.ok(completeEndAction);
+            const completeEndUrl = new URL(completeEndAction.url);
+            const completeEndRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `${completeEndUrl.pathname}${completeEndUrl.search}`
+            });
+            assert.strictEqual(completeEndRes.status, 200);
+            assert.strictEqual(agendaInserts.find((x) => x.id === dur45Id)?.estado, 'done');
+
+            // Verificar en Inglés (pendiente / todo) y que NO dispare si ya está completada
+            await request({
+                port,
+                method: 'PATCH',
+                reqPath: '/api/settings/language',
+                headers: { Cookie: adminCookie },
+                body: { uiLanguage: 'en' }
+            });
+
+            const createTodo45 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-end-todo-en' },
+                body: {
+                    fecha: endAlertDate,
+                    bloque: 'tarde',
+                    hora: '13:00',
+                    titulo: 'Write Architecture RFC',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'todo',
+                    duracion_min: 45
+                }
+            });
+            assert.strictEqual(createTodo45.status, 201);
+
+            const createDone45 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur-end-done-en' },
+                body: {
+                    fecha: endAlertDate,
+                    bloque: 'tarde',
+                    hora: '15:00',
+                    titulo: 'Already Finished Lab',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    estado: 'done',
+                    duracion_min: 45
+                }
+            });
+            assert.strictEqual(createDone45.status, 201);
+
+            const tEndEnTodo = new Date(srv.zonedDateTimeToUtcMs(endAlertDate, '13:45', 'America/Monterrey', 20));
+            await srv.runReminderSchedulerTick({ nowDate: tEndEnTodo, bypassSlotCheck: true });
+            assert.strictEqual(ntfyEndCalls.length, 2);
+            const endPushEn = JSON.parse(ntfyEndCalls[1].options.body);
+            assert.strictEqual(endPushEn.title, "⏱️ Time's up: Write Architecture RFC");
+            assert.ok(endPushEn.message.includes('Your 13:00–13:45 (45 min) block has ended. Did you finish this activity?'));
+
+            const tEndEnDone = new Date(srv.zonedDateTimeToUtcMs(endAlertDate, '15:45', 'America/Monterrey', 20));
+            await srv.runReminderSchedulerTick({ nowDate: tEndEnDone, bypassSlotCheck: true });
+            assert.strictEqual(ntfyEndCalls.length, 2, 'No debe disparar aviso de fin de duración si la actividad ya está completada');
+
+            // Cleanup dur45Id unused warning
+            assert.ok(dur45Id > 0);
+
+            // 3. Desplazamiento en cascada de actividades posteriores del mismo día al posponer
+            const cascadeDate = '2028-05-15';
+
+            // Actividad previa a A (08:30, Personal) y actividad completada (09:15, Personal) -> NO deben moverse
+            const createPrev = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-prev' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '08:30',
+                    titulo: 'Desayuno previo',
+                    tipo: 'evento',
+                    categoria: 'personal',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createPrev.status, 201);
+            const prevId = JSON.parse(createPrev.body).item.id;
+
+            const createDoneFixed = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-done-fixed' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '13:30',
+                    titulo: 'Trámite ya completado',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'done',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createDoneFixed.status, 201);
+            const doneFixedId = JSON.parse(createDoneFixed.body).item.id;
+
+            // Crear A (10:00, 60 min, Personal), B (11:00, 30 min, Universidad), C (12:00, sin duración, Personal)
+            const resA = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-A' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '10:00',
+                    titulo: 'Actividad A',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 60
+                }
+            });
+            const resB = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-B' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'escuela',
+                    hora: '11:00',
+                    titulo: 'Actividad B Uni',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    materia_nombre: 'Ingeniería de Software',
+                    duracion_min: 30
+                }
+            });
+            const resC = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-C' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '12:00',
+                    titulo: 'Actividad C',
+                    tipo: 'tarea',
+                    categoria: 'personal'
+                }
+            });
+            assert.strictEqual(resA.status, 201);
+            assert.strictEqual(resB.status, 201);
+            assert.strictEqual(resC.status, 201);
+            const idA = JSON.parse(resA.body).item.id;
+            const idB = JSON.parse(resB.body).item.id;
+            const idC = JSON.parse(resC.body).item.id;
+
+            // Posponer A +30 min vía PATCH /api/postpone-agenda/:id -> A=10:30, B=11:30 (escuela), C=12:30 (tarde)
+            const postARes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/postpone-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 30 }
+            });
+            assert.strictEqual(postARes.status, 200);
+            const postAJson = JSON.parse(postARes.body);
+            assert.strictEqual(postAJson.hora, '10:30');
+            assert.strictEqual(postAJson.cascadedCount, 2);
+
+            const itemA1 = agendaInserts.find((x) => x.id === idA);
+            const itemB1 = agendaInserts.find((x) => x.id === idB);
+            const itemC1 = agendaInserts.find((x) => x.id === idC);
+            const itemPrev1 = agendaInserts.find((x) => x.id === prevId);
+            const itemDone1 = agendaInserts.find((x) => x.id === doneFixedId);
+
+            assert.strictEqual(itemA1.hora, '10:30');
+            assert.strictEqual(itemA1.duracion_min, 60);
+            assert.strictEqual(itemB1.hora, '11:30');
+            assert.strictEqual(itemB1.categoria, 'universidad');
+            assert.strictEqual(itemB1.bloque, 'escuela');
+            assert.strictEqual(itemB1.materia_nombre, 'Ingeniería de Software');
+            assert.strictEqual(itemC1.hora, '12:30');
+            assert.strictEqual(itemC1.bloque, 'tarde');
+            assert.strictEqual(itemPrev1.hora, '08:30', 'Actividad previa a A no debe modificarse');
+            assert.strictEqual(itemDone1.hora, '13:30', 'Actividad ya completada no debe modificarse');
+
+            // Posponer A otros +30 min vía POST /api/reminders/snooze -> A=11:00, B=12:00, C=13:00 (sin chocar con 13:30 completada)
+            const snoozeARes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: `agenda:${idA}:${cascadeDate}:s0`,
+                    action: 'snooze',
+                    minutes: 30,
+                    type: 'agenda',
+                    refId: idA,
+                    title: '[Personal Task] 10:30',
+                    message: 'Actividad A'
+                }
+            });
+            assert.strictEqual(snoozeARes.status, 200);
+            const snoozeAJson = JSON.parse(snoozeARes.body);
+            assert.strictEqual(snoozeAJson.newHora, '11:00');
+            assert.strictEqual(snoozeAJson.cascadedCount, 2);
+            assert.strictEqual(agendaInserts.find((x) => x.id === idA).hora, '11:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idB).hora, '12:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idC).hora, '13:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === doneFixedId).hora, '13:30');
         } finally {
             globalThis.fetch = originalFetch;
             agendaInserts.length = 0;

@@ -3076,3 +3076,97 @@ describe('Ntfy Reliable Delivery + Pre/Post Agenda Reminder Controls (#view-sett
         }
     });
 });
+
+describe('Agenda V7: Duración opcional, findAgendaTimeConflict, aviso de fin de duración y cascada', () => {
+    it('incluye #agendaDurationInput alineado en #agendaModal, findAgendaTimeConflict, límites Drag & Drop con duración e i18n EN/ES', () => {
+        const vm = require('node:vm');
+        const indexHtml = readText('public/index.html');
+        const initSql = readText('init.sql');
+        const styleCss = readText('public/style.css');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverJs = readText('server.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        // 1. Esquema init.sql y migración idempotente en server.js
+        assert.match(initSql, /duracion_min\s+INT\s+NULL/i);
+        assert.ok(serverJs.includes("name: 'duracion_min'"));
+        assert.ok(serverJs.includes('function findAgendaTimeConflict('));
+        assert.ok(serverJs.includes('function computeSameDayCascadePostpone('));
+
+        // 2. Controles y preservación de alineación en #agendaModal
+        for (const requiredId of [
+            'id="agendaDurationRow"',
+            'id="agendaDurationPreset"',
+            'id="agendaDurationInput"',
+            'id="agendaDurationRangePreview"',
+            'id="agendaModalConflictAlert"'
+        ]) {
+            assert.ok(indexHtml.includes(requiredId), `public/index.html debe contener ${requiredId}`);
+        }
+        const modalIdx = indexHtml.indexOf('id="agendaModal"');
+        const horaIdx = indexHtml.indexOf('id="agendaHora"', modalIdx);
+        const durIdx = indexHtml.indexOf('id="agendaDurationInput"', modalIdx);
+        const repIdx = indexHtml.indexOf('id="agendaRepeatMode"', modalIdx);
+        assert.ok(horaIdx > modalIdx && durIdx > horaIdx && repIdx > durIdx, '#agendaDurationInput debe ubicarse alineado entre #agendaHora y #agendaRepeatMode');
+        assert.match(styleCss, /#agendaModal select,[\s\S]*?#agendaModal input\[type="number"\]\s*\{[\s\S]*?height:\s*44px;/);
+        assert.ok(styleCss.includes('.agenda-time-pill.has-duration'));
+        assert.ok(styleCss.includes('.agenda-modal-conflict-alert'));
+
+        // 3. Traducciones EN/ES en lib/server-i18n.js y public/i18n.js
+        assert.equal(
+            serverI18n.tServer('es', 'agenda.duration_end_title', { activity: 'Estudiar' }),
+            '⏱️ Tiempo terminado: Estudiar'
+        );
+        assert.equal(
+            serverI18n.tServer('en', 'agenda.duration_end_title', { activity: 'Estudiar' }),
+            "⏱️ Time's up: Estudiar"
+        );
+        assert.equal(
+            serverI18n.tServer('es', 'agenda.conflict_with_range', {
+                activity: 'Corregir RFP',
+                category: 'Universidad',
+                startHora: '13:00',
+                endHora: '14:00'
+            }),
+            'Choca con "Corregir RFP" (Universidad · 13:00–14:00)'
+        );
+        assert.equal(
+            serverI18n.tServer('en', 'agenda.conflict_with_range', {
+                activity: 'Corregir RFP',
+                category: 'University',
+                startHora: '13:00',
+                endHora: '14:00'
+            }),
+            'Conflicts with "Corregir RFP" (University · 13:00–14:00)'
+        );
+        assert.ok(i18nJs.includes("['Duration (optional):', 'Duración (opcional):']"));
+        assert.ok(i18nJs.includes("['No duration', 'Sin duración']"));
+
+        // 4. Pruebas unitarias en VM de findAgendaTimeConflict y computeAgendaReorderTimeBounds con duración
+        const fnStart = frontendJs.indexOf('function parseAgendaHhMmToMinutes(');
+        const fnEnd = frontendJs.indexOf('function toggleAgendaItem(', fnStart);
+        assert.ok(fnStart > 0 && fnEnd > fnStart);
+        const sb = {};
+        vm.runInNewContext(frontendJs.slice(fnStart, fnEnd), sb);
+
+        assert.equal(typeof sb.findAgendaTimeConflict, 'function');
+        const existingSample = [
+            { id: 10, fecha: '2026-12-21', hora: '10:00', duracion_min: 60, actividad: 'Clase IA', categoria: 'universidad', estado: 'todo' },
+            { id: 11, fecha: '2026-12-21', hora: '14:00', duracion_min: null, actividad: 'Llamada', categoria: 'personal', estado: 'todo' },
+            { id: 12, fecha: '2026-12-21', hora: '16:00', duracion_min: 45, actividad: 'Omitida', categoria: 'personal', estado: 'skipped' }
+        ];
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '10:30', estado: 'todo' }, existingSample).conflict, true);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '11:00', duracion_min: 30, estado: 'todo' }, existingSample).conflict, false);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '14:00', estado: 'todo' }, existingSample).conflict, true);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '16:15', estado: 'todo' }, existingSample).conflict, false);
+
+        const boundsAfterWithDur = sb.computeAgendaReorderTimeBounds({
+            siblings: [{ hora: '13:00', duracion_min: 60, titulo: 'Corregir RFP' }],
+            insertIndex: 1,
+            isPersonal: false
+        });
+        assert.equal(boundsAfterWithDur.minTime, '14:00');
+        assert.equal(boundsAfterWithDur.suggestedTime, '14:00');
+    });
+});

@@ -433,6 +433,7 @@ function inicializarTablasSeguridad() {
             estado ENUM('todo', 'in_progress', 'done', 'skipped') NOT NULL DEFAULT 'todo',
             completada TINYINT(1) NOT NULL DEFAULT 0,
             recordatorio_min SMALLINT NULL DEFAULT NULL,
+            duracion_min INT NULL DEFAULT NULL,
             en_progreso_desde DATETIME NULL DEFAULT NULL,
             serie_id VARCHAR(64) NULL DEFAULT NULL,
             fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -662,6 +663,10 @@ function inicializarTablasSeguridad() {
         {
             name: 'recordatorio_min',
             sql: 'ALTER TABLE RegistrosAgenda ADD COLUMN recordatorio_min SMALLINT NULL DEFAULT NULL AFTER completada'
+        },
+        {
+            name: 'duracion_min',
+            sql: 'ALTER TABLE RegistrosAgenda ADD COLUMN duracion_min INT NULL DEFAULT NULL AFTER recordatorio_min'
         },
         {
             name: 'en_progreso_desde',
@@ -3864,12 +3869,383 @@ function composeAgendaActividad(body = {}) {
     return rawAct;
 }
 
+function formatClockMinutesModServer(totalMinutes) {
+    const mod = ((Math.round(Number(totalMinutes) || 0) % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(mod / 60)).padStart(2, '0');
+    const mm = String(mod % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+}
+
+function parseAgendaDurationMin(rawVal) {
+    if (rawVal === undefined || rawVal === null) {
+        return { valid: true, value: null };
+    }
+    if (typeof rawVal === 'string' && rawVal.trim() === '') {
+        return { valid: true, value: null };
+    }
+    if (typeof rawVal === 'boolean') {
+        return { valid: false, value: null };
+    }
+    const num = Number(rawVal);
+    if (!Number.isInteger(num) || num < 5 || num > 720) {
+        return { valid: false, value: null };
+    }
+    return { valid: true, value: num };
+}
+
+function normalizeAgendaConflictStatus(rawEstado, rawCompletada) {
+    const norm = normalizeAgendaStatusInput(rawEstado);
+    if (norm) return norm;
+    if (rawCompletada === 1 || rawCompletada === true || rawCompletada === '1' || rawCompletada === 'true') {
+        return 'done';
+    }
+    return 'todo';
+}
+
+function findAgendaTimeConflict(candidate, existingItems = []) {
+    if (!candidate || typeof candidate !== 'object') {
+        return { conflict: false, conflictingItem: null };
+    }
+    const candState = normalizeAgendaConflictStatus(candidate.estado, candidate.completada);
+    if (candState === 'skipped') {
+        return { conflict: false, conflictingItem: null };
+    }
+    const candFecha = String(candidate.fecha || '').trim().slice(0, 10);
+    const candHora = String(candidate.hora || '').trim().slice(0, 5);
+    const mCand = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(candHora);
+    if (!mCand) {
+        return { conflict: false, conflictingItem: null };
+    }
+    const startA = Number(mCand[1]) * 60 + Number(mCand[2]);
+    const durA = Number.isInteger(Number(candidate.duracion_min)) && Number(candidate.duracion_min) > 0
+        ? Number(candidate.duracion_min)
+        : null;
+    const endA = durA !== null ? (startA + durA) : (startA + 1);
+    const candDayMs = candFecha ? parseAgendaYmdUtcMs(candFecha) : NaN;
+
+    const excludeIds = new Set();
+    if (candidate.id !== undefined && candidate.id !== null && String(candidate.id) !== '') {
+        excludeIds.add(String(candidate.id));
+    }
+    if (Array.isArray(candidate.excludeIds)) {
+        candidate.excludeIds.forEach((eid) => {
+            if (eid !== undefined && eid !== null && String(eid) !== '') {
+                excludeIds.add(String(eid));
+            }
+        });
+    }
+
+    const list = Array.isArray(existingItems) ? existingItems : [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.id !== undefined && item.id !== null && excludeIds.has(String(item.id))) {
+            continue;
+        }
+        const itemState = normalizeAgendaConflictStatus(item.estado, item.completada);
+        if (itemState === 'skipped') continue;
+
+        const itemFecha = item.fecha instanceof Date
+            ? item.fecha.toISOString().slice(0, 10)
+            : String(item.fecha || '').trim().slice(0, 10);
+
+        const itemHora = String(item.hora || '').trim().slice(0, 5);
+        const mItem = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(itemHora);
+        if (!mItem) continue;
+
+        const rawStartB = Number(mItem[1]) * 60 + Number(mItem[2]);
+        const durB = Number.isInteger(Number(item.duracion_min)) && Number(item.duracion_min) > 0
+            ? Number(item.duracion_min)
+            : null;
+        const rawEndB = durB !== null ? (rawStartB + durB) : (rawStartB + 1);
+
+        let dayOffsetMin = 0;
+        if (candFecha && itemFecha && itemFecha !== candFecha) {
+            const itemDayMs = parseAgendaYmdUtcMs(itemFecha);
+            if (!Number.isFinite(candDayMs) || !Number.isFinite(itemDayMs)) {
+                continue;
+            }
+            const diffDays = Math.round((itemDayMs - candDayMs) / 86400000);
+            if (Math.abs(diffDays) > 1) {
+                continue;
+            }
+            dayOffsetMin = diffDays * 1440;
+        }
+
+        const startB = rawStartB + dayOffsetMin;
+        const endB = rawEndB + dayOffsetMin;
+
+        if (startA < endB && startB < endA) {
+            const endHora = durB !== null ? formatClockMinutesModServer(rawEndB) : null;
+            return {
+                conflict: true,
+                conflictingItem: {
+                    id: item.id ?? null,
+                    actividad: String(item.actividad || item.titulo || '').trim(),
+                    fecha: itemFecha || candFecha,
+                    hora: itemHora,
+                    duracion_min: durB,
+                    categoria: item.categoria === 'universidad' ? 'universidad' : 'personal',
+                    endHora
+                }
+            };
+        }
+    }
+    return { conflict: false, conflictingItem: null };
+}
+
+function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
+    const catKey = conflictingItem?.categoria === 'universidad' ? 'agenda.cat.universidad' : 'agenda.cat.personal';
+    const catLabel = tServer(uiLang, catKey);
+    const splitTitle = splitAgendaTitleAndDescription(conflictingItem?.actividad || '');
+    const cleanAct = splitTitle.titulo || conflictingItem?.actividad || tServer(uiLang, 'agenda.default_task_name');
+    const errorMsg = conflictingItem?.endHora
+        ? tServer(uiLang, 'agenda.conflict_with_range', {
+            activity: cleanAct,
+            category: catLabel,
+            startHora: conflictingItem.hora,
+            endHora: conflictingItem.endHora
+        })
+        : tServer(uiLang, 'agenda.conflict_exact_time', {
+            activity: cleanAct,
+            category: catLabel,
+            startHora: conflictingItem?.hora || ''
+        });
+    return {
+        error: errorMsg,
+        message: errorMsg,
+        code: 'AGENDA_TIME_CONFLICT',
+        conflict: {
+            id: conflictingItem?.id ?? null,
+            actividad: conflictingItem?.actividad || cleanAct,
+            fecha: conflictingItem?.fecha || '',
+            hora: conflictingItem?.hora || '',
+            duracion_min: conflictingItem?.duracion_min ?? null,
+            endHora: conflictingItem?.endHora ?? null,
+            categoria: conflictingItem?.categoria || 'personal'
+        }
+    };
+}
+
+function computeSameDayCascadePostpone({
+    targetItem,
+    newStartMin,
+    sameDayItems = [],
+    nextDayItems = []
+} = {}) {
+    if (!targetItem || typeof targetItem !== 'object') {
+        return {
+            applied: false,
+            deltaMin: 0,
+            targetFinalFecha: '',
+            targetFinalHora: '00:00',
+            targetFinalBloque: 'manana',
+            cascadedCount: 0,
+            cascadedItems: []
+        };
+    }
+
+    const origFecha = targetItem.fecha instanceof Date
+        ? targetItem.fecha.toISOString().slice(0, 10)
+        : String(targetItem.fecha || '').trim().slice(0, 10);
+    const mOld = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(targetItem.hora || '00:00').trim());
+    const oldStartMin = mOld ? (Number(mOld[1]) * 60 + Number(mOld[2])) : 0;
+    const desiredTargetMin = Math.round(Number(newStartMin) || 0);
+    const deltaMin = desiredTargetMin - oldStartMin;
+    const targetDur = Number.isInteger(Number(targetItem.duracion_min)) && Number(targetItem.duracion_min) > 0
+        ? Number(targetItem.duracion_min)
+        : null;
+    const targetSlotLen = targetDur !== null ? targetDur : 1;
+    const targetCat = targetItem.categoria === 'universidad' ? 'universidad' : 'personal';
+
+    if (deltaMin <= 0) {
+        const clampedHora = formatClockMinutesModServer(desiredTargetMin);
+        return {
+            applied: false,
+            deltaMin,
+            targetFinalFecha: origFecha,
+            targetFinalHora: clampedHora,
+            targetFinalBloque: computePostponedAgendaBlock(clampedHora, targetCat),
+            cascadedCount: 0,
+            cascadedItems: []
+        };
+    }
+
+    const targetIdStr = targetItem.id !== undefined && targetItem.id !== null ? String(targetItem.id) : '';
+    const occupied = [];
+    const upcomingMovable = [];
+
+    for (const row of (Array.isArray(sameDayItems) ? sameDayItems : [])) {
+        if (!row || typeof row !== 'object') continue;
+        if (targetIdStr && row.id !== undefined && row.id !== null && String(row.id) === targetIdStr) {
+            continue;
+        }
+        const st = normalizeAgendaConflictStatus(row.estado, row.completada);
+        if (st === 'skipped') continue;
+
+        const mRow = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(row.hora || '').trim());
+        if (!mRow) continue;
+        const rStart = Number(mRow[1]) * 60 + Number(mRow[2]);
+        const rDur = Number.isInteger(Number(row.duracion_min)) && Number(row.duracion_min) > 0
+            ? Number(row.duracion_min)
+            : null;
+        const rEnd = rDur !== null ? (rStart + rDur) : (rStart + 1);
+
+        if ((st === 'todo' || st === 'in_progress') && rStart >= oldStartMin) {
+            upcomingMovable.push({
+                ...row,
+                _startMin: rStart,
+                _durMin: rDur
+            });
+        } else {
+            occupied.push({ start: rStart, end: rEnd });
+        }
+    }
+
+    for (const nRow of (Array.isArray(nextDayItems) ? nextDayItems : [])) {
+        if (!nRow || typeof nRow !== 'object') continue;
+        if (targetIdStr && nRow.id !== undefined && nRow.id !== null && String(nRow.id) === targetIdStr) {
+            continue;
+        }
+        const st = normalizeAgendaConflictStatus(nRow.estado, nRow.completada);
+        if (st === 'skipped') continue;
+        const mRow = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(nRow.hora || '').trim());
+        if (!mRow) continue;
+        const rStart = 1440 + Number(mRow[1]) * 60 + Number(mRow[2]);
+        const rDur = Number.isInteger(Number(nRow.duracion_min)) && Number(nRow.duracion_min) > 0
+            ? Number(nRow.duracion_min)
+            : null;
+        const rEnd = rDur !== null ? (rStart + rDur) : (rStart + 1);
+        occupied.push({ start: rStart, end: rEnd });
+    }
+
+    const placeInterval = (initialStartAbs, lengthMin) => {
+        let curStart = initialStartAbs;
+        let bumped = true;
+        let guard = 0;
+        while (bumped && guard < 500) {
+            bumped = false;
+            guard += 1;
+            const curEnd = curStart + lengthMin;
+            for (const occ of occupied) {
+                if (curStart < occ.end && occ.start < curEnd) {
+                    curStart = occ.end;
+                    bumped = true;
+                    break;
+                }
+            }
+        }
+        occupied.push({ start: curStart, end: curStart + lengthMin });
+        return curStart;
+    };
+
+    const placedTargetAbs = placeInterval(desiredTargetMin, targetSlotLen);
+    const targetDayCarry = Math.floor(placedTargetAbs / 1440);
+    const targetFinalFecha = targetDayCarry > 0 ? shiftAgendaYmdDaysServer(origFecha, targetDayCarry) : origFecha;
+    const targetFinalHora = formatClockMinutesModServer(placedTargetAbs % 1440);
+    const targetFinalBloque = computePostponedAgendaBlock(targetFinalHora, targetCat);
+
+    upcomingMovable.sort((a, b) => (a._startMin - b._startMin) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+
+    const cascadedItems = [];
+    for (const mov of upcomingMovable) {
+        const slotLen = mov._durMin !== null ? mov._durMin : 1;
+        const desiredAbs = mov._startMin + deltaMin;
+        const placedAbs = placeInterval(desiredAbs, slotLen);
+        const dayCarry = Math.floor(placedAbs / 1440);
+        const nextItemFecha = dayCarry > 0 ? shiftAgendaYmdDaysServer(origFecha, dayCarry) : origFecha;
+        const nextItemHora = formatClockMinutesModServer(placedAbs % 1440);
+        const movCat = mov.categoria === 'universidad' ? 'universidad' : 'personal';
+        const nextItemBloque = movCat === 'universidad'
+            ? 'escuela'
+            : computePostponedAgendaBlock(nextItemHora, 'personal');
+        const oldHoraClean = String(mov.hora || '').trim().slice(0, 5);
+
+        if (nextItemFecha !== origFecha || nextItemHora !== oldHoraClean || nextItemBloque !== mov.bloque) {
+            cascadedItems.push({
+                id: mov.id,
+                actividad: String(mov.actividad || '').trim(),
+                categoria: movCat,
+                duracion_min: mov._durMin,
+                oldFecha: origFecha,
+                oldHora: oldHoraClean,
+                newFecha: nextItemFecha,
+                newHora: nextItemHora,
+                newBloque: nextItemBloque
+            });
+        }
+    }
+
+    return {
+        applied: true,
+        deltaMin,
+        targetFinalFecha,
+        targetFinalHora,
+        targetFinalBloque,
+        cascadedCount: cascadedItems.length,
+        cascadedItems
+    };
+}
+
+async function withMySqlTransaction(pool, taskFn) {
+    if (!pool || typeof pool.getConnection !== 'function') {
+        return await taskFn((sql, params = []) => dbQueryAsync(sql, params));
+    }
+    const conn = await new Promise((resolve, reject) => {
+        pool.getConnection((err, c) => (err ? reject(err) : resolve(c)));
+    });
+    const queryConn = (sql, params = []) => new Promise((resolve, reject) => {
+        conn.query(sql, params, (err, rows) => (err ? reject(err) : resolve(rows)));
+    });
+    try {
+        await queryConn('START TRANSACTION');
+        const result = await taskFn(queryConn);
+        await queryConn('COMMIT');
+        return result;
+    } catch (txErr) {
+        try {
+            await queryConn('ROLLBACK');
+        } catch (_) {}
+        throw txErr;
+    } finally {
+        try {
+            if (typeof conn.release === 'function') conn.release();
+        } catch (_) {}
+    }
+}
+
+async function queryAgendaWindowRows(queryFn, minDateIso, maxDateIso) {
+    const startBound = shiftAgendaYmdDaysServer(minDateIso, -1);
+    const endBound = shiftAgendaYmdDaysServer(maxDateIso, 1);
+    const rows = await queryFn(
+        `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
+                TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
+                COALESCE(tipo, 'evento') AS tipo,
+                COALESCE(categoria, 'personal') AS categoria,
+                materia_id, materia_nombre,
+                COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
+                completada, recordatorio_min, duracion_min, en_progreso_desde, serie_id
+         FROM RegistrosAgenda
+         WHERE fecha BETWEEN ? AND ?
+         ORDER BY fecha ASC, hora ASC, id ASC`,
+        [startBound, endBound]
+    );
+    return Array.isArray(rows) ? rows : [];
+}
+
 function enrichAgendaRow(row) {
     if (!row || typeof row !== 'object') return row;
     const { titulo, descripcion } = splitAgendaTitleAndDescription(row.actividad, row.titulo, row.descripcion);
     const isUni = (row.categoria || 'personal') === 'universidad';
+    const parsedDur = parseAgendaDurationMin(row.duracion_min);
+    const durMin = parsedDur.valid ? parsedDur.value : null;
+    const mHora = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(row.hora || '').trim());
+    const endHora = durMin && mHora
+        ? formatClockMinutesModServer(Number(mHora[1]) * 60 + Number(mHora[2]) + durMin)
+        : null;
     return {
         ...row,
+        duracion_min: durMin,
+        endHora,
         en_progreso_desde: serializeAgendaDateTime(row.en_progreso_desde),
         serie_id: row.serie_id ? String(row.serie_id).trim() : null,
         followingCount: Number.isInteger(Number(row.followingCount)) && Number(row.followingCount) >= 0
@@ -3899,6 +4275,8 @@ function normalizeAgendaItemFields(body = {}) {
     if (body.recordatorio_min !== undefined && body.recordatorio_min !== null && body.recordatorio_min !== '') {
         recordatorioMin = Number(body.recordatorio_min);
     }
+    const rawDurInput = body.duracion_min !== undefined ? body.duracion_min : body.durationMinutes;
+    const durParsed = parseAgendaDurationMin(rawDurInput);
     const rawMatId = categoria === 'universidad' && body.materia_id !== undefined && body.materia_id !== null
         ? String(body.materia_id).trim()
         : '';
@@ -3910,6 +4288,8 @@ function normalizeAgendaItemFields(body = {}) {
         categoria,
         estado,
         recordatorioMin,
+        duracionMin: durParsed.value,
+        duracionValid: durParsed.valid,
         materiaId: rawMatId || null,
         materiaNombre: rawMatNombre || null
     };
@@ -3976,7 +4356,7 @@ function resolveAgendaCourseLink(body = {}, categoria = 'personal', settings = n
 
 function validarDatosAgenda(body = {}) {
     const { fecha, hora } = body;
-    const { tipo, categoria, estado, recordatorioMin, materiaId, materiaNombre } = normalizeAgendaItemFields(body);
+    const { tipo, categoria, estado, recordatorioMin, duracionValid, materiaId, materiaNombre } = normalizeAgendaItemFields(body);
     const bloque = body.bloque && BLOQUES_VALIDOS.has(body.bloque)
         ? body.bloque
         : (body.bloque === undefined || body.bloque === null || body.bloque === ''
@@ -3992,6 +4372,9 @@ function validarDatosAgenda(body = {}) {
     }
     if (!hora || !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(hora)) {
         return 'Time must use HH:MM format.';
+    }
+    if (!duracionValid) {
+        return 'Duration must be empty or an integer between 5 and 720 minutes.';
     }
     if (typeof actividadCompuesta !== 'string' || !actividadCompuesta.trim()) {
         return 'Activity description is required.';
@@ -4047,6 +4430,7 @@ app.get('/api/get-agenda', apiReadLimiter.middleware, requireAdmin, (req, res) =
                COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                completada,
                recordatorio_min,
+               duracion_min,
                en_progreso_desde,
                serie_id
         FROM RegistrosAgenda
@@ -4153,11 +4537,12 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
 
     try {
         const { fecha, hora } = req.body;
-        const { tipo, categoria, estado, recordatorioMin } = normalizeAgendaItemFields(req.body);
+        const { tipo, categoria, estado, recordatorioMin, duracionMin } = normalizeAgendaItemFields(req.body);
+        const settingsForLang = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings: settingsForLang, req });
         let courseLink = { error: null, materia_id: null, materia_nombre: null };
         if (categoria === 'universidad' && (req.body.materia_id || req.body.materia_nombre)) {
-            const settings = await loadUserSettings(req.user.id);
-            courseLink = resolveAgendaCourseLink(req.body, categoria, settings);
+            courseLink = resolveAgendaCourseLink(req.body, categoria, settingsForLang);
             if (courseLink.error) {
                 return res.status(400).send(courseLink.error);
             }
@@ -4228,38 +4613,83 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         }
 
         const serieId = targetDates.length >= 2 ? crypto.randomUUID() : null;
-        const sql = `
-            INSERT INTO RegistrosAgenda (fecha, bloque, hora, actividad, tipo, categoria, estado, completada, recordatorio_min, en_progreso_desde, materia_id, materia_nombre, serie_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `;
+        const sortedDates = [...targetDates].sort();
+        const minTargetDate = sortedDates[0] || fecha;
+        const maxTargetDate = sortedDates[sortedDates.length - 1] || fecha;
 
-        let firstInsertId = null;
-        const createdIds = [];
-        for (let occ = 0; occ < targetDates.length; occ += 1) {
-            const occFecha = targetDates[occ];
-            const occEstado = occ === 0 ? estado : 'todo';
-            const occCompletada = occ === 0 ? completada : 0;
-            const occEnProgreso = occ === 0 ? enProgresoDesde : null;
-            const result = await dbQueryAsync(sql, [
-                occFecha,
-                bloque,
-                horaNormalizada,
-                actividad,
-                tipo,
-                categoria,
-                occEstado,
-                occCompletada,
-                recordatorioMin,
-                occEnProgreso,
-                courseLink.materia_id,
-                courseLink.materia_nombre,
-                serieId
-            ]);
-            createdIds.push(result.insertId);
-            if (occ === 0 || occFecha === fecha) {
-                if (firstInsertId === null || occFecha === fecha) firstInsertId = result.insertId;
+        const insertOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            const windowRows = await queryAgendaWindowRows(queryTx, minTargetDate, maxTargetDate);
+            const simulatedRows = [...windowRows];
+
+            for (let occ = 0; occ < targetDates.length; occ += 1) {
+                const occFecha = targetDates[occ];
+                const occEstado = occ === 0 ? estado : 'todo';
+                const check = findAgendaTimeConflict({
+                    fecha: occFecha,
+                    hora: horaNormalizada,
+                    duracion_min: duracionMin,
+                    estado: occEstado
+                }, simulatedRows);
+                if (check.conflict) {
+                    return { conflictItem: check.conflictingItem };
+                }
+                simulatedRows.push({
+                    id: `pending-${occ}`,
+                    fecha: occFecha,
+                    hora: horaNormalizada,
+                    duracion_min: duracionMin,
+                    actividad,
+                    categoria,
+                    estado: occEstado,
+                    completada: occEstado === 'done' ? 1 : 0
+                });
             }
+
+            const sql = `
+                INSERT INTO RegistrosAgenda (fecha, bloque, hora, actividad, tipo, categoria, estado, completada, recordatorio_min, en_progreso_desde, materia_id, materia_nombre, serie_id, duracion_min)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `;
+
+            let firstInsertId = null;
+            const createdIds = [];
+            for (let occ = 0; occ < targetDates.length; occ += 1) {
+                const occFecha = targetDates[occ];
+                const occEstado = occ === 0 ? estado : 'todo';
+                const occCompletada = occ === 0 ? completada : 0;
+                const occEnProgreso = occ === 0 ? enProgresoDesde : null;
+                const result = await queryTx(sql, [
+                    occFecha,
+                    bloque,
+                    horaNormalizada,
+                    actividad,
+                    tipo,
+                    categoria,
+                    occEstado,
+                    occCompletada,
+                    recordatorioMin,
+                    occEnProgreso,
+                    courseLink.materia_id,
+                    courseLink.materia_nombre,
+                    serieId,
+                    duracionMin
+                ]);
+                createdIds.push(result.insertId);
+                if (occ === 0 || occFecha === fecha) {
+                    if (firstInsertId === null || occFecha === fecha) firstInsertId = result.insertId;
+                }
+            }
+            return { conflictItem: null, firstInsertId, createdIds };
+        });
+
+        if (insertOutcome.conflictItem) {
+            return res.status(409).json(buildAgendaConflictResponsePayload(insertOutcome.conflictItem, uiLang));
         }
+
+        const { firstInsertId, createdIds } = insertOutcome;
+        const mHoraResp = /^([01]\d|2[0-3]):([0-5]\d)/.exec(horaNormalizada);
+        const endHoraResp = duracionMin && mHoraResp
+            ? formatClockMinutesModServer(Number(mHoraResp[1]) * 60 + Number(mHoraResp[2]) + duracionMin)
+            : null;
 
         bumpSyncRevision('agenda');
         res.status(201).json({
@@ -4278,6 +4708,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 fecha: targetDates[0] || fecha,
                 bloque,
                 hora: horaNormalizada,
+                endHora: endHoraResp,
                 actividad,
                 titulo,
                 descripcion,
@@ -4288,6 +4719,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 estado,
                 completada,
                 recordatorio_min: recordatorioMin,
+                duracion_min: duracionMin,
                 en_progreso_desde: enProgresoDesde,
                 serie_id: serieId,
                 followingCount: Math.max(0, targetDates.length - 1)
@@ -4338,14 +4770,16 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
 
     try {
         const { fecha, hora } = req.body;
-        const { tipo, categoria, estado, recordatorioMin } = normalizeAgendaItemFields(req.body);
+        const hasExplicitDuracion = req.body.duracion_min !== undefined || req.body.durationMinutes !== undefined;
+        const { tipo, categoria, estado, recordatorioMin, duracionMin: parsedBodyDur } = normalizeAgendaItemFields(req.body);
         const enforcePreventBackdate = req.body.preventBackdate === true || req.body.preventBackdate === 'true';
-        let cachedSettings = null;
+        let cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
         let todayIso = '';
 
         const existingRows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
-                    bloque, recordatorio_min, materia_id, materia_nombre,
+                    bloque, recordatorio_min, duracion_min, materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     completada, en_progreso_desde, serie_id
              FROM RegistrosAgenda
@@ -4357,6 +4791,8 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             return res.status(404).send('Activity not found.');
         }
         const existingRow = existingRows[0];
+        const existingDurParsed = parseAgendaDurationMin(existingRow.duracion_min);
+        const duracionMin = hasExplicitDuracion ? parsedBodyDur : existingDurParsed.value;
         const sourceFecha = existingRow.fecha instanceof Date
             ? existingRow.fecha.toISOString().slice(0, 10)
             : String(existingRow.fecha || '').slice(0, 10);
@@ -4364,7 +4800,6 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const serieId = existingRow.serie_id ? String(existingRow.serie_id).trim() : '';
 
         if (enforcePreventBackdate) {
-            cachedSettings = await loadUserSettings(req.user.id);
             todayIso = getLocalNowParts(cachedSettings?.timezone).dateStr;
             if (
                 (/^\d{4}-\d{2}-\d{2}$/.test(sourceFecha) && fecha < sourceFecha) ||
@@ -4411,44 +4846,74 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 : formatMySqlDateTime(new Date()))
             : null;
 
+        const mHoraUpd = /^([01]\d|2[0-3]):([0-5]\d)/.exec(horaNormalizada);
+        const endHoraUpd = duracionMin && mHoraUpd
+            ? formatClockMinutesModServer(Number(mHoraUpd[1]) * 60 + Number(mHoraUpd[2]) + duracionMin)
+            : null;
+
         if (scope === 'single' || !serieId) {
-            const sql = `
-                UPDATE RegistrosAgenda
-                SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, materia_id = ?, materia_nombre = ?
-                WHERE id = ?
-            `;
-            const result = await dbQueryAsync(sql, [
-                fecha,
-                bloque,
-                horaNormalizada,
-                actividad,
-                tipo,
-                categoria,
-                estado,
-                completada,
-                recordatorioMin,
-                nextEnProgresoDesde,
-                courseLink.materia_id,
-                courseLink.materia_nombre,
-                id
-            ]);
-            if (result.affectedRows === 0) {
+            const singleOutcome = await withMySqlTransaction(db, async (queryTx) => {
+                const windowRows = await queryAgendaWindowRows(queryTx, fecha, fecha);
+                const conflictRes = findAgendaTimeConflict({
+                    id,
+                    fecha,
+                    hora: horaNormalizada,
+                    duracion_min: duracionMin,
+                    estado
+                }, windowRows);
+                if (conflictRes.conflict) {
+                    return { conflictItem: conflictRes.conflictingItem };
+                }
+
+                const sql = `
+                    UPDATE RegistrosAgenda
+                    SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, materia_id = ?, materia_nombre = ?, duracion_min = ?
+                    WHERE id = ?
+                `;
+                const result = await queryTx(sql, [
+                    fecha,
+                    bloque,
+                    horaNormalizada,
+                    actividad,
+                    tipo,
+                    categoria,
+                    estado,
+                    completada,
+                    recordatorioMin,
+                    nextEnProgresoDesde,
+                    courseLink.materia_id,
+                    courseLink.materia_nombre,
+                    duracionMin,
+                    id
+                ]);
+                if (!result || result.affectedRows === 0) {
+                    return { notFound: true };
+                }
+                if (estado === 'done' || estado === 'skipped') {
+                    await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                } else if (
+                    estado === 'in_progress' && prevEstado !== 'in_progress'
+                ) {
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                } else if (
+                    prevEstado !== estado ||
+                    sourceFecha !== fecha ||
+                    existingHora !== horaNormalizada ||
+                    Number(existingRow.recordatorio_min ?? -999) !== Number(recordatorioMin ?? -999) ||
+                    Number(existingRow.duracion_min ?? -1) !== Number(duracionMin ?? -1)
+                ) {
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                }
+                return { ok: true };
+            });
+
+            if (singleOutcome.conflictItem) {
+                return res.status(409).json(buildAgendaConflictResponsePayload(singleOutcome.conflictItem, uiLang));
+            }
+            if (singleOutcome.notFound) {
                 return res.status(404).send('Activity not found.');
             }
-            if (estado === 'done' || estado === 'skipped') {
-                await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-            } else if (
-                estado === 'in_progress' && prevEstado !== 'in_progress'
-            ) {
-                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-            } else if (
-                prevEstado !== estado ||
-                sourceFecha !== fecha ||
-                existingHora !== horaNormalizada ||
-                Number(existingRow.recordatorio_min ?? -999) !== Number(recordatorioMin ?? -999)
-            ) {
-                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-            }
+
             bumpSyncRevision('agenda');
             return res.json({
                 ok: true,
@@ -4461,6 +4926,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     fecha,
                     bloque,
                     hora: horaNormalizada,
+                    endHora: endHoraUpd,
                     actividad,
                     titulo,
                     descripcion,
@@ -4471,6 +4937,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     estado,
                     completada,
                     recordatorio_min: recordatorioMin,
+                    duracion_min: duracionMin,
                     en_progreso_desde: nextEnProgresoDesde,
                     serie_id: serieId || null
                 }
@@ -4480,7 +4947,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         // Edición hacia adelante (scope === 'following'): nunca altera ocurrencias anteriores
         const candidateRows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
-                    bloque, recordatorio_min, materia_id, materia_nombre,
+                    bloque, recordatorio_min, duracion_min, materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     completada, en_progreso_desde, serie_id
              FROM RegistrosAgenda
@@ -4528,57 +4995,110 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             ? 'escuela'
             : inferAgendaBlockFromTimeServer(horaNormalizada, 'personal');
 
-        const updateSql = `
-            UPDATE RegistrosAgenda
-            SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, materia_id = ?, materia_nombre = ?
-            WHERE id = ?
-        `;
-        const updatedIds = [];
-
-        for (const row of futureRows) {
+        const plannedUpdates = futureRows.map((row) => {
             const rId = Number(row.id);
             const rFecha = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha || '').slice(0, 10);
             const isTarget = rId === id;
             const targetFecha = isTarget
                 ? fecha
                 : (deltaDays === 0 ? rFecha : shiftAgendaYmdDaysServer(rFecha, deltaDays));
-
             const rowPrevEstado = normalizeAgendaStatusInput(row.estado) || (Number(row.completada) === 1 ? 'done' : 'todo');
             const targetEstado = isTarget ? estado : rowPrevEstado;
             const targetCompletada = isTarget ? completada : (targetEstado === 'done' ? 1 : 0);
             const targetEnProgreso = isTarget
                 ? nextEnProgresoDesde
                 : serializeAgendaDateTime(row.en_progreso_desde);
-
-            const updRes = await dbQueryAsync(updateSql, [
+            return {
+                rId,
+                isTarget,
                 targetFecha,
-                propagatedBloque,
-                horaNormalizada,
-                actividad,
-                tipo,
-                categoria,
                 targetEstado,
                 targetCompletada,
-                recordatorioMin,
-                targetEnProgreso,
-                courseLink.materia_id,
-                courseLink.materia_nombre,
-                rId
-            ]);
+                targetEnProgreso
+            };
+        });
 
-            if (updRes && Number(updRes.affectedRows) > 0) {
-                updatedIds.push(rId);
-            } else if (isTarget) {
-                return res.status(404).send('Activity not found.');
+        const allMovingIds = plannedUpdates.map((p) => p.rId);
+        const sortedTargetDates = plannedUpdates.map((p) => p.targetFecha).sort();
+        const minUpdDate = sortedTargetDates[0] || fecha;
+        const maxUpdDate = sortedTargetDates[sortedTargetDates.length - 1] || fecha;
+
+        const followingOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            const windowRows = await queryAgendaWindowRows(queryTx, minUpdDate, maxUpdDate);
+            const simulatedRows = windowRows.filter((w) => !allMovingIds.includes(Number(w.id)));
+
+            for (const plan of plannedUpdates) {
+                const check = findAgendaTimeConflict({
+                    id: plan.rId,
+                    excludeIds: allMovingIds,
+                    fecha: plan.targetFecha,
+                    hora: horaNormalizada,
+                    duracion_min: duracionMin,
+                    estado: plan.targetEstado
+                }, simulatedRows);
+                if (check.conflict) {
+                    return { conflictItem: check.conflictingItem };
+                }
+                simulatedRows.push({
+                    id: plan.rId,
+                    fecha: plan.targetFecha,
+                    hora: horaNormalizada,
+                    duracion_min: duracionMin,
+                    actividad,
+                    categoria,
+                    estado: plan.targetEstado,
+                    completada: plan.targetCompletada
+                });
             }
 
-            if (targetEstado === 'done' || targetEstado === 'skipped') {
-                await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [rId]);
-            } else {
-                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [rId]);
+            const updateSql = `
+                UPDATE RegistrosAgenda
+                SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, materia_id = ?, materia_nombre = ?, duracion_min = ?
+                WHERE id = ?
+            `;
+            const updatedIds = [];
+
+            for (const plan of plannedUpdates) {
+                const updRes = await queryTx(updateSql, [
+                    plan.targetFecha,
+                    propagatedBloque,
+                    horaNormalizada,
+                    actividad,
+                    tipo,
+                    categoria,
+                    plan.targetEstado,
+                    plan.targetCompletada,
+                    recordatorioMin,
+                    plan.targetEnProgreso,
+                    courseLink.materia_id,
+                    courseLink.materia_nombre,
+                    duracionMin,
+                    plan.rId
+                ]);
+
+                if (updRes && Number(updRes.affectedRows) > 0) {
+                    updatedIds.push(plan.rId);
+                } else if (plan.isTarget) {
+                    return { notFound: true };
+                }
+
+                if (plan.targetEstado === 'done' || plan.targetEstado === 'skipped') {
+                    await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [plan.rId]);
+                } else {
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [plan.rId]);
+                }
             }
+            return { updatedIds };
+        });
+
+        if (followingOutcome.conflictItem) {
+            return res.status(409).json(buildAgendaConflictResponsePayload(followingOutcome.conflictItem, uiLang));
+        }
+        if (followingOutcome.notFound) {
+            return res.status(404).send('Activity not found.');
         }
 
+        const updatedIds = followingOutcome.updatedIds || [];
         if (!updatedIds.includes(id)) {
             updatedIds.unshift(id);
         }
@@ -4596,6 +5116,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 fecha,
                 bloque: propagatedBloque,
                 hora: horaNormalizada,
+                endHora: endHoraUpd,
                 actividad,
                 titulo,
                 descripcion,
@@ -4606,6 +5127,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 estado,
                 completada,
                 recordatorio_min: recordatorioMin,
+                duracion_min: duracionMin,
                 en_progreso_desde: nextEnProgresoDesde,
                 serie_id: serieId
             }
@@ -4721,6 +5243,8 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
     }
 
     try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
         const rows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                     TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
@@ -4728,7 +5252,7 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
-                    completada, recordatorio_min, en_progreso_desde, serie_id
+                    completada, recordatorio_min, duracion_min, en_progreso_desde, serie_id
              FROM RegistrosAgenda
              WHERE id = ?
              LIMIT 1`,
@@ -4739,6 +5263,10 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
         }
 
         const currentRow = rows[0];
+        const origFecha = currentRow.fecha instanceof Date
+            ? currentRow.fecha.toISOString().slice(0, 10)
+            : String(currentRow.fecha || '').slice(0, 10);
+        const origHora = String(currentRow.hora || '').trim().slice(0, 5);
         const prevEstado = String(currentRow.estado || 'todo').toLowerCase();
         const nextEstado = (prevEstado === 'skipped' || prevEstado === 'done') ? 'todo' : prevEstado;
         const nextCompletada = 0;
@@ -4747,14 +5275,14 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             : null;
 
         let newFecha = validTargetDate;
-        let newHora = currentRow.hora;
+        let newHora = origHora;
         let newBloque = currentRow.bloque;
+        let cascadedItems = [];
 
         if (hasOffsetMinutes) {
-            const settings = await loadUserSettings(req.user.id);
             const computed = computePostponedAgendaDateTime({
-                currentFecha: currentRow.fecha,
-                currentHora: currentRow.hora,
+                currentFecha: origFecha,
+                currentHora: origHora,
                 offsetMinutes: offsetMinutesNum,
                 nowDate: new Date(),
                 timeZone: settings.timezone,
@@ -4765,41 +5293,157 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             newHora = computed.hora;
             newBloque = computed.bloque;
 
-            await dbQueryAsync(
-                'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
-                [newFecha, newBloque, newHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
-            );
-            await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+            if (newFecha === origFecha) {
+                const newStartMin = hhmmToMinutes(newHora);
+                const txRes = await withMySqlTransaction(db, async (queryTx) => {
+                    const nextDayIso = shiftAgendaYmdDaysServer(origFecha, 1);
+                    const windowRows = await queryAgendaWindowRows(queryTx, origFecha, nextDayIso);
+                    const sameDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === origFecha);
+                    const nextDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === nextDayIso);
 
-            if (computed.usedNowBase) {
-                const snoozeUntil = new Date(Date.now() + offsetMinutesNum * 60 * 1000);
-                const snoozeSql = formatMySqlDateTime(snoozeUntil);
-                const nextAgendaKey = `agenda:${id}:${newFecha}`;
-                await dbQueryAsync(
-                    `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
-                     VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
-                     ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
-                    [
-                        req.user.id,
-                        nextAgendaKey,
+                    const cascadePlan = computeSameDayCascadePostpone({
+                        targetItem: { ...currentRow, fecha: origFecha, hora: origHora },
+                        newStartMin,
+                        sameDayItems: sameDayRows,
+                        nextDayItems: nextDayRows
+                    });
+
+                    if (!cascadePlan.applied) {
+                        const conflictCheck = findAgendaTimeConflict({
+                            id,
+                            fecha: newFecha,
+                            hora: newHora,
+                            duracion_min: currentRow.duracion_min,
+                            estado: nextEstado
+                        }, windowRows);
+                        if (conflictCheck.conflict) {
+                            return { conflictItem: conflictCheck.conflictingItem };
+                        }
+                    }
+
+                    const finalFecha = cascadePlan.applied ? cascadePlan.targetFinalFecha : newFecha;
+                    const finalHora = cascadePlan.applied ? cascadePlan.targetFinalHora : newHora;
+                    const finalBloque = cascadePlan.applied ? cascadePlan.targetFinalBloque : newBloque;
+
+                    await queryTx(
+                        'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                        [finalFecha, finalBloque, finalHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                    );
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+
+                    for (const cItem of cascadePlan.cascadedItems) {
+                        await queryTx(
+                            'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                            [cItem.newFecha, cItem.newBloque, cItem.newHora, cItem.id]
+                        );
+                        await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [cItem.id]);
+                    }
+
+                    if (computed.usedNowBase) {
+                        const snoozeUntil = new Date(Date.now() + offsetMinutesNum * 60 * 1000);
+                        const snoozeSql = formatMySqlDateTime(snoozeUntil);
+                        const nextAgendaKey = `agenda:${id}:${finalFecha}`;
+                        await queryTx(
+                            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
+                             VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
+                             ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
+                            [
+                                req.user.id,
+                                nextAgendaKey,
+                                id,
+                                String(currentRow.actividad || 'Agenda').slice(0, 140),
+                                '',
+                                snoozeSql
+                            ]
+                        );
+                    }
+
+                    return {
+                        conflictItem: null,
+                        finalFecha,
+                        finalHora,
+                        finalBloque,
+                        cascadedItems: cascadePlan.cascadedItems
+                    };
+                });
+
+                if (txRes.conflictItem) {
+                    return res.status(409).json(buildAgendaConflictResponsePayload(txRes.conflictItem, uiLang));
+                }
+                newFecha = txRes.finalFecha;
+                newHora = txRes.finalHora;
+                newBloque = txRes.finalBloque;
+                cascadedItems = txRes.cascadedItems || [];
+            } else {
+                const crossDayRes = await withMySqlTransaction(db, async (queryTx) => {
+                    const windowRows = await queryAgendaWindowRows(queryTx, newFecha, newFecha);
+                    const conflictCheck = findAgendaTimeConflict({
                         id,
-                        String(currentRow.actividad || 'Agenda').slice(0, 140),
-                        '',
-                        snoozeSql
-                    ]
-                );
+                        fecha: newFecha,
+                        hora: newHora,
+                        duracion_min: currentRow.duracion_min,
+                        estado: nextEstado
+                    }, windowRows);
+                    if (conflictCheck.conflict) {
+                        return { conflictItem: conflictCheck.conflictingItem };
+                    }
+                    await queryTx(
+                        'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                        [newFecha, newBloque, newHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                    );
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                    if (computed.usedNowBase) {
+                        const snoozeUntil = new Date(Date.now() + offsetMinutesNum * 60 * 1000);
+                        const snoozeSql = formatMySqlDateTime(snoozeUntil);
+                        const nextAgendaKey = `agenda:${id}:${newFecha}`;
+                        await queryTx(
+                            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
+                             VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
+                             ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
+                            [
+                                req.user.id,
+                                nextAgendaKey,
+                                id,
+                                String(currentRow.actividad || 'Agenda').slice(0, 140),
+                                '',
+                                snoozeSql
+                            ]
+                        );
+                    }
+                    return { conflictItem: null };
+                });
+                if (crossDayRes.conflictItem) {
+                    return res.status(409).json(buildAgendaConflictResponsePayload(crossDayRes.conflictItem, uiLang));
+                }
             }
         } else {
             if (!newFecha) {
-                const [cy, cm, cd] = String(currentRow.fecha || '').split('-').map(Number);
+                const [cy, cm, cd] = origFecha.split('-').map(Number);
                 const movedObj = new Date(Date.UTC(cy, cm - 1, cd + daysNum));
                 newFecha = movedObj.toISOString().slice(0, 10);
             }
-            await dbQueryAsync(
-                'UPDATE RegistrosAgenda SET fecha = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
-                [newFecha, nextEstado, nextCompletada, nextEnProgresoDesde, id]
-            );
-            await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+            const dateShiftRes = await withMySqlTransaction(db, async (queryTx) => {
+                const windowRows = await queryAgendaWindowRows(queryTx, newFecha, newFecha);
+                const conflictCheck = findAgendaTimeConflict({
+                    id,
+                    fecha: newFecha,
+                    hora: newHora,
+                    duracion_min: currentRow.duracion_min,
+                    estado: nextEstado
+                }, windowRows);
+                if (conflictCheck.conflict) {
+                    return { conflictItem: conflictCheck.conflictingItem };
+                }
+                await queryTx(
+                    'UPDATE RegistrosAgenda SET fecha = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                    [newFecha, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                );
+                await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                return { conflictItem: null };
+            });
+            if (dateShiftRes.conflictItem) {
+                return res.status(409).json(buildAgendaConflictResponsePayload(dateShiftRes.conflictItem, uiLang));
+            }
         }
 
         const updatedItem = enrichAgendaRow({
@@ -4812,16 +5456,22 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             en_progreso_desde: nextEnProgresoDesde
         });
         bumpSyncRevision('agenda');
+        const responseMsg = cascadedItems.length > 0
+            ? tServer(uiLang, 'agenda.postponed_with_cascade', { hora: newHora, count: cascadedItems.length })
+            : 'Activity postponed successfully.';
         res.json({
-            message: 'Activity postponed successfully.',
+            ok: true,
+            message: responseMsg,
             id,
-            previousFecha: currentRow.fecha,
-            previousHora: currentRow.hora,
+            previousFecha: origFecha,
+            previousHora: origHora,
             fecha: newFecha,
             hora: newHora,
             bloque: newBloque,
             estado: nextEstado,
             completada: nextCompletada,
+            cascadedCount: cascadedItems.length,
+            cascadedItems,
             item: updatedItem
         });
     } catch (err) {
@@ -7379,6 +8029,12 @@ function computeCandidateReminders({
             const itemDate = item.fecha ? String(item.fecha).slice(0, 10) : dateStr;
             const itemTime = String(item.hora || '09:00').slice(0, 5);
             const eventStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
+            const parsedItemDur = parseAgendaDurationMin(item.duracion_min);
+            const itemDurMin = parsedItemDur.valid ? parsedItemDur.value : null;
+            if (itemDurMin && evalNowMs >= (eventStartMs + itemDurMin * 60 * 1000)) {
+                if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
+                return;
+            }
             const firstTriggerMs = eventStartMs + offsets[0] * 60 * 1000;
             const lastMilestoneOffset = offsets[offsets.length - 1];
             const windowUpperMs = eventStartMs + lastMilestoneOffset * 60 * 1000 + STEP_FINAL_GRACE_MS;
@@ -7443,6 +8099,69 @@ function computeCandidateReminders({
             }));
         });
 
+        // 3a. End-of-duration automatic notification («¿Ya terminaste?» / «Time's up») for todo & in_progress items
+        const durationEndActiveIds = new Set();
+        const durationCandidatesById = new Map();
+        [...agendaItemsToday, ...(Array.isArray(inProgressItems) ? inProgressItems : [])].forEach(it => {
+            if (!it || !it.id) return;
+            if (!durationCandidatesById.has(Number(it.id))) {
+                durationCandidatesById.set(Number(it.id), it);
+            }
+        });
+        const END_DURATION_WINDOW_MS = 60 * 60 * 1000 + STEP_FINAL_GRACE_MS;
+        for (const item of durationCandidatesById.values()) {
+            const parsedDur = parseAgendaDurationMin(item.duracion_min);
+            const durMin = parsedDur.valid ? parsedDur.value : null;
+            if (!durMin || durMin <= 0) continue;
+
+            const estado = normalizeAgendaStatusInput(item.estado) || (Number(item.completada) === 1 ? 'done' : 'todo');
+            if (estado === 'done' || estado === 'skipped' || Number(item.completada) === 1) continue;
+
+            const tipo = item.tipo === 'tarea' ? 'tarea' : 'evento';
+            if (tipo === 'evento' && !settings.agendaNotifyEvents) continue;
+            if (tipo === 'tarea' && !settings.agendaNotifyTasks) continue;
+            if (item.recordatorio_min !== null && item.recordatorio_min !== undefined && Number(item.recordatorio_min) < 0) continue;
+
+            const itemDate = item.fecha ? String(item.fecha).slice(0, 10) : dateStr;
+            const itemTime = String(item.hora || '09:00').slice(0, 5);
+            const eventStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
+            const endMs = eventStartMs + durMin * 60 * 1000;
+
+            if (evalNowMs < endMs || evalNowMs > (endMs + END_DURATION_WINDOW_MS)) {
+                continue;
+            }
+
+            durationEndActiveIds.add(Number(item.id));
+            if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
+            const endHora = formatClockMinutesModServer(hhmmToMinutes(itemTime) + durMin);
+            const splitParts = splitAgendaTitleAndDescription(item.actividad, item.titulo, item.descripcion);
+            const actDisplay = String(splitParts.titulo || item.actividad || tServer(uiLang, 'agenda.default_task_name')).trim();
+            const endKey = `agenda-end:${item.id}:${itemDate}:${itemTime}:${durMin}`;
+
+            candidates.push(attachMeta({
+                key: endKey,
+                seriesKey: endKey,
+                ackKey: endKey,
+                isDurationEndAlert: true,
+                durationMin: durMin,
+                endHora,
+                type: 'agenda',
+                refId: item.id,
+                title: tServer(uiLang, 'agenda.duration_end_title', { activity: actDisplay.slice(0, 95) }),
+                message: tServer(uiLang, 'agenda.duration_end_message', {
+                    startHora: itemTime,
+                    endHora,
+                    durationMin: durMin
+                }),
+                targetView: 'agenda',
+                targetDate: itemDate,
+                targetTime: itemTime,
+                targetBlock: item.bloque || '',
+                canSnooze: true,
+                canComplete: true
+            }));
+        }
+
         if (settings.agendaNotifyTasks && settings.agendaNotifyPendingTasks !== false && Array.isArray(pendingTasksWeek)) {
             pendingTasksWeek.forEach(task => {
                 const estado = normalizeAgendaStatusInput(task.estado) || (Number(task.completada) === 1 ? 'done' : 'todo');
@@ -7490,6 +8209,7 @@ function computeCandidateReminders({
             });
             const nowCheckMs = Number.isFinite(localNow?.nowMs) ? localNow.nowMs : evalNowMs;
             for (const item of inProgressMap.values()) {
+                if (durationEndActiveIds.has(Number(item.id))) continue;
                 const tipo = item.tipo === 'tarea' ? 'tarea' : 'evento';
                 if (tipo === 'evento' && !settings.agendaNotifyEvents) continue;
                 if (tipo === 'tarea' && !settings.agendaNotifyTasks) continue;
@@ -8213,7 +8933,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
-                    completada, recordatorio_min, en_progreso_desde
+                    completada, recordatorio_min, duracion_min, en_progreso_desde
              FROM RegistrosAgenda
              WHERE fecha BETWEEN ? AND ?
              ORDER BY fecha ASC, hora ASC`,
@@ -8226,7 +8946,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
-                    completada, recordatorio_min, en_progreso_desde
+                    completada, recordatorio_min, duracion_min, en_progreso_desde
              FROM RegistrosAgenda
              WHERE fecha BETWEEN ? AND ?
              ORDER BY fecha ASC, hora ASC`,
@@ -8239,7 +8959,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
-                    completada, recordatorio_min, en_progreso_desde
+                    completada, recordatorio_min, duracion_min, en_progreso_desde
              FROM RegistrosAgenda
              WHERE estado = 'in_progress' AND completada = 0
              ORDER BY fecha ASC, hora ASC`
@@ -10061,7 +10781,7 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
     if (String(key || '').trim().startsWith('task-inprog:')) {
         return null;
     }
-    const keyMatch = /^(?:agenda|task-pending):(\d+):/.exec(String(key || '').trim());
+    const keyMatch = /^(?:agenda|agenda-end|task-pending):(\d+):/.exec(String(key || '').trim());
     const resolvedAgendaId = (type === 'agenda' && refId)
         ? parseAgendaId(refId)
         : (keyMatch ? parseAgendaId(keyMatch[1]) : null);
@@ -10076,7 +10796,7 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
                 COALESCE(categoria, 'personal') AS categoria,
                 materia_id, materia_nombre,
                 COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
-                completada, recordatorio_min
+                completada, recordatorio_min, duracion_min
          FROM RegistrosAgenda
          WHERE id = ?
          LIMIT 1`,
@@ -10087,50 +10807,95 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
     }
 
     const currentRow = rows[0];
+    const origFecha = currentRow.fecha instanceof Date
+        ? currentRow.fecha.toISOString().slice(0, 10)
+        : String(currentRow.fecha || '').slice(0, 10);
+    const origHora = String(currentRow.hora || '').trim().slice(0, 5);
     const settings = await loadUserSettings(userId);
+    const todayIso = getLocalNowParts(settings.timezone).dateStr;
     const computed = computePostponedAgendaDateTime({
-        currentFecha: currentRow.fecha,
-        currentHora: currentRow.hora,
+        currentFecha: origFecha,
+        currentHora: origHora,
         offsetMinutes: safeMins,
         nowDate: new Date(),
         timeZone: settings.timezone,
         categoria: currentRow.categoria,
-        fromNow: true
+        fromNow: origFecha <= todayIso
     });
-    const newBloque = computed.bloque;
 
-    await dbQueryAsync(
-        'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
-        [computed.fecha, newBloque, computed.hora, resolvedAgendaId]
-    );
+    const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+        let finalFecha = computed.fecha;
+        let finalHora = computed.hora;
+        let finalBloque = computed.bloque;
+        let cascadedItems = [];
 
-    const oldSeriesKey = `agenda:${resolvedAgendaId}:${currentRow.fecha}`;
-    const nextAgendaKey = `agenda:${resolvedAgendaId}:${computed.fecha}`;
-    await dbQueryAsync(
-        "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
-        [userId, oldSeriesKey]
-    );
-    if (nextAgendaKey !== oldSeriesKey) {
-        await dbQueryAsync(
+        if (computed.fecha === origFecha) {
+            const nextDayIso = shiftAgendaYmdDaysServer(origFecha, 1);
+            const windowRows = await queryAgendaWindowRows(queryTx, origFecha, nextDayIso);
+            const sameDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === origFecha);
+            const nextDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === nextDayIso);
+            const cascadePlan = computeSameDayCascadePostpone({
+                targetItem: { ...currentRow, fecha: origFecha, hora: origHora },
+                newStartMin: hhmmToMinutes(computed.hora),
+                sameDayItems: sameDayRows,
+                nextDayItems: nextDayRows
+            });
+            if (cascadePlan.applied) {
+                finalFecha = cascadePlan.targetFinalFecha;
+                finalHora = cascadePlan.targetFinalHora;
+                finalBloque = cascadePlan.targetFinalBloque;
+                cascadedItems = cascadePlan.cascadedItems;
+            }
+        }
+
+        await queryTx(
+            'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+            [finalFecha, finalBloque, finalHora, resolvedAgendaId]
+        );
+        await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [resolvedAgendaId]);
+
+        for (const cItem of cascadedItems) {
+            await queryTx(
+                'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                [cItem.newFecha, cItem.newBloque, cItem.newHora, cItem.id]
+            );
+            await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [cItem.id]);
+        }
+
+        const oldSeriesKey = `agenda:${resolvedAgendaId}:${origFecha}`;
+        const nextAgendaKey = `agenda:${resolvedAgendaId}:${finalFecha}`;
+        await queryTx(
             "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
-            [userId, nextAgendaKey]
+            [userId, oldSeriesKey]
         );
-    }
-    if (nextAgendaKey !== key) {
-        await dbQueryAsync(
-            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
-             VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
-             ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
-            [userId, nextAgendaKey, resolvedAgendaId, title.slice(0, 140), message.slice(0, 320), snoozeSql]
-        );
-    }
+        if (nextAgendaKey !== oldSeriesKey) {
+            await queryTx(
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
+                [userId, nextAgendaKey]
+            );
+        }
+
+        const keysToSnooze = new Set([key, nextAgendaKey].filter(Boolean));
+        for (const snoozeTargetKey of keysToSnooze) {
+            await queryTx(
+                `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
+                 VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
+                 ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
+                [userId, snoozeTargetKey, resolvedAgendaId, title.slice(0, 140), message.slice(0, 320), snoozeSql]
+            );
+        }
+
+        return { finalFecha, finalHora, finalBloque, cascadedItems };
+    });
 
     bumpSyncRevision('agenda');
     return {
         rescheduled: true,
-        newFecha: computed.fecha,
-        newHora: computed.hora,
-        newBloque
+        newFecha: txOutcome.finalFecha,
+        newHora: txOutcome.finalHora,
+        newBloque: txOutcome.finalBloque,
+        cascadedCount: txOutcome.cascadedItems.length,
+        cascadedItems: txOutcome.cascadedItems
     };
 }
 
@@ -15026,6 +15791,9 @@ module.exports = {
     computeCommuteAlertMilestones,
     normalizeNearAlertMinutes,
     computeAgendaReminderTimeline,
+    parseAgendaDurationMin,
+    findAgendaTimeConflict,
+    computeSameDayCascadePostpone,
     zonedDateTimeToUtcMs,
     getLocalNowParts,
     computeCandidateReminders,
