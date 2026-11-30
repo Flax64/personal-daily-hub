@@ -2716,12 +2716,36 @@
                 'Actividad y ' + updN + ' ' + (updN === 1 ? 'siguiente actualizada' : 'siguientes actualizadas') + '.'
             );
         }
-        if ((m = trim.match(/^(?:Smart commute alerts|Alertas inteligentes de traslado)\s+(active|paused|activas|pausadas)\s*·\s*\+(\d+)\s*min\s*(?:buffer|margen)\s*·\s*(?:repeat every|repetir cada)\s*(\d+)\s*min\s*·\s*(?:Near|Cerca):\s*([0-9,\s]+)\s*min\s*·\s*(?:Radius|Radio):\s*([0-9.]+)\s*km$/i))) {
-            var isActiveComm = m[1].toLowerCase() === 'active' || m[1].toLowerCase() === 'activas';
+        if ((m = trim.match(/^(?:Smart commute alerts|Alertas inteligentes(?:\s+de\s+traslado)?)\s+(active|activas)\s*·\s*\+(\d+)\s*min\s*(?:buffer|margen|extra)\s*·\s*(?:repeat every|repetir cada)\s*(\d+)\s*min\s*·\s*(?:Near|Cerca):\s*([0-9,\s]+)\s*min\s*·\s*(?:Radius|Radio):\s*([0-9.]+)\s*km$/i))) {
             return pick(
-                'Smart commute alerts ' + (isActiveComm ? 'active' : 'paused') + ' · +' + m[2] + ' min buffer · repeat every ' + m[3] + ' min · Near: ' + m[4].trim() + ' min · Radius: ' + m[5] + ' km',
-                'Alertas inteligentes de traslado ' + (isActiveComm ? 'activas' : 'pausadas') + ' · +' + m[2] + ' min margen · repetir cada ' + m[3] + ' min · Cerca: ' + m[4].trim() + ' min · Radio: ' + m[5] + ' km'
+                'Smart commute alerts active · +' + m[2] + ' min buffer · repeat every ' + m[3] + ' min · Near: ' + m[4].trim() + ' min · Radius: ' + m[5] + ' km',
+                'Alertas inteligentes activas · +' + m[2] + ' min extra · repetir cada ' + m[3] + ' min · Cerca: ' + m[4].trim() + ' min · Radio: ' + m[5] + ' km'
             );
+        }
+        if ((m = trim.match(/^(?:Smart commute alerts|Alertas inteligentes(?:\s+de\s+traslado)?)\s+(paused|pausadas)\s*·\s*(?:(?:Configured|Configurado):\s*)?\+(\d+)\s*min\s*(?:buffer|margen|extra)\s*·\s*(?:repeat every|every|repetir cada|cada)\s*(\d+)\s*min\s*·\s*(?:Near|Cerca):\s*([0-9,\s]+)\s*min\s*·\s*(?:Radius|Radio):\s*([0-9.]+)\s*km$/i))) {
+            return pick(
+                'Smart commute alerts paused · Configured: +' + m[2] + ' min buffer · every ' + m[3] + ' min · Near: ' + m[4].trim() + ' min · Radius: ' + m[5] + ' km',
+                'Alertas inteligentes pausadas · Configurado: +' + m[2] + ' min extra · cada ' + m[3] + ' min · Cerca: ' + m[4].trim() + ' min · Radio: ' + m[5] + ' km'
+            );
+        }
+        if ((m = trim.match(/^(?:On site \/ Near|En sitio \/ Cerca)\s*\(([^)]+)\)\s*→\s*(?:Alerts|Avisos)\s+(.+?)\s+(?:before|antes)$/i))) {
+            return pick(
+                'On site / Near (' + m[1] + ') → Alerts ' + m[2] + ' before',
+                'En sitio / Cerca (' + m[1] + ') → Avisos ' + m[2] + ' antes'
+            );
+        }
+        if ((m = trim.match(/^(?:Estimated drive|Trayecto estimado):\s*(\d+)\s*min\s*\(([^·)]+)·\s*([^)]+)\)\s*→\s*(?:Alerts from|Avisos desde)\s*(\d+)\s*min\s*(?:before every|antes cada)\s*(\d+)\s*min\s*\(([^)]+)\)\s*(?:until tapping OK|hasta presionar OK)$/i))) {
+            var trLabel = translateText(m[3].trim());
+            return pick(
+                'Estimated drive: ' + m[1] + ' min (' + m[2].trim() + ' · ' + trLabel + ') → Alerts from ' + m[4] + ' min before every ' + m[5] + ' min (' + m[6] + ') until tapping OK',
+                'Trayecto estimado: ' + m[1] + ' min (' + m[2].trim() + ' · ' + trLabel + ') → Avisos desde ' + m[4] + ' min antes cada ' + m[5] + ' min (' + m[6] + ') hasta presionar OK'
+            );
+        }
+        if ((m = trim.match(/^(?:Paused reminders for|Avisos pausados para)\s+"(.+)"\.?$/i))) {
+            return pick('Paused reminders for "' + m[1] + '".', 'Avisos pausados para "' + m[1] + '".');
+        }
+        if ((m = trim.match(/^(?:Resumed reminders for|Avisos reanudados para)\s+"(.+)"\.?$/i))) {
+            return pick('Resumed reminders for "' + m[1] + '".', 'Avisos reanudados para "' + m[1] + '".');
         }
         return null;
     }

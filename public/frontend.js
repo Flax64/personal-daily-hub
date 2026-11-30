@@ -19309,7 +19309,10 @@ function resetPlannerCourseForm() {
         cb.checked = [1, 2, 3, 4].includes(Number(cb.value));
     });
     const pausedEl = document.getElementById('courseRemindersPaused');
-    if (pausedEl) pausedEl.checked = false;
+    if (pausedEl) {
+        pausedEl.checked = false;
+        pausedEl.disabled = false;
+    }
     const completedEl = document.getElementById('courseCompleted');
     if (completedEl) completedEl.checked = false;
     const gradeEl = document.getElementById('courseFinalGrade');
@@ -19329,10 +19332,14 @@ function loadCourseIntoEditForm(course) {
     setVal('courseCampus', course.campusId || Object.keys(academicPlannerDirectory || {})[0] || 'principal');
     setVal('courseStartTime', course.startTime || '09:00');
     setVal('courseEndTime', course.endTime || '10:00');
+    const isCourseCompleted = Boolean(course.completed);
     const pausedEl = document.getElementById('courseRemindersPaused');
-    if (pausedEl) pausedEl.checked = Boolean(course.completed || course.remindersPaused);
+    if (pausedEl) {
+        pausedEl.checked = Boolean(isCourseCompleted || course.remindersPaused);
+        pausedEl.disabled = isCourseCompleted;
+    }
     const completedEl = document.getElementById('courseCompleted');
-    if (completedEl) completedEl.checked = Boolean(course.completed);
+    if (completedEl) completedEl.checked = isCourseCompleted;
     setVal('courseFinalGrade', course.finalGrade !== null && course.finalGrade !== undefined ? course.finalGrade : '');
     const daySet = new Set(Array.isArray(course.days) ? course.days.map(Number) : [1, 2, 3, 4]);
     document.querySelectorAll('#courseDaysGroup input[type="checkbox"]').forEach(cb => {
@@ -19498,23 +19505,31 @@ function renderPlannerSemesterUI() {
         togglePauseBtn.textContent = isPaused
             ? tUi('🔔 Resume alerts', '🔔 Reanudar avisos')
             : tUi('🔕 Pause alerts', '🔕 Pausar avisos');
-        togglePauseBtn.addEventListener('click', () => {
+        togglePauseBtn.addEventListener('click', async () => {
             const sem = getActiveSemesterObj();
             if (!sem || !Array.isArray(sem.courses) || !sem.courses[idx]) return;
             const targetCourse = sem.courses[idx];
-            const nextPaused = !(Boolean(targetCourse.completed) || Boolean(targetCourse.remindersPaused));
+            const prevPaused = Boolean(targetCourse.remindersPaused);
+            const prevCompleted = Boolean(targetCourse.completed);
+            const nextPaused = !(prevCompleted || prevPaused);
             targetCourse.remindersPaused = nextPaused;
             if (!nextPaused && targetCourse.completed) {
                 targetCourse.completed = false;
             }
-            renderPlannerSemesterUI();
             if (typeof persistAcademicPlannerState === 'function') {
-                persistAcademicPlannerState({
+                const saved = await persistAcademicPlannerState({
                     triggerBtn: togglePauseBtn,
                     successMsg: nextPaused
                         ? tUi(`Paused reminders for "${targetCourse.name}".`, `Avisos pausados para "${targetCourse.name}".`)
                         : tUi(`Resumed reminders for "${targetCourse.name}".`, `Avisos reanudados para "${targetCourse.name}".`)
                 });
+                if (!saved) {
+                    targetCourse.remindersPaused = prevPaused;
+                    targetCourse.completed = prevCompleted;
+                    renderPlannerSemesterUI();
+                }
+            } else {
+                renderPlannerSemesterUI();
             }
         });
 
@@ -21505,6 +21520,18 @@ function initAcademicPlannerHandlers() {
         courseCompletedCheck.addEventListener('change', () => {
             if (courseCompletedCheck.checked) {
                 coursePausedCheck.checked = true;
+                coursePausedCheck.disabled = true;
+            } else {
+                coursePausedCheck.disabled = false;
+            }
+        });
+    }
+
+    if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
+        window.DailyHubI18n.onChange(() => {
+            if (academicPlannerState) {
+                renderPlannerSemesterUI();
+                renderPlannerCommuteRulesSummary();
             }
         });
     }

@@ -2452,6 +2452,30 @@ describe('Mejoras de Materias (Pausa/Promedio), En Progreso 1h y Smart Commute e
         assert.ok(serverJs.includes('function computeSmartCommuteAlertSchedule('));
         assert.ok(frontendJs.includes('function openSmartCommuteSettingsSection('));
         assert.ok(styleCss.includes('.planner-course-status-badges') && styleCss.includes('.planner-commute-summary-box'));
+
+        // 4. Traducción dinámica EN <-> ES de reglas Smart Commute y Estimador de Ruta en Vivo
+        const i18nSandbox = { window: {} };
+        vm.runInNewContext(readText('public/i18n.js'), i18nSandbox);
+        const i18nApi = i18nSandbox.window.DailyHubI18n;
+        assert.ok(i18nApi && typeof i18nApi.translateText === 'function');
+        i18nApi.setLang('es');
+        assert.strictEqual(
+            i18nApi.translateText('On site / Near (0.21 km) → Alerts 20, 15, 10 min before'),
+            'En sitio / Cerca (0.21 km) → Avisos 20, 15, 10 min antes'
+        );
+        assert.strictEqual(
+            i18nApi.translateText('Smart commute alerts active · +30 min buffer · repeat every 5 min · Near: 20, 15, 10 min · Radius: 0.5 km'),
+            'Alertas inteligentes activas · +30 min extra · repetir cada 5 min · Cerca: 20, 15, 10 min · Radio: 0.5 km'
+        );
+        i18nApi.setLang('en');
+        assert.strictEqual(
+            i18nApi.translateText('En sitio / Cerca (0.21 km) → Avisos 20, 15, 10 min antes'),
+            'On site / Near (0.21 km) → Alerts 20, 15, 10 min before'
+        );
+        assert.strictEqual(
+            i18nApi.translateText('Trayecto estimado: 11 min (4.5 km · Ruta estándar) → Avisos desde 41 min antes cada 5 min (41, 36, 31...) hasta presionar OK'),
+            'Estimated drive: 11 min (4.5 km · Standard route) → Alerts from 41 min before every 5 min (41, 36, 31...) until tapping OK'
+        );
     });
 
     it('lib/server-i18n.js mantiene paridad exacta de claves en/es, interpola variables y dashboard.html incluye i18n.js', () => {
