@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS RegistrosAgenda (
     estado ENUM('todo', 'in_progress', 'done', 'skipped') NOT NULL DEFAULT 'todo',
     completada TINYINT(1) NOT NULL DEFAULT 0,
     recordatorio_min SMALLINT NULL DEFAULT NULL,
+    duracion_min INT NULL DEFAULT NULL,
     en_progreso_desde DATETIME NULL DEFAULT NULL,
     serie_id VARCHAR(64) NULL DEFAULT NULL,
     fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

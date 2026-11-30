@@ -3113,6 +3113,29 @@
                     </div>
                 </div>
 
+                <div class="form-row-2 agenda-form-row" id="agendaDurationRow">
+                    <div class="form-group">
+                        <label for="agendaDurationPreset">Duration preset:</label>
+                        <select id="agendaDurationPreset" aria-label="Duration preset">
+                            <option value="">No duration</option>
+                            <option value="15">15 min</option>
+                            <option value="30">30 min</option>
+                            <option value="45">45 min</option>
+                            <option value="60">1 h (60 min)</option>
+                            <option value="90">1.5 h (90 min)</option>
+                            <option value="120">2 h (120 min)</option>
+                            <option value="custom">Custom (minutes)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="agendaDurationInput">Duration (optional):</label>
+                        <input type="number" id="agendaDurationInput" min="5" max="720" step="1" placeholder="Min (5–720)" aria-label="Duration in minutes (optional)">
+                        <small class="muted-text agenda-field-hint" id="agendaDurationRangePreview" data-no-i18n="true">⏱️ No fixed duration</small>
+                    </div>
+                </div>
+
+                <p class="agenda-modal-conflict-alert" id="agendaModalConflictAlert" role="alert" aria-live="polite" hidden></p>
+
                 <div class="agenda-modal-quick-date-bar" id="agendaModalQuickDateBar">
                     <span class="agenda-quick-date-label">⏳ Mover / Posponer:</span>
                     <button type="button" class="agenda-quick-date-btn" data-shift-days="1">+1 día (Mañana)</button>
