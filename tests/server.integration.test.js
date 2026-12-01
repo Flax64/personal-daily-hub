@@ -2392,7 +2392,17 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
         const uExp1 = formatTzParts(new Date(beforeActionSnooze + 15 * 60 * 1000), testTz);
         const uExp2 = formatTzParts(new Date(afterActionSnooze + 15 * 60 * 1000), testTz);
-        assert.ok(actionJson.newHora === uExp1.hora || actionJson.newHora === uExp2.hora);
+        const uBump1 = formatTzParts(new Date(beforeActionSnooze + 16 * 60 * 1000), testTz);
+        const uBump2 = formatTzParts(new Date(afterActionSnooze + 16 * 60 * 1000), testTz);
+        assert.ok(
+            actionJson.newHora === uExp1.hora ||
+            actionJson.newHora === uExp2.hora ||
+            actionJson.newHora === uBump1.hora ||
+            actionJson.newHora === uBump2.hora,
+            `hora esperada ${uExp1.hora}/${uBump1.hora}, obtenida ${actionJson.newHora}`
+        );
+        assert.strictEqual(actionJson.cascadedCount, 0, 'No debe recorrer tareas personales de otro periodo');
+        assert.strictEqual(persistedPersonal.hora, remSnoozeJson.newHora, 'La tarea personal debe permanecer en su hora sin desplazarse');
         assert.strictEqual(actionJson.newBloque, 'escuela');
 
         const persistedUni = agendaInserts.find((a) => a.id === uniTaskId);
@@ -8982,10 +8992,17 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             // Cleanup dur45Id unused warning
             assert.ok(dur45Id > 0);
 
-            // 3. Desplazamiento en cascada de actividades posteriores del mismo día al posponer
+            // 3. Desplazamiento en cascada de actividades posteriores SOLO del mismo periodo al posponer
+            assert.strictEqual(typeof srv.resolveAgendaCascadePeriod, 'function');
+            assert.strictEqual(srv.resolveAgendaCascadePeriod({ categoria: 'personal', bloque: 'manana', hora: '09:00' }), 'manana');
+            assert.strictEqual(srv.resolveAgendaCascadePeriod({ categoria: 'personal', bloque: 'tarde', hora: '14:00' }), 'tarde');
+            assert.strictEqual(srv.resolveAgendaCascadePeriod({ categoria: 'personal', bloque: 'noche', hora: '20:00' }), 'noche');
+            assert.strictEqual(srv.resolveAgendaCascadePeriod({ categoria: 'universidad', bloque: 'escuela', hora: '11:00' }), 'universidad');
+            assert.strictEqual(srv.resolveAgendaCascadePeriod({ bloque: 'escuela', hora: '08:00' }), 'universidad');
+
             const cascadeDate = '2028-05-15';
 
-            // Actividad previa a A (08:30, Personal) y actividad completada (09:15, Personal) -> NO deben moverse
+            // Actividad previa (08:00, manana) y actividad completada (09:15, manana) -> NO deben moverse
             const createPrev = await request({
                 port,
                 method: 'POST',
@@ -8994,7 +9011,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 body: {
                     fecha: cascadeDate,
                     bloque: 'manana',
-                    hora: '08:30',
+                    hora: '08:00',
                     titulo: 'Desayuno previo',
                     tipo: 'evento',
                     categoria: 'personal',
@@ -9012,128 +9029,427 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 body: {
                     fecha: cascadeDate,
                     bloque: 'manana',
-                    hora: '13:30',
+                    hora: '09:15',
                     titulo: 'Trámite ya completado',
                     tipo: 'tarea',
                     categoria: 'personal',
                     estado: 'done',
-                    duracion_min: 30
+                    duracion_min: 10
                 }
             });
             assert.strictEqual(createDoneFixed.status, 201);
             const doneFixedId = JSON.parse(createDoneFixed.body).item.id;
 
-            // Crear A (10:00, 60 min, Personal), B (11:00, 30 min, Universidad), C (12:00, sin duración, Personal)
-            const resA = await request({
+            // Crear actividades en distintos periodos del mismo día:
+            // manana: M1 (09:00, 15m), M2 (10:00, 15m)
+            // universidad: U1 (11:00, 30m), U2 (12:00, 30m)
+            // tarde: T1 (14:00, 45m)
+            // noche: N1 (20:00, sin duración)
+            const resM1 = await request({
                 port,
                 method: 'POST',
                 reqPath: '/api/insert-agenda',
-                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-A' },
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-M1' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '09:00',
+                    titulo: 'Actividad Mañana 1',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 15
+                }
+            });
+            const resM2 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-M2' },
                 body: {
                     fecha: cascadeDate,
                     bloque: 'manana',
                     hora: '10:00',
-                    titulo: 'Actividad A',
+                    titulo: 'Actividad Mañana 2',
                     tipo: 'tarea',
                     categoria: 'personal',
-                    duracion_min: 60
+                    duracion_min: 15
                 }
             });
-            const resB = await request({
+            const resU1 = await request({
                 port,
                 method: 'POST',
                 reqPath: '/api/insert-agenda',
-                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-B' },
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-U1' },
                 body: {
                     fecha: cascadeDate,
                     bloque: 'escuela',
                     hora: '11:00',
-                    titulo: 'Actividad B Uni',
+                    titulo: 'Actividad Uni 1',
                     tipo: 'tarea',
                     categoria: 'universidad',
                     materia_nombre: 'Ingeniería de Software',
                     duracion_min: 30
                 }
             });
-            const resC = await request({
+            const resU2 = await request({
                 port,
                 method: 'POST',
                 reqPath: '/api/insert-agenda',
-                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-C' },
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-U2' },
                 body: {
                     fecha: cascadeDate,
-                    bloque: 'manana',
+                    bloque: 'escuela',
                     hora: '12:00',
-                    titulo: 'Actividad C',
+                    titulo: 'Actividad Uni 2',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    materia_nombre: 'Compiladores',
+                    duracion_min: 30
+                }
+            });
+            const resT1 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-T1' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'tarde',
+                    hora: '14:00',
+                    titulo: 'Actividad Tarde 1',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 45
+                }
+            });
+            const resN1 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'cascade-N1' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'noche',
+                    hora: '20:00',
+                    titulo: 'Actividad Noche 1',
                     tipo: 'tarea',
                     categoria: 'personal'
                 }
             });
-            assert.strictEqual(resA.status, 201);
-            assert.strictEqual(resB.status, 201);
-            assert.strictEqual(resC.status, 201);
-            const idA = JSON.parse(resA.body).item.id;
-            const idB = JSON.parse(resB.body).item.id;
-            const idC = JSON.parse(resC.body).item.id;
+            assert.strictEqual(resM1.status, 201);
+            assert.strictEqual(resM2.status, 201);
+            assert.strictEqual(resU1.status, 201);
+            assert.strictEqual(resU2.status, 201);
+            assert.strictEqual(resT1.status, 201);
+            assert.strictEqual(resN1.status, 201);
+            const idM1 = JSON.parse(resM1.body).item.id;
+            const idM2 = JSON.parse(resM2.body).item.id;
+            const idU1 = JSON.parse(resU1.body).item.id;
+            const idU2 = JSON.parse(resU2.body).item.id;
+            const idT1 = JSON.parse(resT1.body).item.id;
+            const idN1 = JSON.parse(resN1.body).item.id;
 
-            // Posponer A +30 min vía PATCH /api/postpone-agenda/:id -> A=10:30, B=11:30 (escuela), C=12:30 (tarde)
-            const postARes = await request({
+            // 3a. Posponer M1 (manana, 09:00) +30 min vía PATCH /api/postpone-agenda/:id
+            // -> M1=09:30, M2=10:30 (única posterior de manana); universidad (11:00, 12:00), tarde (14:00), noche (20:00), previa (08:00) y completada (09:15) intactas
+            const postM1Res = await request({
                 port,
                 method: 'PATCH',
-                reqPath: `/api/postpone-agenda/${idA}`,
+                reqPath: `/api/postpone-agenda/${idM1}`,
                 headers: { Cookie: adminCookie },
                 body: { offsetMinutes: 30 }
             });
-            assert.strictEqual(postARes.status, 200);
-            const postAJson = JSON.parse(postARes.body);
-            assert.strictEqual(postAJson.hora, '10:30');
-            assert.strictEqual(postAJson.cascadedCount, 2);
+            assert.strictEqual(postM1Res.status, 200);
+            const postM1Json = JSON.parse(postM1Res.body);
+            assert.strictEqual(postM1Json.hora, '09:30');
+            assert.strictEqual(postM1Json.cascadedCount, 1);
 
-            const itemA1 = agendaInserts.find((x) => x.id === idA);
-            const itemB1 = agendaInserts.find((x) => x.id === idB);
-            const itemC1 = agendaInserts.find((x) => x.id === idC);
-            const itemPrev1 = agendaInserts.find((x) => x.id === prevId);
-            const itemDone1 = agendaInserts.find((x) => x.id === doneFixedId);
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '09:30');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:30');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '11:00', 'Universidad 11:00 no debe moverse al posponer mañana');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idU2).hora, '12:00', 'Universidad 12:00 no debe moverse al posponer mañana');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00', 'Tarde 14:00 no debe moverse al posponer mañana');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00', 'Noche 20:00 no debe moverse al posponer mañana');
+            assert.strictEqual(agendaInserts.find((x) => x.id === prevId).hora, '08:00', 'Actividad previa no debe modificarse');
+            assert.strictEqual(agendaInserts.find((x) => x.id === doneFixedId).hora, '09:15', 'Actividad completada no debe modificarse');
 
-            assert.strictEqual(itemA1.hora, '10:30');
-            assert.strictEqual(itemA1.duracion_min, 60);
-            assert.strictEqual(itemB1.hora, '11:30');
-            assert.strictEqual(itemB1.categoria, 'universidad');
-            assert.strictEqual(itemB1.bloque, 'escuela');
-            assert.strictEqual(itemB1.materia_nombre, 'Ingeniería de Software');
-            assert.strictEqual(itemC1.hora, '12:30');
-            assert.strictEqual(itemC1.bloque, 'tarde');
-            assert.strictEqual(itemPrev1.hora, '08:30', 'Actividad previa a A no debe modificarse');
-            assert.strictEqual(itemDone1.hora, '13:30', 'Actividad ya completada no debe modificarse');
-
-            // Posponer A otros +30 min vía POST /api/reminders/snooze -> A=11:00, B=12:00, C=13:00 (sin chocar con 13:30 completada)
-            const snoozeARes = await request({
+            // 3b. Posponer M1 otros +15 min vía POST /api/reminders/snooze -> M1=09:45, M2=10:45; otros periodos siguen intactos
+            const snoozeM1Res = await request({
                 port,
                 method: 'POST',
                 reqPath: '/api/reminders/snooze',
                 headers: { Cookie: adminCookie },
                 body: {
-                    key: `agenda:${idA}:${cascadeDate}:s0`,
+                    key: `agenda:${idM1}:${cascadeDate}:s0`,
                     action: 'snooze',
-                    minutes: 30,
+                    minutes: 15,
                     type: 'agenda',
-                    refId: idA,
-                    title: '[Personal Task] 10:30',
-                    message: 'Actividad A'
+                    refId: idM1,
+                    title: '[Personal Task] 09:30',
+                    message: 'Actividad Mañana 1'
                 }
             });
-            assert.strictEqual(snoozeARes.status, 200);
-            const snoozeAJson = JSON.parse(snoozeARes.body);
-            assert.strictEqual(snoozeAJson.newHora, '11:00');
-            assert.strictEqual(snoozeAJson.cascadedCount, 2);
-            assert.strictEqual(agendaInserts.find((x) => x.id === idA).hora, '11:00');
-            assert.strictEqual(agendaInserts.find((x) => x.id === idB).hora, '12:00');
-            assert.strictEqual(agendaInserts.find((x) => x.id === idC).hora, '13:00');
-            assert.strictEqual(agendaInserts.find((x) => x.id === doneFixedId).hora, '13:30');
+            assert.strictEqual(snoozeM1Res.status, 200);
+            const snoozeM1Json = JSON.parse(snoozeM1Res.body);
+            assert.strictEqual(snoozeM1Json.newHora, '09:45');
+            assert.strictEqual(snoozeM1Json.cascadedCount, 1);
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '09:45');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:45');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '11:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00');
+
+            // 3c. Posponer U1 (universidad, 11:00) +30 min vía PATCH /api/postpone-agenda/:id
+            // -> U1=11:30, U2=12:30; tareas personales de manana, tarde y noche permanecen intactas
+            const postU1Res = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/postpone-agenda/${idU1}`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 30 }
+            });
+            assert.strictEqual(postU1Res.status, 200);
+            const postU1Json = JSON.parse(postU1Res.body);
+            assert.strictEqual(postU1Json.hora, '11:30');
+            assert.strictEqual(postU1Json.bloque, 'escuela');
+            assert.strictEqual(postU1Json.cascadedCount, 1);
+
+            const itemU1After = agendaInserts.find((x) => x.id === idU1);
+            const itemU2After = agendaInserts.find((x) => x.id === idU2);
+            assert.strictEqual(itemU1After.hora, '11:30');
+            assert.strictEqual(itemU1After.categoria, 'universidad');
+            assert.strictEqual(itemU1After.bloque, 'escuela');
+            assert.strictEqual(itemU1After.materia_nombre, 'Ingeniería de Software');
+            assert.strictEqual(itemU2After.hora, '12:30');
+            assert.strictEqual(itemU2After.categoria, 'universidad');
+            assert.strictEqual(itemU2After.bloque, 'escuela');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '09:45');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:45');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00');
+
+            // 3d. POST /api/reminders/snooze sobre U1 (+90 min -> desea 13:00; U2 desea 14:00 pero T1 ocupa 14:00-14:45 fijo)
+            // -> U1=13:00, U2 salta a 14:45 sin mover T1 (14:00) ni generar empalme
+            const snoozeU1Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: `agenda:${idU1}:${cascadeDate}:s0`,
+                    action: 'snooze',
+                    minutes: 90,
+                    type: 'agenda',
+                    refId: idU1,
+                    title: '[University Task] 11:30',
+                    message: 'Actividad Uni 1'
+                }
+            });
+            assert.strictEqual(snoozeU1Res.status, 200);
+            const snoozeU1Json = JSON.parse(snoozeU1Res.body);
+            assert.strictEqual(snoozeU1Json.newHora, '13:00');
+            assert.strictEqual(snoozeU1Json.cascadedCount, 1);
+            assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '13:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idU2).hora, '14:45', 'Debe saltar el bloque ocupado de tarde (14:00-14:45) sin empalmarse');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00', 'La tarea fija de tarde no debe moverse');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00', 'La tarea fija de noche no debe moverse');
         } finally {
             globalThis.fetch = originalFetch;
             agendaInserts.length = 0;
             agendaInserts.push(...backupAgenda);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+        }
+    });
+
+    it('normaliza sequence_id en ntfy (buildNtfySequenceId), preserva ackKey con dos puntos en acciones OK y reintenta sin sequence_id ante HTTP 400 (40049)', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        assert.strictEqual(typeof srv.buildNtfySequenceId, 'function');
+        assert.strictEqual(typeof srv.sendPhonePushViaNtfy, 'function');
+        assert.strictEqual(typeof srv.getNtfyDiagnosticsSnapshot, 'function');
+
+        // 1. Pruebas unitarias exhaustivas de buildNtfySequenceId
+        const seqRegex = /^[a-z0-9-]{1,64}$/;
+        const realKeys = [
+            'agenda:42:2026-11-30',
+            'agenda-end:42:2026-11-30:10:00:60',
+            'class:sem_2026_ago_dic_super_largo:SCC1019_prog_logica_funcional_gpo_a:2026-11-30',
+            'class:sem_2026_ago_dic_super_largo:SCC1019_prog_logica_funcional_gpo_a:2026-12-01',
+            'residencias:2026-11-30:08:00',
+            'work:2026-11-30:09:00',
+            'agenda:99:2026-11-30 / revisión áéíóú ñ'
+        ];
+
+        const generatedIds = new Set();
+        for (const rawKey of realKeys) {
+            const seq1 = srv.buildNtfySequenceId(rawKey);
+            const seq2 = srv.buildNtfySequenceId(rawKey);
+            assert.strictEqual(typeof seq1, 'string');
+            assert.strictEqual(seq1, seq2, `Debe ser 100% determinista para ${rawKey}`);
+            assert.match(seq1, seqRegex, `sequence_id inválido para ${rawKey}: ${seq1}`);
+            assert.strictEqual(seq1.includes(':'), false, 'Nunca debe contener dos puntos (:)');
+            assert.ok(seq1.length >= 1 && seq1.length <= 64, `Longitud fuera de rango: ${seq1.length}`);
+            assert.strictEqual(seq1.startsWith('-'), false);
+            assert.strictEqual(seq1.endsWith('-'), false);
+            assert.strictEqual(generatedIds.has(seq1), false, `No debe haber colisiones entre claves distintas (${rawKey})`);
+            generatedIds.add(seq1);
+        }
+        assert.ok(srv.buildNtfySequenceId('agenda:42:2026-11-30').startsWith('pdh-agenda-42-2026-11-30-'));
+
+        for (const invalidVal of ['', '   ', null, undefined, false, true, {}, [], NaN]) {
+            assert.strictEqual(srv.buildNtfySequenceId(invalidVal), null);
+        }
+
+        // 2. Integración en sendPhonePushViaNtfy (Agenda y Clase/Maps) + preservación de ackKey original + fallback 40049
+        const originalFetch = globalThis.fetch;
+        const backupStates = new Map(reminderStatesMap);
+        const capturedBodies = [];
+        let mode = 'ok';
+
+        globalThis.fetch = async (_url, options) => {
+            const parsed = JSON.parse(options.body);
+            capturedBodies.push(parsed);
+            if (mode === 'fail_hard_400') {
+                return {
+                    ok: false,
+                    status: 400,
+                    text: async () => '{"code":40002,"http":400,"error":"bad request"}'
+                };
+            }
+            if (mode === 'fail_40049_once') {
+                mode = 'ok';
+                return {
+                    ok: false,
+                    status: 400,
+                    text: async () => '{"code":40049,"http":400,"error":"invalid request: sequence ID invalid","link":"https://ntfy.sh/docs/publish/#updating-deleting-notifications"}'
+                };
+            }
+            return { ok: true, status: 200, text: async () => '{"id":"ntfy_seq_ok"}' };
+        };
+
+        const testSettings = {
+            uiLanguage: 'es',
+            phoneNotificationsEnabled: true,
+            ntfyServerUrl: 'https://ntfy.sh',
+            ntfyTopic: 'hub_flavio_seq_test',
+            ntfyPriority: 4,
+            ntfyRemindersEnabled: true
+        };
+
+        try {
+            // 2a. Provocar error previo en diagnóstico y confirmar que el siguiente 2xx limpia lastError a null
+            mode = 'fail_hard_400';
+            await assert.rejects(
+                () => srv.sendPhonePushViaNtfy({
+                    settings: testSettings,
+                    reminder: { type: 'test', title: 'Test fail', message: 'fail' },
+                    baseUrl: 'https://hub.example.com',
+                    userId: 1
+                }),
+                /HTTP 400/
+            );
+            assert.ok(srv.getNtfyDiagnosticsSnapshot(1, testSettings).lastError, 'Debe registrar el error tras un fallo');
+
+            // 2b. Alerta de Agenda: sequence_id normalizado, ackKey original con ':' intacto en acción OK
+            mode = 'ok';
+            capturedBodies.length = 0;
+            const agendaOriginalAckKey = 'agenda:42:2026-11-30';
+            const agendaRes = await srv.sendPhonePushViaNtfy({
+                settings: testSettings,
+                reminder: {
+                    key: `${agendaOriginalAckKey}:s0`,
+                    ackKey: agendaOriginalAckKey,
+                    type: 'agenda',
+                    refId: 42,
+                    canSnooze: true,
+                    canComplete: true,
+                    title: '[Tarea Personal] 10:00',
+                    message: '¡Es hora! Estudiar',
+                    targetView: 'agenda',
+                    targetDate: '2026-11-30'
+                },
+                baseUrl: 'https://hub.example.com',
+                userId: 1
+            });
+            assert.strictEqual(agendaRes.sent, true);
+            assert.strictEqual(capturedBodies.length, 1);
+            const agendaPayload = capturedBodies[0];
+            assert.match(agendaPayload.sequence_id, seqRegex);
+            assert.strictEqual(agendaPayload.sequence_id, srv.buildNtfySequenceId(agendaOriginalAckKey));
+
+            const agendaOkAction = agendaPayload.actions.find((a) => a.label === 'OK');
+            assert.ok(agendaOkAction);
+            const agendaOkBody = JSON.parse(agendaOkAction.body);
+            const agendaOkUrl = new URL(agendaOkAction.url);
+            assert.strictEqual(agendaOkBody.key, agendaOriginalAckKey, 'ackPayload.key debe conservar el ackKey original con ":"');
+            assert.strictEqual(agendaOkUrl.searchParams.get('key'), agendaOriginalAckKey, 'query key debe conservar el ackKey original con ":"');
+
+            // Confirmar que el diagnóstico se limpió automáticamente tras el 200 OK
+            const cleanedDiag = srv.getNtfyDiagnosticsSnapshot(1, testSettings);
+            assert.strictEqual(cleanedDiag.lastStatusCode, 200);
+            assert.strictEqual(cleanedDiag.lastError, null);
+
+            // Verificar que el botón OK firmado sigue funcionando contra /api/reminders/action
+            const agendaAckHttp = await request({
+                port,
+                method: 'POST',
+                reqPath: `${agendaOkUrl.pathname}${agendaOkUrl.search}`
+            });
+            assert.strictEqual(agendaAckHttp.status, 200);
+            assert.strictEqual(JSON.parse(agendaAckHttp.body).action, 'acknowledged');
+
+            // 2c. Alerta de Clase/Maps: sequence_id normalizado (<64 chars, sin ':') y ackKey original intacto
+            capturedBodies.length = 0;
+            const classOriginalAckKey = 'class:sem_2026_ago_dic_super_largo:SCC1019_prog_logica_funcional_gpo_a:2026-11-30';
+            const classRes = await srv.sendPhonePushViaNtfy({
+                settings: testSettings,
+                reminder: {
+                    key: `${classOriginalAckKey}:m30`,
+                    ackKey: classOriginalAckKey,
+                    seriesKey: classOriginalAckKey,
+                    type: 'class',
+                    title: 'Salida hacia clase',
+                    message: 'Tráfico moderado (25 min)',
+                    mapsUrl: 'https://www.google.com/maps/dir/?api=1&destination=TecNM',
+                    targetView: 'universidad'
+                },
+                baseUrl: 'https://hub.example.com',
+                userId: 1
+            });
+            assert.strictEqual(classRes.sent, true);
+            assert.strictEqual(capturedBodies.length, 1);
+            const classPayload = capturedBodies[0];
+            assert.match(classPayload.sequence_id, seqRegex);
+            assert.strictEqual(classPayload.sequence_id, srv.buildNtfySequenceId(classOriginalAckKey));
+            const classOkAction = classPayload.actions.find((a) => a.label === 'OK');
+            assert.ok(classOkAction);
+            assert.strictEqual(JSON.parse(classOkAction.body).key, classOriginalAckKey);
+            assert.strictEqual(new URL(classOkAction.url).searchParams.get('key'), classOriginalAckKey);
+
+            // 2d. Fallback automático ante HTTP 400 con code 40049 ("sequence ID invalid"): reintenta 1 vez omitiendo sequence_id
+            capturedBodies.length = 0;
+            mode = 'fail_40049_once';
+            const fallbackRes = await srv.sendPhonePushViaNtfy({
+                settings: testSettings,
+                reminder: {
+                    key: 'residencias:2026-11-30:08:00:m20',
+                    ackKey: 'residencias:2026-11-30:08:00',
+                    type: 'residencias',
+                    title: 'Salida a Residencias',
+                    message: 'Sal en 5 min'
+                },
+                baseUrl: 'https://hub.example.com',
+                userId: 1
+            });
+            assert.strictEqual(fallbackRes.sent, true);
+            assert.strictEqual(fallbackRes.attempts, 2);
+            assert.strictEqual(capturedBodies.length, 2, 'Debe realizar exactamente 2 intentos al recibir 40049');
+            assert.match(capturedBodies[0].sequence_id, seqRegex, 'El 1er intento incluye sequence_id');
+            assert.strictEqual('sequence_id' in capturedBodies[1], false, 'El 2do intento debe omitir sequence_id');
+            assert.strictEqual(srv.getNtfyDiagnosticsSnapshot(1, testSettings).lastError, null);
+        } finally {
+            globalThis.fetch = originalFetch;
             reminderStatesMap.clear();
             for (const [k, v] of backupStates.entries()) {
                 reminderStatesMap.set(k, v);
