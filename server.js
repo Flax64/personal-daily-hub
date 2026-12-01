@@ -4026,6 +4026,18 @@ function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
     };
 }
 
+function resolveAgendaCascadePeriod(item) {
+    if (!item || typeof item !== 'object') {
+        return 'manana';
+    }
+    const cat = String(item.categoria || '').trim().toLowerCase();
+    const blk = String(item.bloque || '').trim().toLowerCase();
+    if (cat === 'universidad' || blk === 'escuela' || blk === 'cole') {
+        return 'universidad';
+    }
+    return computePostponedAgendaBlock(item.hora, 'personal');
+}
+
 function computeSameDayCascadePostpone({
     targetItem,
     newStartMin,
@@ -4055,7 +4067,8 @@ function computeSameDayCascadePostpone({
         ? Number(targetItem.duracion_min)
         : null;
     const targetSlotLen = targetDur !== null ? targetDur : 1;
-    const targetCat = targetItem.categoria === 'universidad' ? 'universidad' : 'personal';
+    const targetPeriod = resolveAgendaCascadePeriod(targetItem);
+    const targetCat = targetPeriod === 'universidad' ? 'universidad' : 'personal';
 
     if (deltaMin <= 0) {
         const clampedHora = formatClockMinutesModServer(desiredTargetMin);
@@ -4089,8 +4102,9 @@ function computeSameDayCascadePostpone({
             ? Number(row.duracion_min)
             : null;
         const rEnd = rDur !== null ? (rStart + rDur) : (rStart + 1);
+        const rowPeriod = resolveAgendaCascadePeriod(row);
 
-        if ((st === 'todo' || st === 'in_progress') && rStart >= oldStartMin) {
+        if ((st === 'todo' || st === 'in_progress') && rStart >= oldStartMin && rowPeriod === targetPeriod) {
             upcomingMovable.push({
                 ...row,
                 _startMin: rStart,
@@ -8613,6 +8627,39 @@ function verifyReminderActionToken(userId, reminderKey, token) {
     return false;
 }
 
+function buildNtfySequenceId(rawKey) {
+    if (
+        rawKey === null ||
+        rawKey === undefined ||
+        typeof rawKey === 'boolean' ||
+        typeof rawKey === 'object' ||
+        typeof rawKey === 'function' ||
+        typeof rawKey === 'symbol'
+    ) {
+        return null;
+    }
+    if (typeof rawKey === 'number' && !Number.isFinite(rawKey)) {
+        return null;
+    }
+    const rawStr = String(rawKey);
+    if (!rawStr.trim()) {
+        return null;
+    }
+    const hash16 = crypto.createHash('sha256').update(rawStr).digest('hex').slice(0, 16);
+    const normalizedPrefix = rawStr
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40)
+        .replace(/-+$/g, '');
+    const candidate = normalizedPrefix
+        ? `pdh-${normalizedPrefix}-${hash16}`
+        : `pdh-${hash16}`;
+    return candidate.slice(0, 64).replace(/^-+|-+$/g, '');
+}
+
 async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, lang = null }) {
     const effNtfy = resolveEffectiveNtfyConfig(settings);
     if (!effNtfy.enabled || !effNtfy.topic) {
@@ -8645,8 +8692,21 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         tags: [tagMap[reminder.type] || 'bell']
     };
 
+    const commuteAckKey = String(reminder.ackKey || reminder.seriesKey || '').trim();
+    const isCommuteAckReminder = Boolean(
+        commuteAckKey && ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
+    );
+
     if (reminder.ackKey && reminder.type === 'agenda') {
-        jsonPayload.sequence_id = String(reminder.ackKey);
+        const seqId = buildNtfySequenceId(reminder.ackKey);
+        if (seqId) {
+            jsonPayload.sequence_id = seqId;
+        }
+    } else if (isCommuteAckReminder && userId) {
+        const seqId = buildNtfySequenceId(commuteAckKey);
+        if (seqId) {
+            jsonPayload.sequence_id = seqId;
+        }
     }
 
     const cleanBaseUrl = String(baseUrl || '').trim().replace(/\/+$/, '');
@@ -8687,13 +8747,11 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         };
         const actions = [];
 
-        const commuteAckKey = String(reminder.ackKey || reminder.seriesKey || '').trim();
-        const isCommuteAckReminder = Boolean(
-            commuteAckKey && ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
-        );
-
         if (isCommuteAckReminder && userId) {
-            jsonPayload.sequence_id = commuteAckKey;
+            const seqId = buildNtfySequenceId(commuteAckKey);
+            if (seqId) {
+                jsonPayload.sequence_id = seqId;
+            }
             const ackToken = signReminderActionToken(userId, commuteAckKey);
             const ackPayload = {
                 userId,
@@ -8838,7 +8896,6 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         requestHeaders.Authorization = `Bearer ${effNtfy.token}`;
     }
 
-    const bodyJson = JSON.stringify(jsonPayload);
     const timeoutMs = Number(process.env.NTFY_FETCH_TIMEOUT_MS) > 0
         ? Number(process.env.NTFY_FETCH_TIMEOUT_MS)
         : 8000;
@@ -8846,10 +8903,14 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         ? Math.max(0, Number(process.env.NTFY_RETRY_DELAY_MS) || 0)
         : (isAutomatedTestEnv() ? 60 : 2000);
 
+    let currentPayload = { ...jsonPayload };
+    let retriedWithoutSequenceId = false;
+    let maxAttempts = 2;
     let lastErr = null;
     let lastStatus = null;
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const bodyJson = JSON.stringify(currentPayload);
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
         if (timer && typeof timer.unref === 'function') timer.unref();
@@ -8865,7 +8926,12 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             lastStatus = response.status;
             if (response.ok) {
                 recordNtfyAttemptResult(userId, { statusCode: response.status, error: null, ok: true });
-                return { sent: true, statusCode: response.status, attempts: attempt };
+                return {
+                    sent: true,
+                    statusCode: response.status,
+                    attempts: attempt,
+                    ...(retriedWithoutSequenceId ? { omittedSequenceIdFallback: true } : {})
+                };
             }
 
             const errBody = await response.text().catch(() => '');
@@ -8873,8 +8939,26 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             lastErr = new Error(errMsg);
             lastErr.statusCode = response.status;
 
+            const isInvalidSequenceId =
+                response.status === 400 &&
+                Boolean(currentPayload.sequence_id) &&
+                !retriedWithoutSequenceId &&
+                (/\b40049\b/.test(errBody) || /sequence[\s_-]*id\s+invalid/i.test(errBody));
+
+            if (isInvalidSequenceId) {
+                retriedWithoutSequenceId = true;
+                const fallbackPayload = { ...currentPayload };
+                delete fallbackPayload.sequence_id;
+                currentPayload = fallbackPayload;
+                if (attempt >= maxAttempts) {
+                    maxAttempts = attempt + 1;
+                }
+                console.warn('[NTFY] Push relay rejected sequence_id (HTTP 400 / code 40049); retrying once without sequence_id.');
+                continue;
+            }
+
             const isRetryableHttp = response.status >= 500 || response.status === 429;
-            if (attempt < 2 && isRetryableHttp) {
+            if (attempt < maxAttempts && isRetryableHttp) {
                 await new Promise((r) => setTimeout(r, retryBackoffMs));
                 continue;
             }
@@ -8885,7 +8969,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             lastErr = isAbort
                 ? new Error(`ntfy request timed out after ${timeoutMs}ms`)
                 : fetchErr;
-            if (attempt < 2) {
+            if (attempt < maxAttempts) {
                 await new Promise((r) => setTimeout(r, retryBackoffMs));
                 continue;
             }
@@ -15793,6 +15877,7 @@ module.exports = {
     computeAgendaReminderTimeline,
     parseAgendaDurationMin,
     findAgendaTimeConflict,
+    resolveAgendaCascadePeriod,
     computeSameDayCascadePostpone,
     zonedDateTimeToUtcMs,
     getLocalNowParts,
@@ -15806,5 +15891,6 @@ module.exports = {
     validateUserSettingsPayload,
     resolveEffectiveNtfyConfig,
     getNtfyDiagnosticsSnapshot,
+    buildNtfySequenceId,
     sendPhonePushViaNtfy
 };
