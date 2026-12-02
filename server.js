@@ -551,6 +551,24 @@ function inicializarTablasSeguridad() {
             INDEX idx_workout_user_fecha (usuario_id, fecha),
             INDEX idx_workout_estado (usuario_id, estado)
         )`,
+        `CREATE TABLE IF NOT EXISTS RegistrosMealBreak (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            fecha DATE NOT NULL,
+            tipo ENUM('meal','break','nap') NOT NULL,
+            slot_clave VARCHAR(48) NULL,
+            titulo VARCHAR(120) NOT NULL,
+            hora_programada TIME NOT NULL,
+            duracion_min INT NOT NULL DEFAULT 45,
+            estado ENUM('programado','en_progreso','completado','omitido') NOT NULL DEFAULT 'programado',
+            hora_inicio_real DATETIME NULL,
+            hora_fin_real DATETIME NULL,
+            notas VARCHAR(250) NULL,
+            creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_meal_break_user_fecha (usuario_id, fecha),
+            INDEX idx_meal_break_tipo (usuario_id, tipo, estado)
+        )`,
         `CREATE TABLE IF NOT EXISTS SyncRevisions (
             scope VARCHAR(40) PRIMARY KEY,
             revision BIGINT NOT NULL DEFAULT 1,
@@ -4593,7 +4611,16 @@ function findAgendaTimeConflict(candidate, existingItems = []) {
 }
 
 function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
-    const catKey = conflictingItem?.categoria === 'universidad' ? 'agenda.cat.universidad' : 'agenda.cat.personal';
+    const src = String(conflictingItem?.conflictSource || '').trim().toLowerCase();
+    const catKey = src === 'meal'
+        ? 'agenda.cat.meal'
+        : (src === 'break'
+            ? 'agenda.cat.break'
+            : (src === 'nap'
+                ? 'agenda.cat.nap'
+                : (src === 'workout'
+                    ? 'agenda.cat.workout'
+                    : (conflictingItem?.categoria === 'universidad' ? 'agenda.cat.universidad' : 'agenda.cat.personal'))));
     const catLabel = tServer(uiLang, catKey);
     const splitTitle = splitAgendaTitleAndDescription(conflictingItem?.actividad || '');
     const cleanAct = splitTitle.titulo || conflictingItem?.actividad || tServer(uiLang, 'agenda.default_task_name');
@@ -4620,7 +4647,8 @@ function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
             hora: conflictingItem?.hora || '',
             duracion_min: conflictingItem?.duracion_min ?? null,
             endHora: conflictingItem?.endHora ?? null,
-            categoria: conflictingItem?.categoria || 'personal'
+            categoria: conflictingItem?.categoria || 'personal',
+            ...(src ? { conflictSource: src } : {})
         }
     };
 }
@@ -4825,24 +4853,249 @@ async function queryEffectiveWorkoutWindow(queryFn, usuarioId, minDateIso, maxDa
     });
 }
 
+// ==========================================
+// COMIDAS OBLIGATORIAS (3/DÍA), BREAKS Y SIESTAS
+// ==========================================
+const MEAL_BREAK_SELECT_COLUMNS = `
+    id, usuario_id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, tipo, slot_clave,
+    titulo, TIME_FORMAT(hora_programada, '%H:%i:%s') AS hora_programada, duracion_min,
+    estado, hora_inicio_real, hora_fin_real, notas, creado_en, actualizado_en
+`;
+const MEAL_BREAK_TIPOS_VALIDOS = new Set(['meal', 'break', 'nap']);
+const MEAL_BREAK_ESTADOS_VALIDOS = new Set(['programado', 'en_progreso', 'completado', 'omitido']);
+const MEAL_BREAK_SKIPPED_STATUSES = new Set(['omitido', 'omitida', 'skipped']);
+
+function normalizeMealBreakDurationMin(rawVal, tipo = 'break', fallback = null) {
+    const cleanTipo = MEAL_BREAK_TIPOS_VALIDOS.has(tipo) ? tipo : 'break';
+    const minDur = cleanTipo === 'meal' ? 15 : (cleanTipo === 'nap' ? 10 : 5);
+    const maxDur = cleanTipo === 'nap' ? 120 : 180;
+    const defDur = fallback !== null ? fallback : (cleanTipo === 'meal' ? 45 : (cleanTipo === 'nap' ? 25 : 20));
+    if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
+        return defDur;
+    }
+    const num = Number(rawVal);
+    return Number.isInteger(num) && num >= minDur && num <= maxDur ? num : defDur;
+}
+
+function enrichMealBreakRow(row, _settings = null) {
+    if (!row || typeof row !== 'object') return row;
+    const tipo = MEAL_BREAK_TIPOS_VALIDOS.has(String(row.tipo || '').trim().toLowerCase())
+        ? String(row.tipo).trim().toLowerCase()
+        : 'break';
+    const fecha = row.fecha instanceof Date
+        ? row.fecha.toISOString().slice(0, 10)
+        : String(row.fecha || '').trim().slice(0, 10);
+    const rawHora = String(row.hora_programada || row.hora || '12:00:00').trim();
+    const hora = rawHora.slice(0, 5);
+    const horaProgramada = /^\d{2}:\d{2}:\d{2}$/.test(rawHora) ? rawHora : `${hora}:00`;
+    const durMin = normalizeMealBreakDurationMin(row.duracion_min ?? row.duracionMin, tipo);
+    const startMin = hhmmToMinutes(hora);
+    const endHora = formatClockMinutesModServer(startMin + durMin);
+    const slotClave = row.slot_clave ? String(row.slot_clave).trim().slice(0, 48) : (row.slot ? String(row.slot).trim().slice(0, 48) : null);
+    let estado = String(row.estado || 'programado').trim().toLowerCase();
+    if (!MEAL_BREAK_ESTADOS_VALIDOS.has(estado)) estado = 'programado';
+    if (tipo === 'meal' && estado === 'omitido') estado = 'programado';
+
+    const defaultTitle = tipo === 'meal' ? 'Comida' : (tipo === 'nap' ? 'Siesta' : 'Break');
+    const titulo = String(row.titulo || defaultTitle).trim().slice(0, 120) || defaultTitle;
+    const isMandatoryMeal = tipo === 'meal' && MANDATORY_MEAL_SLOTS.includes(String(slotClave || '').toLowerCase());
+    const isBreakLap = tipo === 'break' || tipo === 'nap';
+
+    return {
+        id: row.id ?? null,
+        usuario_id: Number(row.usuario_id) || 1,
+        fecha,
+        tipo,
+        slot_clave: slotClave,
+        titulo,
+        hora_programada: horaProgramada,
+        hora,
+        endHora,
+        duracion_min: durMin,
+        estado,
+        hora_inicio_real: serializeAgendaDateTime(row.hora_inicio_real),
+        hora_fin_real: serializeAgendaDateTime(row.hora_fin_real),
+        notas: row.notas !== undefined && row.notas !== null ? String(row.notas) : null,
+        creado_en: serializeAgendaDateTime(row.creado_en),
+        actualizado_en: serializeAgendaDateTime(row.actualizado_en),
+        isMandatoryMeal,
+        isBreakLap,
+        countsAsBreak: isBreakLap,
+        isScheduledTemplate: Boolean(row.isScheduledTemplate),
+        ...(row.templateId ? { templateId: String(row.templateId) } : {}),
+        ...(row.paused !== undefined ? { paused: Boolean(row.paused) } : {})
+    };
+}
+
+function buildEffectiveMealsBreaksForRange({
+    dbRows = [],
+    settings = null,
+    beginDate = '',
+    endDate = '',
+    userId = 1,
+    includeUnconfiguredMandatoryMeals = true
+} = {}) {
+    const safeBegin = String(beginDate || '').trim().slice(0, 10);
+    const safeEnd = String(endDate || '').trim().slice(0, 10);
+    const enrichedRows = (Array.isArray(dbRows) ? dbRows : [])
+        .map((r) => enrichMealBreakRow(r, settings))
+        .filter((r) => r && r.fecha);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(safeBegin) || !/^\d{4}-\d{2}-\d{2}$/.test(safeEnd) || safeEnd < safeBegin) {
+        return enrichedRows.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.hora_programada.localeCompare(b.hora_programada));
+    }
+
+    const mealsConfigured = Boolean(settings?.mandatoryMealsConfigured);
+    const includeMandatory = includeUnconfiguredMandatoryMeals || mealsConfigured;
+    const mandatoryTemplates = includeMandatory
+        ? sanitizeMandatoryMealsSchedule(settings?.mandatoryMealsSchedule)
+        : [];
+    const breakTemplates = sanitizeBreakAndNapSchedule(settings?.breakAndNapSchedule);
+
+    const beginMs = parseAgendaYmdUtcMs(safeBegin);
+    const endMs = parseAgendaYmdUtcMs(safeEnd);
+    const totalDays = Number.isFinite(beginMs) && Number.isFinite(endMs)
+        ? Math.min(370, Math.max(0, Math.round((endMs - beginMs) / 86400000)) + 1)
+        : 0;
+
+    const virtualRows = [];
+    for (let offset = 0; offset < totalDays; offset += 1) {
+        const dt = new Date(beginMs + offset * 86400000);
+        const dStr = dt.toISOString().slice(0, 10);
+        const dow = dt.getUTCDay();
+        const rowsForDay = enrichedRows.filter((r) => r.fecha === dStr);
+
+        for (const mealTpl of mandatoryTemplates) {
+            const covered = rowsForDay.some(
+                (r) => r.tipo === 'meal' && String(r.slot_clave || '').toLowerCase() === mealTpl.slot
+            );
+            if (!covered) {
+                virtualRows.push(enrichMealBreakRow({
+                    id: `meal:${dStr}:${mealTpl.slot}`,
+                    usuario_id: userId,
+                    fecha: dStr,
+                    tipo: 'meal',
+                    slot_clave: mealTpl.slot,
+                    titulo: mealTpl.titulo,
+                    hora_programada: `${mealTpl.hora}:00`,
+                    duracion_min: mealTpl.duracionMin,
+                    estado: 'programado',
+                    isScheduledTemplate: true,
+                    templateId: mealTpl.slot,
+                    paused: Boolean(settings?.mealRemindersPaused)
+                }, settings));
+            }
+        }
+
+        const dayBreaks = breakTemplates.filter((b) => Array.isArray(b.days) && b.days.includes(dow));
+        for (const brkTpl of dayBreaks) {
+            const tplTitleNorm = brkTpl.titulo.trim().toLowerCase();
+            const covered = rowsForDay.some((r) => {
+                if (r.tipo === 'meal') return false;
+                if (r.slot_clave && r.slot_clave === brkTpl.id) return true;
+                return r.tipo === brkTpl.tipo && r.hora === brkTpl.hora && r.titulo.trim().toLowerCase() === tplTitleNorm;
+            });
+            if (!covered) {
+                virtualRows.push(enrichMealBreakRow({
+                    id: `brk:${dStr}:${brkTpl.id}`,
+                    usuario_id: userId,
+                    fecha: dStr,
+                    tipo: brkTpl.tipo,
+                    slot_clave: brkTpl.id,
+                    titulo: brkTpl.titulo,
+                    hora_programada: `${brkTpl.hora}:00`,
+                    duracion_min: brkTpl.duracionMin,
+                    estado: 'programado',
+                    isScheduledTemplate: true,
+                    templateId: brkTpl.id,
+                    paused: Boolean(brkTpl.paused || settings?.mealRemindersPaused)
+                }, settings));
+            }
+        }
+    }
+
+    return [...enrichedRows, ...virtualRows].sort((a, b) =>
+        a.fecha.localeCompare(b.fecha) ||
+        a.hora_programada.localeCompare(b.hora_programada) ||
+        String(a.id).localeCompare(String(b.id))
+    );
+}
+
+async function queryMealBreakRangeRows(queryFn, usuarioId, beginDate, endDate) {
+    const rows = await queryFn(
+        `SELECT ${MEAL_BREAK_SELECT_COLUMNS}
+         FROM RegistrosMealBreak
+         WHERE usuario_id = ? AND fecha BETWEEN ? AND ?
+         ORDER BY fecha ASC, hora_programada ASC, id ASC`,
+        [Number(usuarioId) || 1, beginDate, endDate]
+    );
+    return Array.isArray(rows) ? rows : [];
+}
+
+async function queryEffectiveMealBreakWindow(
+    queryFn,
+    usuarioId,
+    minDateIso,
+    maxDateIso,
+    settings = null,
+    { includeUnconfiguredMandatoryMeals = false } = {}
+) {
+    const startBound = shiftAgendaYmdDaysServer(minDateIso, -1);
+    const endBound = shiftAgendaYmdDaysServer(maxDateIso, 1);
+    const dbRows = await queryMealBreakRangeRows(queryFn, usuarioId, startBound, endBound);
+    return buildEffectiveMealsBreaksForRange({
+        dbRows,
+        settings,
+        beginDate: startBound,
+        endDate: endBound,
+        userId: Number(usuarioId) || 1,
+        includeUnconfiguredMandatoryMeals
+    });
+}
+
+function buildMealBreakSummaryForDate(items = [], fecha = '') {
+    const cleanDate = String(fecha || '').trim().slice(0, 10);
+    const dayItems = (Array.isArray(items) ? items : []).filter((i) => i && (!cleanDate || i.fecha === cleanDate));
+    const mealItems = dayItems.filter((i) => i.tipo === 'meal');
+    const mealsCompleted = mealItems.filter((i) => i.estado === 'completado').length;
+    const activeBreaks = dayItems.filter((i) => i.tipo === 'break' && !MEAL_BREAK_SKIPPED_STATUSES.has(i.estado) && !i.paused);
+    const activeNaps = dayItems.filter((i) => i.tipo === 'nap' && !MEAL_BREAK_SKIPPED_STATUSES.has(i.estado) && !i.paused);
+    const allActiveBreakLaps = [...activeBreaks, ...activeNaps];
+    const completedBreaksCount = allActiveBreakLaps.filter((i) => i.estado === 'completado').length;
+    const totalBreakMinutes = allActiveBreakLaps.reduce((acc, i) => acc + (Number(i.duracion_min) || 0), 0);
+    return {
+        fecha: cleanDate,
+        mealsTotal: Math.max(3, mealItems.length),
+        mealsCompleted,
+        breaksOnlyCount: activeBreaks.length,
+        napsCount: activeNaps.length,
+        breaksCount: allActiveBreakLaps.length,
+        completedBreaksCount,
+        totalBreakMinutes
+    };
+}
+
 function findWorkoutAndAgendaConflicts({
     fecha,
     startMin,
     durationMin,
     agendaItems = [],
     workoutItems = [],
+    mealBreakItems = [],
     excludeWorkoutId = null,
     excludeTemplateId = null,
+    excludeMealBreakId = null,
+    excludeMealSlot = null,
     excludeAgendaId = null,
     excludeAgendaIds = []
 } = {}) {
     const candFecha = String(fecha || '').trim().slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(candFecha) || !Number.isFinite(Number(startMin))) {
-        return { conflict: false, agendaConflicts: [], workoutConflicts: [] };
+        return { conflict: false, agendaConflicts: [], workoutConflicts: [], mealBreakConflicts: [] };
     }
     const candDayMs = parseAgendaYmdUtcMs(candFecha);
     if (!Number.isFinite(candDayMs)) {
-        return { conflict: false, agendaConflicts: [], workoutConflicts: [] };
+        return { conflict: false, agendaConflicts: [], workoutConflicts: [], mealBreakConflicts: [] };
     }
 
     const startA = Math.round(Number(startMin));
@@ -4974,17 +5227,89 @@ function findWorkoutAndAgendaConflicts({
                 endHora: formatClockMinutesModServer(rawEndW),
                 estado: wState,
                 categoria: 'personal',
+                conflictSource: 'workout',
                 isScheduledTemplate: Boolean(w.isScheduledTemplate)
             });
         }
     }
 
+    const exclMealIdStr = excludeMealBreakId !== undefined && excludeMealBreakId !== null && String(excludeMealBreakId).trim() !== ''
+        ? String(excludeMealBreakId).trim()
+        : '';
+    const exclMealSlotStr = excludeMealSlot !== undefined && excludeMealSlot !== null && String(excludeMealSlot).trim() !== ''
+        ? String(excludeMealSlot).trim().toLowerCase()
+        : '';
+
+    const mealBreakConflicts = [];
+    for (const m of (Array.isArray(mealBreakItems) ? mealBreakItems : [])) {
+        if (!m || typeof m !== 'object') continue;
+        if (m.paused === true) continue;
+        const mTipo = MEAL_BREAK_TIPOS_VALIDOS.has(String(m.tipo || '').trim().toLowerCase())
+            ? String(m.tipo).trim().toLowerCase()
+            : 'break';
+        const mState = String(m.estado || 'programado').trim().toLowerCase();
+        if (mTipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(mState)) continue;
+
+        if (exclMealIdStr && m.id !== undefined && m.id !== null && String(m.id).trim() === exclMealIdStr) {
+            continue;
+        }
+        const dayInfo = resolveDayOffset(m.fecha);
+        if (!dayInfo.valid) continue;
+        if (
+            exclMealSlotStr &&
+            dayInfo.itemFecha === candFecha &&
+            String(m.slot_clave || m.slot || '').trim().toLowerCase() === exclMealSlotStr
+        ) {
+            continue;
+        }
+
+        const mHora = String(m.hora_programada || m.hora || '').trim().slice(0, 5);
+        const mMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(mHora);
+        if (!mMatch) continue;
+
+        const rawDurM = m.duracion_min !== undefined ? m.duracion_min : m.duracionMin;
+        const durM = Number.isInteger(Number(rawDurM)) && Number(rawDurM) > 0
+            ? Number(rawDurM)
+            : (mTipo === 'meal' ? 45 : (mTipo === 'nap' ? 25 : 20));
+        const rawStartM = Number(mMatch[1]) * 60 + Number(mMatch[2]);
+        const rawEndM = rawStartM + durM;
+
+        const startM = rawStartM + dayInfo.offsetMin;
+        const endM = rawEndM + dayInfo.offsetMin;
+        if (startA < endM && startM < endA) {
+            const defaultT = mTipo === 'meal' ? 'Comida' : (mTipo === 'nap' ? 'Siesta' : 'Break');
+            const titulo = String(m.titulo || defaultT).trim() || defaultT;
+            mealBreakConflicts.push({
+                id: m.id ?? null,
+                tipo: mTipo,
+                slot_clave: m.slot_clave || m.slot || null,
+                titulo,
+                actividad: titulo,
+                fecha: dayInfo.itemFecha,
+                hora: mHora,
+                hora_programada: `${mHora}:00`,
+                duracion_min: durM,
+                endHora: formatClockMinutesModServer(rawEndM),
+                estado: mState,
+                categoria: 'personal',
+                conflictSource: mTipo,
+                isMandatoryMeal: mTipo === 'meal',
+                isBreakLap: mTipo !== 'meal',
+                countsAsBreak: mTipo !== 'meal',
+                isScheduledTemplate: Boolean(m.isScheduledTemplate)
+            });
+        }
+    }
+
     return {
-        conflict: agendaConflicts.length > 0 || workoutConflicts.length > 0,
+        conflict: agendaConflicts.length > 0 || workoutConflicts.length > 0 || mealBreakConflicts.length > 0,
         agendaConflicts,
-        workoutConflicts
+        workoutConflicts,
+        mealBreakConflicts
     };
 }
+
+const findScheduleCrossConflicts = findWorkoutAndAgendaConflicts;
 
 function resolveAgendaCascadePeriod(item) {
     if (!item || typeof item !== 'object') {
@@ -4998,11 +5323,43 @@ function resolveAgendaCascadePeriod(item) {
     return computePostponedAgendaBlock(item.hora, 'personal');
 }
 
+function buildCascadeExternalOccupiedSlots(origFecha, nextDayIso, workouts = [], mealBreaks = []) {
+    const sameDay = [];
+    const nextDay = [];
+    const pushIfDay = (fecha, hora, duracionMin, labelId) => {
+        if (fecha !== origFecha && fecha !== nextDayIso) return;
+        const slot = {
+            id: labelId,
+            fecha,
+            hora,
+            duracion_min: duracionMin,
+            estado: 'done',
+            completada: 1,
+            categoria: '__fixed__',
+            bloque: '__fixed__'
+        };
+        if (fecha === origFecha) sameDay.push(slot);
+        else nextDay.push(slot);
+    };
+    for (const w of (Array.isArray(workouts) ? workouts : [])) {
+        if (!w || WORKOUT_SKIPPED_STATUSES.has(String(w.estado || '').toLowerCase()) || w.paused === true) continue;
+        pushIfDay(w.fecha, w.hora, w.duracion_programada_min, `__wk_occ_${w.id}__`);
+    }
+    for (const m of (Array.isArray(mealBreaks) ? mealBreaks : [])) {
+        if (!m) continue;
+        if ((m.tipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(String(m.estado || '').toLowerCase())) || m.paused === true) continue;
+        pushIfDay(m.fecha, m.hora, m.duracion_min, `__mb_occ_${m.id}__`);
+    }
+    return { sameDay, nextDay };
+}
+
 function computeSameDayCascadePostpone({
     targetItem,
     newStartMin,
     sameDayItems = [],
-    nextDayItems = []
+    nextDayItems = [],
+    externalOccupiedSameDay = [],
+    externalOccupiedNextDay = []
 } = {}) {
     if (!targetItem || typeof targetItem !== 'object') {
         return {
@@ -5117,6 +5474,23 @@ function computeSameDayCascadePostpone({
     const targetFinalFecha = targetDayCarry > 0 ? shiftAgendaYmdDaysServer(origFecha, targetDayCarry) : origFecha;
     const targetFinalHora = formatClockMinutesModServer(placedTargetAbs % 1440);
     const targetFinalBloque = computePostponedAgendaBlock(targetFinalHora, targetCat);
+
+    // Block Workouts, Mandatory Meals, Breaks and Naps for cascaded items AFTER placing targetItem,
+    // so explicitly postponing targetItem onto a protected slot still triggers 409 conflict checks.
+    const pushExternalRange = (rows, dayOffsetMin) => {
+        for (const ext of (Array.isArray(rows) ? rows : [])) {
+            if (!ext || typeof ext !== 'object') continue;
+            const mExt = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(ext.hora || '').trim());
+            if (!mExt) continue;
+            const eStart = dayOffsetMin + Number(mExt[1]) * 60 + Number(mExt[2]);
+            const eDur = Number.isInteger(Number(ext.duracion_min)) && Number(ext.duracion_min) > 0
+                ? Number(ext.duracion_min)
+                : 1;
+            occupied.push({ start: eStart, end: eStart + eDur });
+        }
+    };
+    pushExternalRange(externalOccupiedSameDay, 0);
+    pushExternalRange(externalOccupiedNextDay, 1440);
 
     upcomingMovable.sort((a, b) => (a._startMin - b._startMin) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
 
@@ -5594,6 +5968,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         const insertOutcome = await withMySqlTransaction(db, async (queryTx) => {
             const windowRows = await queryAgendaWindowRows(queryTx, minTargetDate, maxTargetDate);
             const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, minTargetDate, maxTargetDate, settingsForLang);
+            const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, minTargetDate, maxTargetDate, settingsForLang);
             const simulatedRows = [...windowRows];
 
             for (let occ = 0; occ < targetDates.length; occ += 1) {
@@ -5614,10 +5989,14 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                         startMin: hhmmToMinutes(horaNormalizada),
                         durationMin: duracionMin,
                         agendaItems: [],
-                        workoutItems: effectiveWorkouts
+                        workoutItems: effectiveWorkouts,
+                        mealBreakItems: effectiveMealBreaks
                     });
                     if (workoutCheck.workoutConflicts.length > 0) {
                         return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
+                    if (workoutCheck.mealBreakConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
                     }
                 }
                 simulatedRows.push({
@@ -5853,15 +6232,20 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 }
                 if (estado !== 'skipped') {
                     const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
+                    const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
                     const workoutCheck = findWorkoutAndAgendaConflicts({
                         fecha,
                         startMin: hhmmToMinutes(horaNormalizada),
                         durationMin: duracionMin,
                         agendaItems: [],
-                        workoutItems: effectiveWorkouts
+                        workoutItems: effectiveWorkouts,
+                        mealBreakItems: effectiveMealBreaks
                     });
                     if (workoutCheck.workoutConflicts.length > 0) {
                         return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
+                    if (workoutCheck.mealBreakConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
                     }
                 }
 
@@ -6026,6 +6410,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const followingOutcome = await withMySqlTransaction(db, async (queryTx) => {
             const windowRows = await queryAgendaWindowRows(queryTx, minUpdDate, maxUpdDate);
             const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, minUpdDate, maxUpdDate, cachedSettings);
+            const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, minUpdDate, maxUpdDate, cachedSettings);
             const simulatedRows = windowRows.filter((w) => !allMovingIds.includes(Number(w.id)));
 
             for (const plan of plannedUpdates) {
@@ -6046,10 +6431,14 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                         startMin: hhmmToMinutes(horaNormalizada),
                         durationMin: duracionMin,
                         agendaItems: [],
-                        workoutItems: effectiveWorkouts
+                        workoutItems: effectiveWorkouts,
+                        mealBreakItems: effectiveMealBreaks
                     });
                     if (workoutCheck.workoutConflicts.length > 0) {
                         return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
+                    if (workoutCheck.mealBreakConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
                     }
                 }
                 simulatedRows.push({
@@ -6313,12 +6702,17 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     const windowRows = await queryAgendaWindowRows(queryTx, origFecha, nextDayIso);
                     const sameDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === origFecha);
                     const nextDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === nextDayIso);
+                    const cascadeWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, origFecha, nextDayIso, settings);
+                    const cascadeMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, origFecha, nextDayIso, settings);
+                    const externalOcc = buildCascadeExternalOccupiedSlots(origFecha, nextDayIso, cascadeWorkouts, cascadeMealBreaks);
 
                     const cascadePlan = computeSameDayCascadePostpone({
                         targetItem: { ...currentRow, fecha: origFecha, hora: origHora },
                         newStartMin,
                         sameDayItems: sameDayRows,
-                        nextDayItems: nextDayRows
+                        nextDayItems: nextDayRows,
+                        externalOccupiedSameDay: externalOcc.sameDay,
+                        externalOccupiedNextDay: externalOcc.nextDay
                     });
 
                     if (!cascadePlan.applied) {
@@ -6339,16 +6733,21 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     const finalBloque = cascadePlan.applied ? cascadePlan.targetFinalBloque : newBloque;
 
                     const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, origFecha, finalFecha, settings);
+                    const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, origFecha, finalFecha, settings);
                     if (nextEstado !== 'skipped') {
                         const targetWorkoutCheck = findWorkoutAndAgendaConflicts({
                             fecha: finalFecha,
                             startMin: hhmmToMinutes(finalHora),
                             durationMin: currentRow.duracion_min,
                             agendaItems: [],
-                            workoutItems: effectiveWorkouts
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks
                         });
                         if (targetWorkoutCheck.workoutConflicts.length > 0) {
                             return { conflictItem: targetWorkoutCheck.workoutConflicts[0] };
+                        }
+                        if (targetWorkoutCheck.mealBreakConflicts.length > 0) {
+                            return { conflictItem: targetWorkoutCheck.mealBreakConflicts[0] };
                         }
                         for (const cItem of cascadePlan.cascadedItems) {
                             const cascCheck = findWorkoutAndAgendaConflicts({
@@ -6356,10 +6755,14 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                                 startMin: hhmmToMinutes(cItem.newHora),
                                 durationMin: cItem.duracion_min,
                                 agendaItems: [],
-                                workoutItems: effectiveWorkouts
+                                workoutItems: effectiveWorkouts,
+                                mealBreakItems: effectiveMealBreaks
                             });
                             if (cascCheck.workoutConflicts.length > 0) {
                                 return { conflictItem: cascCheck.workoutConflicts[0] };
+                            }
+                            if (cascCheck.mealBreakConflicts.length > 0) {
+                                return { conflictItem: cascCheck.mealBreakConflicts[0] };
                             }
                         }
                     }
@@ -6428,15 +6831,20 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     }
                     if (nextEstado !== 'skipped') {
                         const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
+                        const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, newFecha, settings);
                         const workoutCheck = findWorkoutAndAgendaConflicts({
                             fecha: newFecha,
                             startMin: hhmmToMinutes(newHora),
                             durationMin: currentRow.duracion_min,
                             agendaItems: [],
-                            workoutItems: effectiveWorkouts
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks
                         });
                         if (workoutCheck.workoutConflicts.length > 0) {
                             return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        }
+                        if (workoutCheck.mealBreakConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.mealBreakConflicts[0] };
                         }
                     }
                     await queryTx(
@@ -6488,15 +6896,20 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                 }
                 if (nextEstado !== 'skipped') {
                     const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
+                    const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, newFecha, settings);
                     const workoutCheck = findWorkoutAndAgendaConflicts({
                         fecha: newFecha,
                         startMin: hhmmToMinutes(newHora),
                         durationMin: currentRow.duracion_min,
                         agendaItems: [],
-                        workoutItems: effectiveWorkouts
+                        workoutItems: effectiveWorkouts,
+                        mealBreakItems: effectiveMealBreaks
                     });
                     if (workoutCheck.workoutConflicts.length > 0) {
                         return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
+                    if (workoutCheck.mealBreakConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
                     }
                 }
                 await queryTx(
@@ -6899,6 +7312,7 @@ function computeSuggestedWorkoutSlots({
     durationMin,
     agendaItems = [],
     workoutItems = [],
+    mealBreakItems = [],
     excludeWorkoutId = null,
     excludeTemplateId = null
 }) {
@@ -6911,6 +7325,7 @@ function computeSuggestedWorkoutSlots({
             durationMin,
             agendaItems,
             workoutItems,
+            mealBreakItems,
             excludeWorkoutId,
             excludeTemplateId
         });
@@ -6951,6 +7366,7 @@ async function executeWorkoutScheduleSaveOrPostpone({
         const nextDayIso = shiftAgendaYmdDaysServer(targetFecha, 1);
         const windowAgendaRows = await queryAgendaWindowRows(queryTx, targetFecha, nextDayIso);
         const rawEffectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, userId, targetFecha, targetFecha, settings);
+        const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, userId, targetFecha, targetFecha, settings);
         const targetDayVirtuals = rawEffectiveWorkouts.filter((w) => w.isScheduledTemplate && w.fecha === targetFecha);
         const effectiveWorkouts = rawEffectiveWorkouts.filter((w) => {
             if (!w.isScheduledTemplate || w.fecha !== targetFecha) return true;
@@ -6967,6 +7383,7 @@ async function executeWorkoutScheduleSaveOrPostpone({
             durationMin: targetDurMin,
             agendaItems: windowAgendaRows,
             workoutItems: effectiveWorkouts,
+            mealBreakItems: effectiveMealBreaks,
             excludeWorkoutId: existingId,
             excludeTemplateId
         });
@@ -6983,6 +7400,29 @@ async function executeWorkoutScheduleSaveOrPostpone({
             };
         }
 
+        if (conflictResult.mealBreakConflicts.length > 0) {
+            const suggestedWorkoutSlots = computeSuggestedWorkoutSlots({
+                fecha: targetFecha,
+                durationMin: targetDurMin,
+                agendaItems: windowAgendaRows,
+                workoutItems: effectiveWorkouts,
+                mealBreakItems: effectiveMealBreaks,
+                excludeWorkoutId: existingId,
+                excludeTemplateId
+            });
+            const hit = conflictResult.mealBreakConflicts[0];
+            return {
+                status: 409,
+                payload: {
+                    error: `Workout (${targetHoraHhMm}–${formatClockMinutesModServer(targetEndMin)}) overlaps with "${hit.titulo}" (${hit.hora}–${hit.endHora}).`,
+                    message: `Workout (${targetHoraHhMm}–${formatClockMinutesModServer(targetEndMin)}) overlaps with "${hit.titulo}" (${hit.hora}–${hit.endHora}).`,
+                    code: 'WORKOUT_MEAL_BREAK_CONFLICT',
+                    conflicts: conflictResult.mealBreakConflicts,
+                    suggestedWorkoutSlots
+                }
+            };
+        }
+
         if (conflictResult.agendaConflicts.length > 0) {
             const movableConflicts = conflictResult.agendaConflicts.filter(
                 (c) => c.estado === 'todo' || c.estado === 'in_progress'
@@ -6994,6 +7434,7 @@ async function executeWorkoutScheduleSaveOrPostpone({
                 durationMin: targetDurMin,
                 agendaItems: windowAgendaRows,
                 workoutItems: effectiveWorkouts,
+                mealBreakItems: effectiveMealBreaks,
                 excludeWorkoutId: existingId,
                 excludeTemplateId
             });
@@ -7111,12 +7552,27 @@ async function executeWorkoutScheduleSaveOrPostpone({
                 if (w.fecha === targetFecha) currentSameDayRows.push(wSlot);
                 else if (w.fecha === nextDayIso) currentNextDayRows.push(wSlot);
             }
+            for (const m of effectiveMealBreaks) {
+                if ((m.tipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(String(m.estado || '').toLowerCase())) || m.paused === true) continue;
+                const mSlot = {
+                    id: `__meal_break_peer_${m.id}__`,
+                    fecha: m.fecha,
+                    hora: m.hora,
+                    duracion_min: m.duracion_min,
+                    estado: 'done',
+                    completada: 1,
+                    categoria: '__meal_break__',
+                    bloque: '__meal_break__'
+                };
+                if (m.fecha === targetFecha) currentSameDayRows.push(mSlot);
+                else if (m.fecha === nextDayIso) currentNextDayRows.push(mSlot);
+            }
 
             const shiftedAgendaItems = [];
             for (const period of affectedPeriods) {
                 const overlappingPeriodItems = currentSameDayRows
                     .filter((r) => {
-                        if (String(r.id || '').startsWith('__workout_')) return false;
+                        if (String(r.id || '').startsWith('__workout_') || String(r.id || '').startsWith('__meal_break_')) return false;
                         const st = normalizeAgendaConflictStatus(r.estado, r.completada);
                         if (st !== 'todo' && st !== 'in_progress') return false;
                         if (resolveAgendaCascadePeriod(r) !== period) return false;
@@ -7806,6 +8262,1012 @@ app.post('/api/workout/:id/postpone', apiWriteLimiter.middleware, requireAdmin, 
     } catch (err) {
         console.error(err);
         return res.status(500).send('Error postponing workout session.');
+    }
+});
+
+// ==========================================
+// MÓDULO DE COMER, BREAKS Y SIESTAS (MEALS, BREAKS & NAPS) — SOLO ADMIN
+// ==========================================
+const MEAL_BREAK_ACTION_SELECT_SQL = `SELECT ${MEAL_BREAK_SELECT_COLUMNS} FROM RegistrosMealBreak WHERE id = ? AND usuario_id = ? LIMIT 1`;
+const MEAL_BREAK_INSERT_SQL = `
+    INSERT INTO RegistrosMealBreak (
+        usuario_id, fecha, tipo, slot_clave, titulo, hora_programada, duracion_min,
+        estado, hora_inicio_real, hora_fin_real, notas
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+const MEAL_BREAK_UPDATE_SQL = `
+    UPDATE RegistrosMealBreak
+    SET fecha = ?, tipo = ?, slot_clave = ?, titulo = ?, hora_programada = ?, duracion_min = ?,
+        estado = ?, hora_inicio_real = ?, hora_fin_real = ?, notas = ?
+    WHERE id = ? AND usuario_id = ?
+`;
+
+function parseMealBreakIdParam(rawId) {
+    const str = String(rawId || '').trim();
+    const numericId = parseAgendaId(str);
+    if (numericId) {
+        return { kind: 'id', id: numericId };
+    }
+    const mealMatch = /^meal:(\d{4}-\d{2}-\d{2}):(breakfast|lunch|dinner)$/i.exec(str);
+    if (mealMatch) {
+        return { kind: 'meal', fecha: mealMatch[1], slotClave: mealMatch[2].toLowerCase() };
+    }
+    const brkMatch = /^brk:(\d{4}-\d{2}-\d{2}):(.+)$/.exec(str);
+    if (brkMatch) {
+        return { kind: 'brk', fecha: brkMatch[1], templateId: brkMatch[2].slice(0, 48) };
+    }
+    if (!str || str === 'day' || str === 'template') {
+        return { kind: 'day' };
+    }
+    return { kind: 'invalid' };
+}
+
+async function insertMealBreakRow(queryFn, data) {
+    const res = await queryFn(MEAL_BREAK_INSERT_SQL, [
+        Number(data.usuario_id) || 1,
+        data.fecha,
+        data.tipo,
+        data.slot_clave || null,
+        data.titulo,
+        data.hora_programada,
+        data.duracion_min,
+        data.estado || 'programado',
+        data.hora_inicio_real || null,
+        data.hora_fin_real || null,
+        data.notas !== undefined ? data.notas : null
+    ]);
+    return Number(res?.insertId) || null;
+}
+
+async function updateMealBreakRowById(queryFn, id, usuarioId, data) {
+    return await queryFn(MEAL_BREAK_UPDATE_SQL, [
+        data.fecha,
+        data.tipo,
+        data.slot_clave || null,
+        data.titulo,
+        data.hora_programada,
+        data.duracion_min,
+        data.estado,
+        data.hora_inicio_real || null,
+        data.hora_fin_real || null,
+        data.notas !== undefined ? data.notas : null,
+        Number(id),
+        Number(usuarioId) || 1
+    ]);
+}
+
+async function dismissMealBreakReminders(queryFn, userId, mealId, fecha, titulo = 'Meal/Break', { extraSlotKey = null } = {}) {
+    const uid = Number(userId) || 1;
+    const cleanTitle = String(titulo || 'Meal/Break').slice(0, 140);
+    const numId = mealId ? Number(mealId) : null;
+    const keys = [`meals:${numId || fecha}:${fecha}`];
+    if (extraSlotKey) {
+        const cleanSlot = String(extraSlotKey).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (cleanSlot) keys.push(`meals:${cleanSlot}:${fecha}`);
+    }
+    for (const k of Array.from(new Set(keys))) {
+        await queryFn(
+            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta)
+             VALUES (?, ?, ?, ?, ?, ?, 'dismissed', NULL)
+             ON DUPLICATE KEY UPDATE estado = 'dismissed', snooze_hasta = NULL`,
+            [uid, k, 'meals', numId, cleanTitle, '']
+        );
+    }
+    if (numId) {
+        await queryFn("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'meals'", [numId]);
+    }
+}
+
+async function clearMealBreakReminders(queryFn, mealId) {
+    if (!mealId) return;
+    await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'meals'", [Number(mealId)]);
+}
+
+async function resolveMealBreakTargetForAction(queryFn, { rawIdParam, body = {}, userId, settings }) {
+    const parsed = parseMealBreakIdParam(rawIdParam);
+    if (parsed.kind === 'invalid') {
+        return { errorStatus: 400, errorMessage: 'Invalid meal/break ID.' };
+    }
+    if (parsed.kind === 'id') {
+        const rows = await queryFn(MEAL_BREAK_ACTION_SELECT_SQL, [parsed.id, userId]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return { errorStatus: 404, errorMessage: 'Meal/break entry not found.' };
+        }
+        return { row: rows[0], isNew: false, slotClave: rows[0].slot_clave || null };
+    }
+
+    const fallbackToday = getLocalNowParts(settings?.timezone).dateStr;
+    const rawFecha = (parsed.fecha || String(body.fecha || fallbackToday || '')).trim().slice(0, 10);
+    if (!isValidIsoCalendarDate(rawFecha)) {
+        return { errorStatus: 400, errorMessage: 'Valid fecha (YYYY-MM-DD) is required.' };
+    }
+
+    const requestedSlot = parsed.kind === 'meal'
+        ? parsed.slotClave
+        : (parsed.kind === 'brk'
+            ? parsed.templateId
+            : (typeof body.slot_clave === 'string' && body.slot_clave.trim() ? body.slot_clave.trim().slice(0, 48) : null));
+
+    const dayRows = await queryMealBreakRangeRows(queryFn, userId, rawFecha, rawFecha);
+    if (requestedSlot) {
+        const matchedDb = dayRows.find((r) => String(r.slot_clave || '').trim().toLowerCase() === requestedSlot.toLowerCase());
+        if (matchedDb) {
+            return { row: matchedDb, isNew: false, slotClave: matchedDb.slot_clave || requestedSlot };
+        }
+    }
+
+    const effectiveList = buildEffectiveMealsBreaksForRange({
+        dbRows: dayRows,
+        settings,
+        beginDate: rawFecha,
+        endDate: rawFecha,
+        userId,
+        includeUnconfiguredMandatoryMeals: true
+    });
+    const matchedEff = requestedSlot
+        ? effectiveList.find((e) =>
+            String(e.slot_clave || e.templateId || '').trim().toLowerCase() === requestedSlot.toLowerCase()
+        )
+        : effectiveList[0];
+
+    if (matchedEff) {
+        const isNum = Number.isInteger(Number(matchedEff.id)) && Number(matchedEff.id) > 0;
+        return {
+            row: {
+                id: isNum ? Number(matchedEff.id) : null,
+                usuario_id: userId,
+                fecha: rawFecha,
+                tipo: matchedEff.tipo,
+                slot_clave: matchedEff.slot_clave || requestedSlot,
+                titulo: matchedEff.titulo,
+                hora_programada: matchedEff.hora_programada,
+                duracion_min: matchedEff.duracion_min,
+                estado: matchedEff.estado || 'programado',
+                hora_inicio_real: matchedEff.hora_inicio_real || null,
+                hora_fin_real: matchedEff.hora_fin_real || null,
+                notas: matchedEff.notas ?? null
+            },
+            isNew: !isNum,
+            slotClave: matchedEff.slot_clave || requestedSlot
+        };
+    }
+
+    return { errorStatus: 404, errorMessage: 'No scheduled meal/break found for the specified date.' };
+}
+
+function computeSuggestedMealBreakSlots({
+    fecha,
+    durationMin,
+    agendaItems = [],
+    workoutItems = [],
+    mealBreakItems = [],
+    excludeMealBreakId = null,
+    excludeMealSlot = null
+}) {
+    const suggestions = [];
+    for (let startMin = 7 * 60; startMin <= 22 * 60 && suggestions.length < 4; startMin += 30) {
+        if (startMin + durationMin > 1440) break;
+        const check = findWorkoutAndAgendaConflicts({
+            fecha,
+            startMin,
+            durationMin,
+            agendaItems,
+            workoutItems,
+            mealBreakItems,
+            excludeMealBreakId,
+            excludeMealSlot
+        });
+        if (!check.conflict) {
+            suggestions.push({
+                fecha,
+                hora: formatClockMinutesModServer(startMin),
+                endHora: formatClockMinutesModServer(startMin + durationMin),
+                duracionMin: durationMin
+            });
+        }
+    }
+    return suggestions;
+}
+
+async function executeMealBreakSaveOrPostpone({
+    userId,
+    settings,
+    existingRow = null,
+    targetFecha,
+    targetTipo,
+    targetSlotClave = null,
+    targetTitulo,
+    targetHoraTimeSql,
+    targetHoraHhMm,
+    targetDurMin,
+    targetEstado,
+    targetNotas,
+    preserveTimingFields = false,
+    conflictResolution = 'ask',
+    skipBreakOnKeepAgenda = false
+}) {
+    const existingId = existingRow && existingRow.id ? Number(existingRow.id) : null;
+    const targetStartMin = hhmmToMinutes(targetHoraHhMm);
+    const targetEndMin = targetStartMin + targetDurMin;
+    const cleanSlotClave = targetSlotClave ? String(targetSlotClave).trim().slice(0, 48) : null;
+
+    const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+        const nextDayIso = shiftAgendaYmdDaysServer(targetFecha, 1);
+        const windowAgendaRows = await queryAgendaWindowRows(queryTx, targetFecha, nextDayIso);
+        const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, userId, targetFecha, targetFecha, settings);
+        const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, userId, targetFecha, targetFecha, settings, {
+            includeUnconfiguredMandatoryMeals: true
+        });
+
+        const excludeVirtualId = cleanSlotClave
+            ? (targetTipo === 'meal' ? `meal:${targetFecha}:${cleanSlotClave}` : `brk:${targetFecha}:${cleanSlotClave}`)
+            : null;
+        const filteredMealsBreaks = effectiveMealBreaks.filter((m) => {
+            if (existingId && Number(m.id) === existingId) return false;
+            if (excludeVirtualId && String(m.id) === excludeVirtualId) return false;
+            if (cleanSlotClave && m.fecha === targetFecha && String(m.slot_clave || '').toLowerCase() === cleanSlotClave.toLowerCase()) {
+                return false;
+            }
+            return true;
+        });
+
+        const conflictResult = findWorkoutAndAgendaConflicts({
+            fecha: targetFecha,
+            startMin: targetStartMin,
+            durationMin: targetDurMin,
+            agendaItems: windowAgendaRows,
+            workoutItems: effectiveWorkouts,
+            mealBreakItems: filteredMealsBreaks,
+            excludeMealBreakId: existingId,
+            excludeMealSlot: cleanSlotClave
+        });
+
+        if (conflictResult.mealBreakConflicts.length > 0) {
+            const hit = conflictResult.mealBreakConflicts[0];
+            return {
+                status: 409,
+                payload: {
+                    error: `The selected time overlaps with "${hit.titulo}" (${hit.hora}–${hit.endHora}).`,
+                    message: `The selected time overlaps with "${hit.titulo}" (${hit.hora}–${hit.endHora}).`,
+                    code: 'MEAL_BREAK_TIME_CONFLICT',
+                    conflicts: conflictResult.mealBreakConflicts
+                }
+            };
+        }
+
+        if (conflictResult.workoutConflicts.length > 0) {
+            const hit = conflictResult.workoutConflicts[0];
+            return {
+                status: 409,
+                payload: {
+                    error: `The selected time overlaps with workout "${hit.titulo}" (${hit.hora}–${hit.endHora}).`,
+                    message: `The selected time overlaps with workout "${hit.titulo}" (${hit.hora}–${hit.endHora}).`,
+                    code: 'MEAL_BREAK_WORKOUT_CONFLICT',
+                    conflicts: conflictResult.workoutConflicts
+                }
+            };
+        }
+
+        if (conflictResult.agendaConflicts.length > 0) {
+            const movableConflicts = conflictResult.agendaConflicts.filter(
+                (c) => c.estado === 'todo' || c.estado === 'in_progress'
+            );
+            const affectedPeriod = (movableConflicts[0] || conflictResult.agendaConflicts[0])?.period
+                || computePostponedAgendaBlock(targetHoraHhMm, 'personal');
+            const suggestedSlots = computeSuggestedMealBreakSlots({
+                fecha: targetFecha,
+                durationMin: targetDurMin,
+                agendaItems: windowAgendaRows,
+                workoutItems: effectiveWorkouts,
+                mealBreakItems: filteredMealsBreaks,
+                excludeMealBreakId: existingId,
+                excludeMealSlot: cleanSlotClave
+            });
+
+            if (!conflictResolution || conflictResolution === 'ask') {
+                return {
+                    status: 409,
+                    payload: {
+                        error: `${targetTitulo} (${targetHoraHhMm}–${formatClockMinutesModServer(targetEndMin)}) conflicts with scheduled agenda activity.`,
+                        message: `${targetTitulo} (${targetHoraHhMm}–${formatClockMinutesModServer(targetEndMin)}) conflicts with scheduled agenda activity.`,
+                        code: 'MEAL_BREAK_AGENDA_CONFLICT',
+                        conflicts: conflictResult.agendaConflicts,
+                        affectedPeriod,
+                        suggestedSlots
+                    }
+                };
+            }
+
+            if (conflictResolution === 'keep_agenda') {
+                if (skipBreakOnKeepAgenda && targetTipo !== 'meal') {
+                    const skippedPayload = {
+                        usuario_id: userId,
+                        fecha: targetFecha,
+                        tipo: targetTipo,
+                        slot_clave: cleanSlotClave,
+                        titulo: targetTitulo,
+                        hora_programada: targetHoraTimeSql,
+                        duracion_min: targetDurMin,
+                        estado: 'omitido',
+                        hora_inicio_real: existingRow?.hora_inicio_real || null,
+                        hora_fin_real: null,
+                        notas: targetNotas
+                    };
+                    let savedId = existingId;
+                    if (savedId) {
+                        await updateMealBreakRowById(queryTx, savedId, userId, skippedPayload);
+                    } else {
+                        savedId = await insertMealBreakRow(queryTx, skippedPayload);
+                    }
+                    await dismissMealBreakReminders(queryTx, userId, savedId, targetFecha, targetTitulo, { extraSlotKey: cleanSlotClave });
+                    const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
+                    const enrichedSkipped = enrichMealBreakRow(savedRows[0] || { id: savedId, ...skippedPayload }, settings);
+                    return {
+                        status: 200,
+                        bumpMeals: true,
+                        payload: {
+                            ok: true,
+                            action: 'kept_agenda',
+                            breakSkipped: true,
+                            item: enrichedSkipped
+                        }
+                    };
+                }
+                return {
+                    status: 200,
+                    payload: {
+                        ok: true,
+                        action: 'kept_agenda',
+                        breakSkipped: false
+                    }
+                };
+            }
+
+            // conflictResolution === 'shift_agenda_block'
+            if (movableConflicts.length === 0) {
+                return {
+                    status: 409,
+                    payload: {
+                        error: 'Conflicting agenda activities are already completed and cannot be shifted.',
+                        message: 'Conflicting agenda activities are already completed and cannot be shifted.',
+                        code: 'MEAL_BREAK_AGENDA_CONFLICT',
+                        conflicts: conflictResult.agendaConflicts,
+                        affectedPeriod,
+                        suggestedSlots
+                    }
+                };
+            }
+
+            const affectedPeriods = Array.from(new Set(movableConflicts.map((c) => c.period)));
+            const currentSameDayRows = windowAgendaRows
+                .filter((r) => String(r.fecha || '').slice(0, 10) === targetFecha)
+                .map((r) => ({ ...r }));
+            const currentNextDayRows = windowAgendaRows
+                .filter((r) => String(r.fecha || '').slice(0, 10) === nextDayIso)
+                .map((r) => ({ ...r }));
+
+            currentSameDayRows.push({
+                id: '__meal_break_target_slot__',
+                fecha: targetFecha,
+                hora: targetHoraHhMm,
+                duracion_min: targetDurMin,
+                estado: 'done',
+                completada: 1,
+                categoria: '__meal_break__',
+                bloque: '__meal_break__'
+            });
+
+            for (const w of effectiveWorkouts) {
+                if (WORKOUT_SKIPPED_STATUSES.has(String(w.estado || '').toLowerCase()) || w.paused === true) continue;
+                const wSlot = {
+                    id: `__workout_peer_${w.id}__`,
+                    fecha: w.fecha,
+                    hora: w.hora,
+                    duracion_min: w.duracion_programada_min,
+                    estado: 'done',
+                    completada: 1,
+                    categoria: '__workout__',
+                    bloque: '__workout__'
+                };
+                if (w.fecha === targetFecha) currentSameDayRows.push(wSlot);
+                else if (w.fecha === nextDayIso) currentNextDayRows.push(wSlot);
+            }
+            for (const m of filteredMealsBreaks) {
+                if ((m.tipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(String(m.estado || '').toLowerCase())) || m.paused === true) continue;
+                const mSlot = {
+                    id: `__meal_break_peer_${m.id}__`,
+                    fecha: m.fecha,
+                    hora: m.hora,
+                    duracion_min: m.duracion_min,
+                    estado: 'done',
+                    completada: 1,
+                    categoria: '__meal_break__',
+                    bloque: '__meal_break__'
+                };
+                if (m.fecha === targetFecha) currentSameDayRows.push(mSlot);
+                else if (m.fecha === nextDayIso) currentNextDayRows.push(mSlot);
+            }
+
+            const shiftedAgendaItems = [];
+            for (const period of affectedPeriods) {
+                const overlappingPeriodItems = currentSameDayRows
+                    .filter((r) => {
+                        if (String(r.id || '').startsWith('__workout_') || String(r.id || '').startsWith('__meal_break_')) return false;
+                        const st = normalizeAgendaConflictStatus(r.estado, r.completada);
+                        if (st !== 'todo' && st !== 'in_progress') return false;
+                        if (resolveAgendaCascadePeriod(r) !== period) return false;
+                        const rHora = String(r.hora || '').trim().slice(0, 5);
+                        if (!HHMM_REGEX.test(rHora)) return false;
+                        const rStart = hhmmToMinutes(rHora);
+                        const rDur = Number.isInteger(Number(r.duracion_min)) && Number(r.duracion_min) > 0
+                            ? Number(r.duracion_min)
+                            : 1;
+                        return targetStartMin < (rStart + rDur) && rStart < targetEndMin;
+                    })
+                    .sort((a, b) => hhmmToMinutes(a.hora) - hhmmToMinutes(b.hora) || (Number(a.id) - Number(b.id)));
+
+                if (overlappingPeriodItems.length === 0) continue;
+                const firstTarget = overlappingPeriodItems[0];
+                const cascadePlan = computeSameDayCascadePostpone({
+                    targetItem: { ...firstTarget, fecha: targetFecha },
+                    newStartMin: targetEndMin,
+                    sameDayItems: currentSameDayRows,
+                    nextDayItems: currentNextDayRows
+                });
+
+                const periodMoves = [
+                    {
+                        id: firstTarget.id,
+                        actividad: String(firstTarget.actividad || '').trim(),
+                        categoria: firstTarget.categoria === 'universidad' ? 'universidad' : 'personal',
+                        duracion_min: firstTarget.duracion_min ?? null,
+                        oldFecha: targetFecha,
+                        oldHora: String(firstTarget.hora || '').trim().slice(0, 5),
+                        newFecha: cascadePlan.targetFinalFecha,
+                        newHora: cascadePlan.targetFinalHora,
+                        newBloque: cascadePlan.targetFinalBloque
+                    },
+                    ...cascadePlan.cascadedItems
+                ];
+
+                for (const move of periodMoves) {
+                    await queryTx(
+                        'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                        [move.newFecha, move.newBloque, move.newHora, move.id]
+                    );
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [move.id]);
+                    shiftedAgendaItems.push(move);
+
+                    const inSameIdx = currentSameDayRows.findIndex((r) => Number(r.id) === Number(move.id));
+                    if (inSameIdx !== -1) {
+                        if (move.newFecha === targetFecha) {
+                            currentSameDayRows[inSameIdx].hora = move.newHora;
+                            currentSameDayRows[inSameIdx].bloque = move.newBloque;
+                        } else {
+                            const [movedRow] = currentSameDayRows.splice(inSameIdx, 1);
+                            movedRow.fecha = move.newFecha;
+                            movedRow.hora = move.newHora;
+                            movedRow.bloque = move.newBloque;
+                            if (move.newFecha === nextDayIso) currentNextDayRows.push(movedRow);
+                        }
+                    }
+                }
+            }
+
+            const payloadData = {
+                usuario_id: userId,
+                fecha: targetFecha,
+                tipo: targetTipo,
+                slot_clave: cleanSlotClave,
+                titulo: targetTitulo,
+                hora_programada: targetHoraTimeSql,
+                duracion_min: targetDurMin,
+                estado: targetEstado,
+                hora_inicio_real: preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null,
+                hora_fin_real: preserveTimingFields ? (existingRow?.hora_fin_real || null) : null,
+                notas: targetNotas
+            };
+            let savedId = existingId;
+            if (savedId) {
+                await updateMealBreakRowById(queryTx, savedId, userId, payloadData);
+            } else {
+                savedId = await insertMealBreakRow(queryTx, payloadData);
+            }
+            await clearMealBreakReminders(queryTx, savedId);
+            const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
+            const enrichedItem = enrichMealBreakRow(savedRows[0] || { id: savedId, ...payloadData }, settings);
+
+            return {
+                status: existingId ? 200 : 201,
+                bumpAgenda: shiftedAgendaItems.length > 0,
+                bumpMeals: true,
+                payload: {
+                    ok: true,
+                    action: 'shifted_agenda_block',
+                    item: enrichedItem,
+                    shiftedAgendaItems,
+                    cascadedCount: shiftedAgendaItems.length
+                }
+            };
+        }
+
+        const payloadData = {
+            usuario_id: userId,
+            fecha: targetFecha,
+            tipo: targetTipo,
+            slot_clave: cleanSlotClave,
+            titulo: targetTitulo,
+            hora_programada: targetHoraTimeSql,
+            duracion_min: targetDurMin,
+            estado: targetEstado,
+            hora_inicio_real: preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null,
+            hora_fin_real: preserveTimingFields ? (existingRow?.hora_fin_real || null) : null,
+            notas: targetNotas
+        };
+        let savedId = existingId;
+        if (savedId) {
+            await updateMealBreakRowById(queryTx, savedId, userId, payloadData);
+        } else {
+            savedId = await insertMealBreakRow(queryTx, payloadData);
+        }
+        await clearMealBreakReminders(queryTx, savedId);
+        const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
+        const enrichedItem = enrichMealBreakRow(savedRows[0] || { id: savedId, ...payloadData }, settings);
+
+        return {
+            status: existingId ? 200 : 201,
+            bumpMeals: true,
+            payload: {
+                ok: true,
+                action: existingId ? 'updated' : 'created',
+                item: enrichedItem
+            }
+        };
+    });
+
+    if (txOutcome.bumpAgenda) bumpSyncRevision('agenda');
+    if (txOutcome.bumpMeals) bumpSyncRevision('meals');
+    return txOutcome;
+}
+
+app.get('/api/get-meals-breaks', apiReadLimiter.middleware, requireAdmin, async (req, res) => {
+    const rawBegin = req.query.begin || req.query.fecha;
+    const rawEnd = req.query.end || req.query.fecha;
+    if (!isValidIsoCalendarDate(rawBegin) || !isValidIsoCalendarDate(rawEnd) || String(rawEnd) < String(rawBegin)) {
+        return res.status(400).send('Parameters begin and end are required (YYYY-MM-DD).');
+    }
+    try {
+        const begin = String(rawBegin).slice(0, 10);
+        const end = String(rawEnd).slice(0, 10);
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const dbRows = await queryMealBreakRangeRows(dbQueryAsync, req.user.id, begin, end);
+        const items = buildEffectiveMealsBreaksForRange({
+            dbRows,
+            settings,
+            beginDate: begin,
+            endDate: end,
+            userId: req.user.id,
+            includeUnconfiguredMandatoryMeals: true
+        });
+        const todayStr = getLocalNowParts(settings?.timezone).dateStr;
+        const summaryDate = (todayStr >= begin && todayStr <= end) ? todayStr : begin;
+        const summary = buildMealBreakSummaryForDate(items, summaryDate);
+
+        const beginMs = parseAgendaYmdUtcMs(begin);
+        const endMs = parseAgendaYmdUtcMs(end);
+        const totalDays = Number.isFinite(beginMs) && Number.isFinite(endMs)
+            ? Math.min(370, Math.max(0, Math.round((endMs - beginMs) / 86400000)) + 1)
+            : 0;
+        const byDate = {};
+        for (let offset = 0; offset < totalDays; offset += 1) {
+            const dStr = new Date(beginMs + offset * 86400000).toISOString().slice(0, 10);
+            byDate[dStr] = buildMealBreakSummaryForDate(items, dStr);
+        }
+
+        return res.json({
+            ok: true,
+            begin,
+            end,
+            items,
+            summary,
+            byDate
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error querying meals and breaks.');
+    }
+});
+
+app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const body = req.body || {};
+    const fecha = String(body.fecha || '').trim().slice(0, 10);
+    if (!isValidIsoCalendarDate(fecha)) {
+        return res.status(400).send('fecha must use YYYY-MM-DD format.');
+    }
+    const rawTipo = String(body.tipo || 'break').trim().toLowerCase();
+    if (!MEAL_BREAK_TIPOS_VALIDOS.has(rawTipo)) {
+        return res.status(400).send('tipo must be meal, break, or nap.');
+    }
+    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const timeInfo = normalizeWorkoutTimeInput(rawHora);
+    if (!timeInfo) {
+        return res.status(400).send('hora_programada must use HH:MM or HH:MM:SS format.');
+    }
+    const rawResolution = body.conflictResolution !== undefined && body.conflictResolution !== null && String(body.conflictResolution).trim() !== ''
+        ? String(body.conflictResolution).trim().toLowerCase()
+        : 'ask';
+    if (!WORKOUT_CONFLICT_RESOLUTIONS.has(rawResolution)) {
+        return res.status(400).send('Invalid conflictResolution (allowed: ask, keep_agenda, shift_agenda_block).');
+    }
+
+    const minDur = rawTipo === 'meal' ? 15 : (rawTipo === 'nap' ? 10 : 5);
+    const maxDur = rawTipo === 'nap' ? 120 : 180;
+    const defaultDur = rawTipo === 'meal' ? 45 : (rawTipo === 'nap' ? 25 : 20);
+    const rawDur = body.duracion_min !== undefined ? body.duracion_min : body.duracionMin;
+    let duracionMin = defaultDur;
+    if (rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== '') {
+        if (typeof rawDur === 'boolean' || !Number.isInteger(Number(rawDur)) || Number(rawDur) < minDur || Number(rawDur) > maxDur) {
+            return res.status(400).send(`duracion_min for ${rawTipo} must be an integer between ${minDur} and ${maxDur}.`);
+        }
+        duracionMin = Number(rawDur);
+    }
+
+    let slotClave = typeof body.slot_clave === 'string' && body.slot_clave.trim()
+        ? body.slot_clave.trim().slice(0, 48)
+        : (typeof body.slot === 'string' && body.slot.trim() ? body.slot.trim().slice(0, 48) : null);
+
+    if (rawTipo === 'meal') {
+        const cleanSlot = String(slotClave || '').trim().toLowerCase();
+        if (!MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+            return res.status(400).send('Mandatory meals require slot_clave: breakfast, lunch, or dinner.');
+        }
+        slotClave = cleanSlot;
+    }
+
+    const defaultTitulo = rawTipo === 'meal' ? 'Comida' : (rawTipo === 'nap' ? 'Siesta' : 'Break');
+    const titulo = typeof body.titulo === 'string' && body.titulo.trim()
+        ? body.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+        : defaultTitulo;
+
+    let notas = null;
+    if (body.notas !== undefined && body.notas !== null && String(body.notas).trim() !== '') {
+        notas = String(body.notas).trim();
+        if (notas.length > 250) {
+            return res.status(400).send('notas cannot exceed 250 characters.');
+        }
+    }
+
+    if (body.estado && String(body.estado).trim().toLowerCase() === 'omitido' && rawTipo === 'meal') {
+        return res.status(400).send('The 3 daily mandatory meals cannot be skipped.');
+    }
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        let existingRow = null;
+        if (body.id !== undefined && body.id !== null && String(body.id).trim() !== '') {
+            const explicitId = parseAgendaId(body.id);
+            if (explicitId) {
+                const found = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [explicitId, req.user.id]);
+                if (!Array.isArray(found) || found.length === 0) {
+                    return res.status(404).send('Meal/break entry not found.');
+                }
+                existingRow = found[0];
+            }
+        }
+        if (!existingRow && slotClave) {
+            const dayRows = await queryMealBreakRangeRows(dbQueryAsync, req.user.id, fecha, fecha);
+            existingRow = dayRows.find((r) => String(r.slot_clave || '').trim().toLowerCase() === slotClave.toLowerCase()) || null;
+        }
+
+        const prevEstado = existingRow ? String(existingRow.estado || 'programado').toLowerCase() : 'programado';
+        const nextEstado = prevEstado === 'omitido' && rawTipo !== 'meal' ? 'programado' : prevEstado;
+
+        const outcome = await executeMealBreakSaveOrPostpone({
+            userId: req.user.id,
+            settings,
+            existingRow,
+            targetFecha: fecha,
+            targetTipo: rawTipo,
+            targetSlotClave: slotClave,
+            targetTitulo: titulo,
+            targetHoraTimeSql: timeInfo.timeSql,
+            targetHoraHhMm: timeInfo.hhmm,
+            targetDurMin: duracionMin,
+            targetEstado: nextEstado,
+            targetNotas: notas !== null ? notas : (existingRow?.notas ?? null),
+            preserveTimingFields: prevEstado === 'en_progreso' || prevEstado === 'completado',
+            conflictResolution: rawResolution,
+            skipBreakOnKeepAgenda: body.skipBreakOnKeepAgenda === true || body.skipBreakOnKeepAgenda === 'true'
+        });
+
+        return res.status(outcome.status).json(outcome.payload);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error saving meal/break entry.');
+    }
+});
+
+const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const resolved = await resolveMealBreakTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id || 'day',
+            body: req.body || {},
+            userId: req.user.id,
+            settings
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+        const nowDate = new Date();
+        const nowSql = formatMySqlDateTime(nowDate);
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+
+        if (targetMode === 'start') {
+            if (prevEstado === 'completado') {
+                return res.status(400).send('Completed meal/break cannot be restarted.');
+            }
+            if (prevEstado === 'en_progreso') {
+                return res.status(400).send('Meal/break is already in progress.');
+            }
+        }
+
+        const nextEstado = targetMode === 'start' ? 'en_progreso' : 'completado';
+        const horaInicioReal = row.hora_inicio_real
+            ? (serializeAgendaDateTime(row.hora_inicio_real) || nowSql)
+            : nowSql;
+        const horaFinReal = targetMode === 'complete' ? nowSql : null;
+
+        const nextData = {
+            usuario_id: req.user.id,
+            fecha: fechaStr,
+            tipo: row.tipo,
+            slot_clave: row.slot_clave || resolved.slotClave || null,
+            titulo: String(row.titulo || 'Comida').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '12:00:00',
+            duracion_min: normalizeMealBreakDurationMin(row.duracion_min, row.tipo),
+            estado: nextEstado,
+            hora_inicio_real: horaInicioReal,
+            hora_fin_real: horaFinReal,
+            notas: row.notas ?? null
+        };
+
+        let mealId = row.id ? Number(row.id) : null;
+        if (mealId) {
+            await updateMealBreakRowById(dbQueryAsync, mealId, req.user.id, nextData);
+        } else {
+            mealId = await insertMealBreakRow(dbQueryAsync, nextData);
+        }
+        await dismissMealBreakReminders(dbQueryAsync, req.user.id, mealId, fechaStr, nextData.titulo, {
+            extraSlotKey: nextData.slot_clave
+        });
+
+        const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, req.user.id]);
+        const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
+        bumpSyncRevision('meals');
+        return res.json({ ok: true, item });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send(`Error updating meal/break (${targetMode}).`);
+    }
+};
+
+app.post('/api/meals-breaks/start', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('start'));
+app.post('/api/meals-breaks/:id/start', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('start'));
+app.post('/api/meals-breaks/complete', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('complete'));
+app.post('/api/meals-breaks/:id/complete', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('complete'));
+
+app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const body = req.body || {};
+    const rawResolution = body.conflictResolution !== undefined && body.conflictResolution !== null && String(body.conflictResolution).trim() !== ''
+        ? String(body.conflictResolution).trim().toLowerCase()
+        : 'ask';
+    if (!WORKOUT_CONFLICT_RESOLUTIONS.has(rawResolution)) {
+        return res.status(400).send('Invalid conflictResolution (allowed: ask, keep_agenda, shift_agenda_block).');
+    }
+
+    const hasOffset = body.offsetMinutes !== undefined && body.offsetMinutes !== null && String(body.offsetMinutes).trim() !== '';
+    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const hasExplicitHora = rawHora !== undefined && rawHora !== null && String(rawHora).trim() !== '';
+
+    if (!hasOffset && !hasExplicitHora) {
+        return res.status(400).send('Specify offsetMinutes (1..720) or hora_programada (HH:MM).');
+    }
+
+    let offsetMinutesNum = null;
+    if (hasOffset) {
+        if (typeof body.offsetMinutes === 'boolean' || !Number.isInteger(Number(body.offsetMinutes))) {
+            return res.status(400).send('offsetMinutes must be an integer between 1 and 720.');
+        }
+        offsetMinutesNum = Number(body.offsetMinutes);
+        if (offsetMinutesNum < 1 || offsetMinutesNum > 720) {
+            return res.status(400).send('offsetMinutes must be an integer between 1 and 720.');
+        }
+    }
+
+    let explicitTimeInfo = null;
+    if (!hasOffset && hasExplicitHora) {
+        explicitTimeInfo = normalizeWorkoutTimeInput(rawHora);
+        if (!explicitTimeInfo) {
+            return res.status(400).send('hora_programada must use HH:MM or HH:MM:SS format.');
+        }
+    }
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const resolved = await resolveMealBreakTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id,
+            body,
+            userId: req.user.id,
+            settings
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+        if (prevEstado === 'completado') {
+            return res.status(400).send('Completed meal/break cannot be postponed.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
+        let nextTimeInfo = explicitTimeInfo;
+
+        if (hasOffset) {
+            const baseMin = body.fromNow === true
+                ? (() => {
+                    const parts = getLocalNowParts(settings?.timezone);
+                    return parts.hour * 60 + parts.minute;
+                })()
+                : hhmmToMinutes(currentTimeInfo.hhmm);
+            const newStartMin = baseMin + offsetMinutesNum;
+            if (newStartMin >= 1440) {
+                return res.status(400).json({
+                    error: 'Meal/break postponement cannot cross midnight (23:59).',
+                    message: 'Meal/break postponement cannot cross midnight (23:59).',
+                    code: 'MEAL_BREAK_MIDNIGHT_CROSS'
+                });
+            }
+            const nextHhMm = formatClockMinutesModServer(newStartMin);
+            nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
+        }
+
+        const duracionMin = normalizeMealBreakDurationMin(
+            body.duracion_min !== undefined ? body.duracion_min : row.duracion_min,
+            row.tipo
+        );
+        const nextEstado = prevEstado === 'omitido' && row.tipo !== 'meal' ? 'programado' : prevEstado;
+
+        const outcome = await executeMealBreakSaveOrPostpone({
+            userId: req.user.id,
+            settings,
+            existingRow: row.id ? row : null,
+            targetFecha: fechaStr,
+            targetTipo: row.tipo,
+            targetSlotClave: row.slot_clave || resolved.slotClave || null,
+            targetTitulo: String(row.titulo || 'Comida').slice(0, 120),
+            targetHoraTimeSql: nextTimeInfo.timeSql,
+            targetHoraHhMm: nextTimeInfo.hhmm,
+            targetDurMin: duracionMin,
+            targetEstado: nextEstado,
+            targetNotas: row.notas ?? null,
+            preserveTimingFields: prevEstado === 'en_progreso',
+            conflictResolution: rawResolution,
+            skipBreakOnKeepAgenda: body.skipBreakOnKeepAgenda === true || body.skipBreakOnKeepAgenda === 'true'
+        });
+
+        return res.status(outcome.status).json(outcome.payload);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error postponing meal/break.');
+    }
+});
+
+const handleMealBreakSkip = async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const resolved = await resolveMealBreakTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id || 'day',
+            body: req.body || {},
+            userId: req.user.id,
+            settings
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        const cleanSlot = String(row.slot_clave || resolved.slotClave || '').trim().toLowerCase();
+        if (row.tipo === 'meal' || MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+            return res.status(400).json({
+                error: 'The 3 daily mandatory meals (Desayuno, Comida, Cena) cannot be skipped — you can only reschedule or postpone them.',
+                message: 'The 3 daily mandatory meals (Desayuno, Comida, Cena) cannot be skipped — you can only reschedule or postpone them.',
+                code: 'MANDATORY_MEAL_CANNOT_SKIP'
+            });
+        }
+
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+        if (prevEstado === 'completado') {
+            return res.status(400).send('Completed break/nap cannot be skipped.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const nextData = {
+            usuario_id: req.user.id,
+            fecha: fechaStr,
+            tipo: row.tipo,
+            slot_clave: row.slot_clave || resolved.slotClave || null,
+            titulo: String(row.titulo || 'Break').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '16:00:00',
+            duracion_min: normalizeMealBreakDurationMin(row.duracion_min, row.tipo),
+            estado: 'omitido',
+            hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
+            hora_fin_real: null,
+            notas: row.notas ?? null
+        };
+
+        let mealId = row.id ? Number(row.id) : null;
+        if (mealId) {
+            await updateMealBreakRowById(dbQueryAsync, mealId, req.user.id, nextData);
+        } else {
+            mealId = await insertMealBreakRow(dbQueryAsync, nextData);
+        }
+        await dismissMealBreakReminders(dbQueryAsync, req.user.id, mealId, fechaStr, nextData.titulo, {
+            extraSlotKey: nextData.slot_clave
+        });
+
+        const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, req.user.id]);
+        const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
+        bumpSyncRevision('meals');
+        return res.json({ ok: true, item });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error skipping break/nap.');
+    }
+};
+
+app.post('/api/meals-breaks/skip', apiWriteLimiter.middleware, requireAdmin, handleMealBreakSkip);
+app.post('/api/meals-breaks/:id/skip', apiWriteLimiter.middleware, requireAdmin, handleMealBreakSkip);
+
+app.delete('/api/meals-breaks/:id', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const parsed = parseMealBreakIdParam(req.params.id);
+    if (parsed.kind === 'meal') {
+        return res.status(400).json({
+            error: 'The 3 daily mandatory meals cannot be deleted.',
+            message: 'The 3 daily mandatory meals cannot be deleted.',
+            code: 'MANDATORY_MEAL_CANNOT_DELETE'
+        });
+    }
+    const id = parsed.kind === 'id' ? parsed.id : null;
+    if (!id) {
+        return res.status(400).send('Invalid meal/break ID.');
+    }
+    try {
+        const rows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [id, req.user.id]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).send('Meal/break entry not found.');
+        }
+        const row = rows[0];
+        const cleanSlot = String(row.slot_clave || '').trim().toLowerCase();
+        if (row.tipo === 'meal' || MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+            return res.status(400).json({
+                error: 'The 3 daily mandatory meals cannot be deleted.',
+                message: 'The 3 daily mandatory meals cannot be deleted.',
+                code: 'MANDATORY_MEAL_CANNOT_DELETE'
+            });
+        }
+        await dbQueryAsync('DELETE FROM RegistrosMealBreak WHERE id = ? AND usuario_id = ?', [id, req.user.id]);
+        await clearMealBreakReminders(dbQueryAsync, id);
+        bumpSyncRevision('meals');
+        return res.json({ ok: true, deletedId: id });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error deleting break/nap entry.');
     }
 });
 
@@ -9367,6 +10829,273 @@ function sanitizeWorkoutSchedule(rawSchedule, defaultDurationMin = 60) {
     return out;
 }
 
+const MANDATORY_MEAL_SLOTS = ['breakfast', 'lunch', 'dinner'];
+const DEFAULT_MANDATORY_MEALS_SCHEDULE = [
+    { slot: 'breakfast', titulo: 'Desayuno', hora: '08:30', duracionMin: 40 },
+    { slot: 'lunch', titulo: 'Comida', hora: '14:00', duracionMin: 50 },
+    { slot: 'dinner', titulo: 'Cena', hora: '20:30', duracionMin: 40 }
+];
+
+function getDefaultMandatoryMealsSchedule() {
+    return DEFAULT_MANDATORY_MEALS_SCHEDULE.map((m) => ({ ...m }));
+}
+
+function validateMandatoryMealsScheduleInput(rawMeals) {
+    if (!Array.isArray(rawMeals) || rawMeals.length !== 3) {
+        return { error: 'Exactly 3 mandatory daily meals (breakfast, lunch, dinner) are required.' };
+    }
+    const bySlot = new Map();
+    for (const item of rawMeals) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            return { error: 'Each mandatory daily meal must be an object.' };
+        }
+        const slot = String(item.slot || item.slot_clave || '').trim().toLowerCase();
+        if (!MANDATORY_MEAL_SLOTS.includes(slot)) {
+            return { error: 'Mandatory meal slot must be breakfast, lunch, or dinner.' };
+        }
+        if (bySlot.has(slot)) {
+            return { error: 'Exactly 3 mandatory daily meals (breakfast, lunch, dinner) are required.' };
+        }
+        const defEntry = DEFAULT_MANDATORY_MEALS_SCHEDULE.find((d) => d.slot === slot);
+        const titulo = typeof item.titulo === 'string' && item.titulo.trim()
+            ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+            : defEntry.titulo;
+
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        if (!mHora) {
+            return { error: `Mandatory meal (${slot}) hora must use HH:MM format (00:00 - 23:59).` };
+        }
+        const hora = `${mHora[1]}:${mHora[2]}`;
+
+        let duracionMin = defEntry.duracionMin;
+        if (item.duracionMin !== undefined) {
+            if (typeof item.duracionMin === 'boolean' || item.duracionMin === null || String(item.duracionMin).trim() === '') {
+                return { error: `Mandatory meal (${slot}) duracionMin must be an integer between 15 and 180 minutes.` };
+            }
+            const parsedDur = Number(item.duracionMin);
+            if (!Number.isInteger(parsedDur) || parsedDur < 15 || parsedDur > 180) {
+                return { error: `Mandatory meal (${slot}) duracionMin must be an integer between 15 and 180 minutes.` };
+            }
+            duracionMin = parsedDur;
+        }
+        bySlot.set(slot, { slot, titulo, hora, duracionMin });
+    }
+    if (bySlot.size !== 3) {
+        return { error: 'Exactly 3 mandatory daily meals (breakfast, lunch, dinner) are required.' };
+    }
+
+    const ordered = MANDATORY_MEAL_SLOTS.map((s) => bySlot.get(s));
+    for (let i = 0; i < ordered.length; i += 1) {
+        const aStart = hhmmToMinutes(ordered[i].hora);
+        const aEnd = aStart + ordered[i].duracionMin;
+        for (let j = i + 1; j < ordered.length; j += 1) {
+            const bStart = hhmmToMinutes(ordered[j].hora);
+            const bEnd = bStart + ordered[j].duracionMin;
+            if (aStart < bEnd && bStart < aEnd) {
+                return { error: 'Mandatory daily meals cannot overlap with each other.' };
+            }
+        }
+    }
+    return { schedule: ordered };
+}
+
+function sanitizeMandatoryMealsSchedule(rawMeals) {
+    if (!Array.isArray(rawMeals)) {
+        return getDefaultMandatoryMealsSchedule();
+    }
+    const candidateBySlot = new Map();
+    for (const item of rawMeals) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const slot = String(item.slot || item.slot_clave || '').trim().toLowerCase();
+        if (!MANDATORY_MEAL_SLOTS.includes(slot) || candidateBySlot.has(slot)) continue;
+        const defEntry = DEFAULT_MANDATORY_MEALS_SCHEDULE.find((d) => d.slot === slot);
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        const hora = mHora ? `${mHora[1]}:${mHora[2]}` : defEntry.hora;
+        const titulo = typeof item.titulo === 'string' && item.titulo.trim()
+            ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+            : defEntry.titulo;
+        const rawDur = item.duracionMin;
+        const durNum = (typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '')
+            ? defEntry.duracionMin
+            : Number(rawDur);
+        const duracionMin = Number.isInteger(durNum)
+            ? Math.max(15, Math.min(180, durNum))
+            : defEntry.duracionMin;
+        candidateBySlot.set(slot, { slot, titulo, hora, duracionMin });
+    }
+    const merged = MANDATORY_MEAL_SLOTS.map((s) => candidateBySlot.get(s) || { ...DEFAULT_MANDATORY_MEALS_SCHEDULE.find((d) => d.slot === s) });
+    const checked = validateMandatoryMealsScheduleInput(merged);
+    return checked.schedule || getDefaultMandatoryMealsSchedule();
+}
+
+function validateBreakAndNapScheduleInput(rawList) {
+    if (!Array.isArray(rawList)) {
+        return { error: 'Break and nap schedule must be an array.' };
+    }
+    if (rawList.length > 14) {
+        return { error: 'Maximum 14 break/nap schedule blocks allowed.' };
+    }
+    const seenIds = new Set();
+    const cleaned = [];
+
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+        const item = rawList[idx];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            return { error: 'Each break/nap schedule block must be an object.' };
+        }
+        const tipo = String(item.tipo || 'break').trim().toLowerCase();
+        if (tipo !== 'break' && tipo !== 'nap') {
+            return { error: 'Break/nap schedule tipo must be break or nap.' };
+        }
+        let slotId = typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim().slice(0, 48)
+            : `${tipo}-slot-${idx + 1}`;
+        while (seenIds.has(slotId)) {
+            slotId = `${slotId.slice(0, 40)}-${idx + 1}`;
+        }
+        seenIds.add(slotId);
+
+        const defaultTitle = tipo === 'nap' ? 'Siesta' : 'Break';
+        const titulo = typeof item.titulo === 'string' && item.titulo.trim()
+            ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+            : defaultTitle;
+
+        if (!Array.isArray(item.days)) {
+            return { error: 'Break/nap days must contain integers from 0 (Sun) to 6 (Sat).' };
+        }
+        const parsedDays = [];
+        for (const d of item.days) {
+            if (typeof d === 'boolean' || d === null || String(d).trim() === '') {
+                return { error: 'Break/nap days must contain integers from 0 (Sun) to 6 (Sat).' };
+            }
+            const dayNum = Number(d);
+            if (!Number.isInteger(dayNum) || dayNum < 0 || dayNum > 6) {
+                return { error: 'Break/nap days must contain integers from 0 (Sun) to 6 (Sat).' };
+            }
+            parsedDays.push(dayNum);
+        }
+        const uniqueDays = Array.from(new Set(parsedDays)).sort((a, b) => a - b);
+        if (uniqueDays.length === 0) {
+            return { error: 'Break/nap days must contain integers from 0 (Sun) to 6 (Sat).' };
+        }
+
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        if (!mHora) {
+            return { error: 'Break/nap hora must use HH:MM format (00:00 - 23:59).' };
+        }
+        const hora = `${mHora[1]}:${mHora[2]}`;
+
+        const minDur = tipo === 'nap' ? 10 : 5;
+        const maxDur = tipo === 'nap' ? 120 : 180;
+        const fallbackDur = tipo === 'nap' ? 25 : 20;
+        let duracionMin = fallbackDur;
+        if (item.duracionMin !== undefined) {
+            if (typeof item.duracionMin === 'boolean' || item.duracionMin === null || String(item.duracionMin).trim() === '') {
+                return { error: `Break/nap duracionMin must be an integer between ${minDur} and ${maxDur} minutes.` };
+            }
+            const parsedDur = Number(item.duracionMin);
+            if (!Number.isInteger(parsedDur) || parsedDur < minDur || parsedDur > maxDur) {
+                return { error: `Break/nap duracionMin must be an integer between ${minDur} and ${maxDur} minutes.` };
+            }
+            duracionMin = parsedDur;
+        }
+
+        if (item.paused !== undefined && typeof item.paused !== 'boolean') {
+            return { error: 'Break/nap paused must be a boolean.' };
+        }
+
+        cleaned.push({
+            id: slotId,
+            tipo,
+            titulo,
+            days: uniqueDays,
+            hora,
+            duracionMin,
+            paused: Boolean(item.paused),
+            isBreakLap: true,
+            countsAsBreak: true
+        });
+    }
+
+    for (let i = 0; i < cleaned.length; i += 1) {
+        const a = cleaned[i];
+        if (a.paused) continue;
+        const aStart = hhmmToMinutes(a.hora);
+        const aEnd = aStart + a.duracionMin;
+        for (let j = i + 1; j < cleaned.length; j += 1) {
+            const b = cleaned[j];
+            if (b.paused) continue;
+            if (!a.days.some((d) => b.days.includes(d))) continue;
+            const bStart = hhmmToMinutes(b.hora);
+            const bEnd = bStart + b.duracionMin;
+            if (aStart < bEnd && bStart < aEnd) {
+                return { error: `Break/nap "${a.titulo}" (${a.hora}) overlaps with "${b.titulo}" (${b.hora}).` };
+            }
+        }
+    }
+
+    return { schedule: cleaned };
+}
+
+function sanitizeBreakAndNapSchedule(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seenIds = new Set();
+    const out = [];
+    for (let idx = 0; idx < rawList.length && out.length < 14; idx += 1) {
+        const item = rawList[idx];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const tipo = String(item.tipo || 'break').trim().toLowerCase();
+        if (tipo !== 'break' && tipo !== 'nap') continue;
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        if (!mHora) continue;
+        const days = Array.isArray(item.days)
+            ? Array.from(new Set(
+                item.days
+                    .filter((d) => typeof d !== 'boolean' && d !== null && String(d).trim() !== '')
+                    .map(Number)
+                    .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+            )).sort((a, b) => a - b)
+            : [];
+        if (days.length === 0) continue;
+
+        let slotId = typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim().slice(0, 48)
+            : `${tipo}-slot-${idx + 1}`;
+        while (seenIds.has(slotId)) {
+            slotId = `${slotId.slice(0, 40)}-${idx + 1}`;
+        }
+        seenIds.add(slotId);
+
+        const defaultTitle = tipo === 'nap' ? 'Siesta' : 'Break';
+        const titulo = typeof item.titulo === 'string' && item.titulo.trim()
+            ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+            : defaultTitle;
+        const minDur = tipo === 'nap' ? 10 : 5;
+        const maxDur = tipo === 'nap' ? 120 : 180;
+        const fallbackDur = tipo === 'nap' ? 25 : 20;
+        const rawDur = item.duracionMin;
+        const durNum = (typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '')
+            ? fallbackDur
+            : Number(rawDur);
+        const duracionMin = Number.isInteger(durNum)
+            ? Math.max(minDur, Math.min(maxDur, durNum))
+            : fallbackDur;
+
+        out.push({
+            id: slotId,
+            tipo,
+            titulo,
+            days,
+            hora: `${mHora[1]}:${mHora[2]}`,
+            duracionMin,
+            paused: Boolean(item.paused),
+            isBreakLap: true,
+            countsAsBreak: true
+        });
+    }
+    return out;
+}
+
 function getDefaultUserSettings() {
     const envNtfyTopic = sanitizeTopicValue(process.env.NTFY_TOPIC || '');
     const envNtfyUrlRaw = String(process.env.NTFY_URL || process.env.NTFY_SERVER_URL || '').trim();
@@ -9419,6 +11148,11 @@ function getDefaultUserSettings() {
         workoutRemindersPaused: false,
         workoutDefaultDurationMin: 60,
         workoutSchedule: [],
+        mealRemindersEnabled: false,
+        mealRemindersPaused: false,
+        mandatoryMealsConfigured: false,
+        mandatoryMealsSchedule: getDefaultMandatoryMealsSchedule(),
+        breakAndNapSchedule: [],
         preferredStudyLanguage: 'en_ko',
         geminiModel: 'gemini-2.5-flash',
         geminiApiKey: '',
@@ -9506,6 +11240,11 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
         workoutRemindersPaused: Boolean(rest.workoutRemindersPaused),
         workoutDefaultDurationMin: workoutDefaultDur,
         workoutSchedule: sanitizeWorkoutSchedule(rest.workoutSchedule, workoutDefaultDur),
+        mealRemindersEnabled: Boolean(rest.mealRemindersEnabled),
+        mealRemindersPaused: Boolean(rest.mealRemindersPaused),
+        mandatoryMealsConfigured: Boolean(rest.mandatoryMealsConfigured),
+        mandatoryMealsSchedule: sanitizeMandatoryMealsSchedule(rest.mandatoryMealsSchedule),
+        breakAndNapSchedule: sanitizeBreakAndNapSchedule(rest.breakAndNapSchedule),
         uiLanguage: normalizeUiLang(rest.uiLanguage, 'en'),
         geminiApiKeyConfigured: hasUserKey || hasEnvKey,
         geminiKeySource: hasUserKey ? 'user' : (hasEnvKey ? 'server_env' : 'none'),
@@ -9569,12 +11308,15 @@ function validateTimeZoneName(rawTz, fallbackTz) {
     }
 }
 
-function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()) {
+function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings(), options = {}) {
     const next = { ...base };
     next.uiLanguage = normalizeUiLang(base.uiLanguage, 'en');
     next.workoutRemindersEnabled = Boolean(base.workoutRemindersEnabled);
     next.workoutRemindersPaused = Boolean(base.workoutRemindersPaused);
     next.workoutDefaultDurationMin = resolveWorkoutDefaultDuration(base.workoutDefaultDurationMin, 60);
+    next.mealRemindersEnabled = Boolean(base.mealRemindersEnabled);
+    next.mealRemindersPaused = Boolean(base.mealRemindersPaused);
+    next.mandatoryMealsConfigured = Boolean(base.mandatoryMealsConfigured);
 
     if (input.uiLanguage !== undefined) {
         if (!isValidStrictUiLang(input.uiLanguage)) {
@@ -9626,7 +11368,10 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         'wordEodReminderEnabled',
         'englishReminderEnabled',
         'workoutRemindersEnabled',
-        'workoutRemindersPaused'
+        'workoutRemindersPaused',
+        'mealRemindersEnabled',
+        'mealRemindersPaused',
+        'mandatoryMealsConfigured'
     ];
     for (const key of boolKeys) {
         if (input[key] !== undefined) {
@@ -9849,6 +11594,118 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         next.workoutSchedule = sanitizeWorkoutSchedule(base.workoutSchedule, next.workoutDefaultDurationMin);
     }
 
+    if (input.mandatoryMealsSchedule !== undefined) {
+        const mealRes = validateMandatoryMealsScheduleInput(input.mandatoryMealsSchedule);
+        if (mealRes.error) {
+            return { error: mealRes.error };
+        }
+        next.mandatoryMealsSchedule = mealRes.schedule;
+        if (input.mandatoryMealsConfigured === undefined) {
+            next.mandatoryMealsConfigured = true;
+        }
+    } else {
+        next.mandatoryMealsSchedule = sanitizeMandatoryMealsSchedule(base.mandatoryMealsSchedule);
+    }
+
+    if (input.breakAndNapSchedule !== undefined) {
+        const brkRes = validateBreakAndNapScheduleInput(input.breakAndNapSchedule);
+        if (brkRes.error) {
+            return { error: brkRes.error };
+        }
+        next.breakAndNapSchedule = brkRes.schedule;
+    } else {
+        next.breakAndNapSchedule = sanitizeBreakAndNapSchedule(base.breakAndNapSchedule);
+    }
+
+    if (!options?.fromStoredConfig) {
+        const checkMealsActive = next.mandatoryMealsConfigured || input.mandatoryMealsSchedule !== undefined;
+        if (input.breakAndNapSchedule !== undefined || input.mandatoryMealsSchedule !== undefined) {
+            for (const brk of next.breakAndNapSchedule) {
+                if (brk.paused) continue;
+                const bStart = hhmmToMinutes(brk.hora);
+                const bEnd = bStart + brk.duracionMin;
+                for (const meal of next.mandatoryMealsSchedule) {
+                    const mStart = hhmmToMinutes(meal.hora);
+                    const mEnd = mStart + meal.duracionMin;
+                    if (bStart < mEnd && mStart < bEnd) {
+                        return {
+                            error: `Break/nap "${brk.titulo}" (${brk.hora}) overlaps with mandatory meal "${meal.titulo}" (${meal.hora}).`
+                        };
+                    }
+                }
+            }
+        }
+
+        const shouldCheckCrossWithWorkout =
+            input.workoutSchedule !== undefined ||
+            input.breakAndNapSchedule !== undefined ||
+            input.mandatoryMealsSchedule !== undefined;
+
+        if (shouldCheckCrossWithWorkout && next.workoutSchedule.length > 0) {
+            for (const wk of next.workoutSchedule) {
+                if (wk.paused) continue;
+                const wStart = hhmmToMinutes(wk.hora);
+                const wEnd = wStart + wk.duracionMin;
+                const overlapMeal = checkMealsActive
+                    ? next.mandatoryMealsSchedule.find((meal) => {
+                        const mStart = hhmmToMinutes(meal.hora);
+                        return wStart < (mStart + meal.duracionMin) && mStart < wEnd;
+                    })
+                    : null;
+                const overlapBreak = next.breakAndNapSchedule.find((brk) => {
+                    if (brk.paused) return false;
+                    if (!wk.days.some((d) => brk.days.includes(d))) return false;
+                    const bStart = hhmmToMinutes(brk.hora);
+                    return wStart < (bStart + brk.duracionMin) && bStart < wEnd;
+                });
+                const hit = overlapMeal || overlapBreak;
+                if (hit) {
+                    const hitEnd = formatClockMinutesModServer(hhmmToMinutes(hit.hora) + hit.duracionMin);
+                    const msg = `Workout "${wk.titulo}" (${wk.hora}) overlaps with "${hit.titulo}" (${hit.hora}–${hitEnd}).`;
+                    if (input.workoutSchedule !== undefined && input.mandatoryMealsSchedule === undefined) {
+                        const occupiedRanges = [
+                            ...(checkMealsActive ? next.mandatoryMealsSchedule : []),
+                            ...next.breakAndNapSchedule.filter((b) => !b.paused && wk.days.some((d) => b.days.includes(d)))
+                        ].map((o) => ({
+                            start: hhmmToMinutes(o.hora),
+                            end: hhmmToMinutes(o.hora) + o.duracionMin
+                        }));
+                        const suggestedWorkoutSlots = [];
+                        for (let candMin = 6 * 60; candMin <= 21 * 60 && suggestedWorkoutSlots.length < 4; candMin += 60) {
+                            const candEnd = candMin + wk.duracionMin;
+                            if (candEnd > 1440) break;
+                            if (!occupiedRanges.some((r) => candMin < r.end && r.start < candEnd)) {
+                                suggestedWorkoutSlots.push({
+                                    hora: formatClockMinutesModServer(candMin),
+                                    endHora: formatClockMinutesModServer(candEnd),
+                                    duracionMin: wk.duracionMin
+                                });
+                            }
+                        }
+                        return {
+                            error: msg,
+                            statusCode: 409,
+                            payload: {
+                                error: msg,
+                                message: msg,
+                                code: 'WORKOUT_MEAL_BREAK_CONFLICT',
+                                conflicts: [{
+                                    titulo: hit.titulo,
+                                    tipo: hit.slot ? 'meal' : hit.tipo,
+                                    hora: hit.hora,
+                                    endHora: hitEnd,
+                                    duracion_min: hit.duracionMin
+                                }],
+                                suggestedWorkoutSlots
+                            }
+                        };
+                    }
+                    return { error: msg };
+                }
+            }
+        }
+    }
+
     if (input.preferredStudyLanguage !== undefined) {
         next.preferredStudyLanguage = normalizeStudyLanguage(input.preferredStudyLanguage);
     }
@@ -9985,7 +11842,7 @@ async function loadUserSettings(userId) {
         const parsed = typeof rows[0].config_json === 'string'
             ? JSON.parse(rows[0].config_json)
             : rows[0].config_json;
-        const validated = validateUserSettingsPayload(parsed, defaults);
+        const validated = validateUserSettingsPayload(parsed, defaults, { fromStoredConfig: true });
         return validated.settings || defaults;
     } catch (_) {
         return defaults;
@@ -10348,6 +12205,117 @@ function evaluateWorkoutReminders({
     return out;
 }
 
+function evaluateMealBreakReminders({
+    settings,
+    todayItems = [],
+    localNow,
+    nowMs = null,
+    uiLang = 'en'
+} = {}) {
+    if (!settings || settings.mealRemindersEnabled !== true || settings.mealRemindersPaused === true) {
+        return [];
+    }
+
+    const lang = normalizeUiLang(uiLang || settings?.uiLanguage, 'en');
+    const tz = settings?.timezone || 'America/Monterrey';
+    const effectiveNowMs = (nowMs !== null && nowMs !== undefined && typeof nowMs !== 'boolean' && Number.isFinite(Number(nowMs)))
+        ? Number(nowMs)
+        : resolveLocalNowEpochMs(localNow, tz);
+    const dateStr = (localNow && localNow.dateStr)
+        ? String(localNow.dateStr).slice(0, 10)
+        : getLocalNowParts(tz, new Date(effectiveNowMs)).dateStr;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        return [];
+    }
+
+    const effectiveList = buildEffectiveMealsBreaksForRange({
+        dbRows: Array.isArray(todayItems) ? todayItems : [],
+        settings,
+        beginDate: dateStr,
+        endDate: dateStr,
+        userId: Number(settings?.userId) || 1,
+        includeUnconfiguredMandatoryMeals: true
+    });
+
+    const out = [];
+    for (const item of effectiveList) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.paused === true) continue;
+        const estado = String(item.estado || 'programado').trim().toLowerCase();
+        if (estado !== 'programado') continue;
+
+        const sFecha = String(item.fecha || dateStr).trim().slice(0, 10);
+        if (sFecha !== dateStr) continue;
+
+        const hora = String(item.hora || item.hora_programada || '').trim().slice(0, 5);
+        if (!/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
+        const startMs = zonedDateTimeToUtcMs(sFecha, hora, tz, 0);
+        if (!Number.isFinite(startMs)) continue;
+
+        const numericId = Number.isInteger(Number(item.id)) && Number(item.id) > 0
+            ? Number(item.id)
+            : null;
+        const slotClean = String(item.slot_clave || item.templateId || item.id || 'slot').trim();
+        const idOrSlot = numericId
+            ? String(numericId)
+            : slotClean.replace(/[^a-zA-Z0-9_-]/g, '-');
+        const mealTargetId = numericId
+            ? String(numericId)
+            : (item.tipo === 'meal'
+                ? `meal:${sFecha}:${String(item.slot_clave || 'lunch').toLowerCase()}`
+                : (String(item.id || '').startsWith('brk:') ? String(item.id) : `brk:${sFecha}:${slotClean}`));
+
+        const titulo = String(item.titulo || (item.tipo === 'meal' ? 'Comida' : (item.tipo === 'nap' ? 'Siesta' : 'Break'))).trim();
+        const duracion = normalizeMealBreakDurationMin(item.duracion_min, item.tipo);
+        const ackKey = `meals:${idOrSlot}:${sFecha}`;
+
+        if ((item.tipo === 'meal' || item.tipo === 'nap') && effectiveNowMs >= startMs - 15 * 60 * 1000 && effectiveNowMs < startMs) {
+            const titleKey = item.tipo === 'nap' ? 'meals.nap_pre_title' : 'meals.meal_pre_title';
+            const msgKey = item.tipo === 'nap' ? 'meals.nap_pre_message' : 'meals.meal_pre_message';
+            out.push({
+                key: `meal-pre:${idOrSlot}:${sFecha}:${hora}`,
+                ackKey,
+                type: 'meals',
+                mealKind: item.tipo,
+                mealStage: 'pre',
+                refId: numericId,
+                mealTargetId,
+                title: tServer(lang, titleKey, { titulo, hora }),
+                message: tServer(lang, msgKey, { titulo, hora, duracion }),
+                targetView: 'meals',
+                targetDate: sFecha,
+                targetTime: hora,
+                canSnooze: true,
+                canComplete: false
+            });
+        } else if (effectiveNowMs >= startMs && effectiveNowMs <= startMs + 30 * 60 * 1000) {
+            const titleKey = item.tipo === 'meal'
+                ? 'meals.meal_start_title'
+                : (item.tipo === 'nap' ? 'meals.nap_start_title' : 'meals.break_start_title');
+            const msgKey = item.tipo === 'meal'
+                ? 'meals.meal_start_message'
+                : (item.tipo === 'nap' ? 'meals.nap_start_message' : 'meals.break_start_message');
+            out.push({
+                key: `meal-start:${idOrSlot}:${sFecha}:${hora}`,
+                ackKey,
+                type: 'meals',
+                mealKind: item.tipo,
+                mealStage: 'start',
+                refId: numericId,
+                mealTargetId,
+                title: tServer(lang, titleKey, { titulo, duracion }),
+                message: tServer(lang, msgKey, { titulo, duracion, hora }),
+                targetView: 'meals',
+                targetDate: sFecha,
+                targetTime: hora,
+                canSnooze: true,
+                canComplete: false
+            });
+        }
+    }
+    return out;
+}
+
 function computeCandidateReminders({
     settings,
     localNow,
@@ -10359,6 +12327,7 @@ function computeCandidateReminders({
     inProgressItems = [],
     workoutSessionsToday = [],
     workoutScheduledTemplates = [],
+    mealBreakItemsToday = [],
     queueCounts = { journal: 0, english: 0 }
 }) {
     const uiLang = normalizeUiLang(lang || settings?.uiLanguage, 'en');
@@ -10380,6 +12349,19 @@ function computeCandidateReminders({
                     { id: 'ack', label: tServer(uiLang, 'action.ok') }
                 );
             }
+            return {
+                ...item,
+                lang: uiLang,
+                categoryLabel: getReminderCategoryLabel(uiLang, item.type),
+                actions
+            };
+        }
+        if (item.type === 'meals') {
+            actions.push(
+                { id: 'complete_meal', label: tServer(uiLang, 'action.complete_meal') },
+                { id: 'snooze_15', label: tServer(uiLang, 'action.snooze_15m'), minutes: 15 },
+                { id: 'ack', label: tServer(uiLang, 'action.ok') }
+            );
             return {
                 ...item,
                 lang: uiLang,
@@ -11116,6 +13098,22 @@ function computeCandidateReminders({
         console.error('[REMINDER_RULE_WORKOUT_ERROR]', workoutErr.message);
     }
 
+    // 8. Mandatory Meals, Breaks & Scheduled Naps (isolated from night sleep/desvelo)
+    try {
+        const mealCandidates = evaluateMealBreakReminders({
+            settings,
+            todayItems: mealBreakItemsToday,
+            localNow,
+            nowMs: localNow?.nowMs,
+            uiLang
+        });
+        for (const mCand of mealCandidates) {
+            candidates.push(attachMeta(mCand));
+        }
+    } catch (mealsErr) {
+        console.error('[REMINDER_RULE_MEALS_ERROR]', mealsErr.message);
+    }
+
     return candidates;
 }
 
@@ -11252,6 +13250,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         residencias: 'office',
         work: 'briefcase',
         workout: 'muscle',
+        meals: 'fork_and_knife',
         word: 'memo',
         english: 'books',
         test: 'white_check_mark'
@@ -11270,7 +13269,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         commuteAckKey && ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
     );
 
-    if (reminder.type === 'workout') {
+    if (reminder.type === 'workout' || reminder.type === 'meals') {
         const seqId = buildNtfySequenceId(reminder.ackKey || reminder.key);
         if (seqId) {
             jsonPayload.sequence_id = seqId;
@@ -11319,7 +13318,9 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
                 ? tServer(uiLang, 'action.open_agenda')
                 : (reminder.targetView === 'workout'
                     ? tServer(uiLang, 'action.open_workout')
-                    : tServer(uiLang, 'action.open_app')));
+                    : (reminder.targetView === 'meals'
+                        ? tServer(uiLang, 'action.open_meals')
+                        : tServer(uiLang, 'action.open_app'))));
         const openAppAction = {
             action: 'view',
             label: openAppLabel,
@@ -11327,7 +13328,61 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         };
         const actions = [];
 
-        if (reminder.type === 'workout' && userId && reminder.key) {
+        if (reminder.type === 'meals' && userId && reminder.key) {
+            const buildMealNtfyHttpAction = ({ label, actionName, minutes = 0, keyOverride = null }) => {
+                const targetKey = keyOverride || reminder.key;
+                const tok = signReminderActionToken(userId, targetKey);
+                const actionPayload = {
+                    userId,
+                    key: targetKey,
+                    action: actionName,
+                    minutes,
+                    type: 'meals',
+                    refId: reminder.refId || null,
+                    mealTargetId: reminder.mealTargetId || null,
+                    title: reminder.title || '',
+                    message: reminder.message || '',
+                    token: tok
+                };
+                const actionQs = new URLSearchParams({
+                    userId: String(userId),
+                    key: String(targetKey || ''),
+                    action: String(actionName),
+                    minutes: String(minutes),
+                    type: 'meals',
+                    ...(reminder.refId ? { refId: String(reminder.refId) } : {}),
+                    ...(reminder.mealTargetId ? { mealTargetId: String(reminder.mealTargetId) } : {}),
+                    token: String(tok)
+                }).toString();
+                return {
+                    action: 'http',
+                    label,
+                    url: `${cleanBaseUrl}/api/reminders/action?${actionQs}`,
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(actionPayload),
+                    clear: true
+                };
+            };
+            actions.push(
+                buildMealNtfyHttpAction({
+                    label: tServer(uiLang, 'action.complete_meal'),
+                    actionName: 'complete_meal',
+                    minutes: 0
+                }),
+                buildMealNtfyHttpAction({
+                    label: tServer(uiLang, 'action.snooze_15m'),
+                    actionName: 'snooze',
+                    minutes: 15
+                }),
+                buildMealNtfyHttpAction({
+                    label: tServer(uiLang, 'action.ok'),
+                    actionName: 'ack',
+                    minutes: 0,
+                    keyOverride: reminder.ackKey || reminder.key
+                })
+            );
+        } else if (reminder.type === 'workout' && userId && reminder.key) {
             const buildWorkoutNtfyHttpAction = ({ label, actionName, minutes = 0, keyOverride = null }) => {
                 const targetKey = keyOverride || reminder.key;
                 const tok = signReminderActionToken(userId, targetKey);
@@ -11654,7 +13709,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
     const yesterdayStr = getDateStrDaysAgo(localNow.dateStr, 1);
     const tomorrowStr = getDateStrDaysAgo(localNow.dateStr, -1);
 
-    const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, workoutRows, stateRows] = await Promise.all([
+    const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, workoutRows, mealBreakRows, stateRows] = await Promise.all([
         dbQueryAsync('SELECT momento_dia FROM RegistrosMood WHERE fecha = ?', [localNow.dateStr]),
         dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, horas, hora_dormir, hora_despertar, es_desvelo, tipo_registro
@@ -11701,6 +13756,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
              ORDER BY fecha ASC, hora ASC`
         ),
         queryWorkoutRangeRows(dbQueryAsync, user.id, yesterdayStr, tomorrowStr).catch(() => []),
+        queryMealBreakRangeRows(dbQueryAsync, user.id, yesterdayStr, tomorrowStr).catch(() => []),
         dbQueryAsync(
             'SELECT clave_unica, tipo, titulo, mensaje, estado, snooze_hasta, enviado_push_en FROM RecordatoriosEstado WHERE usuario_id = ?',
             [user.id]
@@ -11724,6 +13780,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
         inProgressItems: Array.isArray(inProgressRows) ? inProgressRows : [],
         workoutSessionsToday: Array.isArray(workoutRows) ? workoutRows : [],
         workoutScheduledTemplates: Array.isArray(settings.workoutSchedule) ? settings.workoutSchedule : [],
+        mealBreakItemsToday: Array.isArray(mealBreakRows) ? mealBreakRows : [],
         queueCounts: { journal: journalQueue.size(), english: englishQueue.size() }
     });
 
@@ -11996,7 +14053,10 @@ app.put('/api/settings', apiWriteLimiter.middleware, requireAdmin, requireNonEmp
         const current = await loadUserSettings(req.user.id);
         const result = validateUserSettingsPayload(req.body, current);
         if (result.error) {
-            return res.status(400).send(result.error);
+            if (result.statusCode === 409 && result.payload) {
+                return res.status(409).json(result.payload);
+            }
+            return res.status(result.statusCode || 400).send(result.error);
         }
         if (req.body.crisisEpisodeTypes !== undefined) {
             const rawLangHint = req.body.crisisTypesLang || req.headers['x-ui-lang'];
@@ -12038,6 +14098,15 @@ app.put('/api/settings', apiWriteLimiter.middleware, requireAdmin, requireNonEmp
             req.body.workoutSchedule !== undefined
         ) {
             bumpSyncRevision('workout');
+        }
+        if (
+            req.body.mealRemindersEnabled !== undefined ||
+            req.body.mealRemindersPaused !== undefined ||
+            req.body.mandatoryMealsConfigured !== undefined ||
+            req.body.mandatoryMealsSchedule !== undefined ||
+            req.body.breakAndNapSchedule !== undefined
+        ) {
+            bumpSyncRevision('meals');
         }
         const clientSettings = sanitizeSettingsForClient(result.settings, req.user.id);
         res.json({
@@ -13599,11 +15668,16 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
             const windowRows = await queryAgendaWindowRows(queryTx, origFecha, nextDayIso);
             const sameDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === origFecha);
             const nextDayRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === nextDayIso);
+            const cascadeWorkouts = await queryEffectiveWorkoutWindow(queryTx, userId, origFecha, nextDayIso, settings);
+            const cascadeMealBreaks = await queryEffectiveMealBreakWindow(queryTx, userId, origFecha, nextDayIso, settings);
+            const externalOcc = buildCascadeExternalOccupiedSlots(origFecha, nextDayIso, cascadeWorkouts, cascadeMealBreaks);
             const cascadePlan = computeSameDayCascadePostpone({
                 targetItem: { ...currentRow, fecha: origFecha, hora: origHora },
                 newStartMin: hhmmToMinutes(computed.hora),
                 sameDayItems: sameDayRows,
-                nextDayItems: nextDayRows
+                nextDayItems: nextDayRows,
+                externalOccupiedSameDay: externalOcc.sameDay,
+                externalOccupiedNextDay: externalOcc.nextDay
             });
             if (cascadePlan.applied) {
                 finalFecha = cascadePlan.targetFinalFecha;
@@ -14061,12 +16135,189 @@ async function executeWorkoutReminderAction({
     return null;
 }
 
+async function executeMealBreakReminderAction({
+    userId,
+    settings,
+    uiLang,
+    key = '',
+    refId = null,
+    mealTargetId = null,
+    action,
+    minutes = 15,
+    title = 'Meals & Breaks',
+    message = '',
+    allowConflictHttp409 = true
+}) {
+    const parseKeyTarget = (rawKey) => {
+        const m = /^meal(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(String(rawKey || '').trim());
+        if (!m) return null;
+        return { idOrSlot: m[1], fecha: m[2] };
+    };
+    const keyMeta = parseKeyTarget(key);
+    let rawTarget = mealTargetId || (refId ? String(refId) : null);
+    if (!rawTarget && keyMeta) {
+        if (/^\d+$/.test(keyMeta.idOrSlot)) {
+            rawTarget = keyMeta.idOrSlot;
+        } else if (MANDATORY_MEAL_SLOTS.includes(keyMeta.idOrSlot.toLowerCase())) {
+            rawTarget = `meal:${keyMeta.fecha}:${keyMeta.idOrSlot.toLowerCase()}`;
+        } else {
+            rawTarget = `brk:${keyMeta.fecha}:${keyMeta.idOrSlot}`;
+        }
+    }
+
+    const resolved = await resolveMealBreakTargetForAction(dbQueryAsync, {
+        rawIdParam: rawTarget || 'day',
+        body: keyMeta ? { fecha: keyMeta.fecha, slot_clave: keyMeta.idOrSlot } : {},
+        userId,
+        settings
+    });
+    if (resolved.errorStatus) {
+        return { status: resolved.errorStatus, payload: { error: resolved.errorMessage, message: resolved.errorMessage } };
+    }
+
+    const row = resolved.row;
+    const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+    const slotKey = row.slot_clave || resolved.slotClave || null;
+
+    if (action === 'complete_meal' || action === 'complete') {
+        const nowSql = formatMySqlDateTime(new Date());
+        const nextData = {
+            usuario_id: userId,
+            fecha: fechaStr,
+            tipo: row.tipo,
+            slot_clave: slotKey,
+            titulo: String(row.titulo || 'Comida').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '12:00:00',
+            duracion_min: normalizeMealBreakDurationMin(row.duracion_min, row.tipo),
+            estado: 'completado',
+            hora_inicio_real: row.hora_inicio_real ? (serializeAgendaDateTime(row.hora_inicio_real) || nowSql) : nowSql,
+            hora_fin_real: nowSql,
+            notas: row.notas ?? null
+        };
+        let mealId = row.id ? Number(row.id) : null;
+        if (mealId) {
+            await updateMealBreakRowById(dbQueryAsync, mealId, userId, nextData);
+        } else {
+            mealId = await insertMealBreakRow(dbQueryAsync, nextData);
+        }
+        await dismissMealBreakReminders(dbQueryAsync, userId, mealId, fechaStr, nextData.titulo, { extraSlotKey: slotKey });
+        bumpSyncRevision('meals');
+        const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, userId]);
+        const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
+        return {
+            status: 200,
+            payload: {
+                ok: true,
+                key,
+                action: 'complete_meal',
+                item,
+                message: tServer(uiLang, 'reminder.meal_completed')
+            }
+        };
+    }
+
+    if (action === 'snooze') {
+        const safeMins = Number.isInteger(Number(minutes)) && Number(minutes) >= 1 && Number(minutes) <= 240 ? Number(minutes) : 15;
+        const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
+        const newStartMin = hhmmToMinutes(currentTimeInfo.hhmm) + safeMins;
+        if (newStartMin >= 1440) {
+            return {
+                status: 400,
+                payload: {
+                    error: 'Meal/break postponement cannot cross midnight (23:59).',
+                    message: 'Meal/break postponement cannot cross midnight (23:59).',
+                    code: 'MEAL_BREAK_MIDNIGHT_CROSS'
+                }
+            };
+        }
+        const nextHhMm = formatClockMinutesModServer(newStartMin);
+        const duracionMin = normalizeMealBreakDurationMin(row.duracion_min, row.tipo);
+        const outcome = await executeMealBreakSaveOrPostpone({
+            userId,
+            settings,
+            existingRow: row.id ? row : null,
+            targetFecha: fechaStr,
+            targetTipo: row.tipo,
+            targetSlotClave: slotKey,
+            targetTitulo: String(row.titulo || 'Comida').slice(0, 120),
+            targetHoraTimeSql: `${nextHhMm}:00`,
+            targetHoraHhMm: nextHhMm,
+            targetDurMin: duracionMin,
+            targetEstado: 'programado',
+            targetNotas: row.notas ?? null,
+            preserveTimingFields: false,
+            conflictResolution: 'ask',
+            skipBreakOnKeepAgenda: false
+        });
+
+        if (outcome.status === 409) {
+            const conflictTargetId = row.id ? String(row.id) : (rawTarget || `${row.tipo}:${fechaStr}`);
+            if (allowConflictHttp409) {
+                return {
+                    status: 409,
+                    payload: {
+                        ...outcome.payload,
+                        conflict: true,
+                        mealTargetId: conflictTargetId,
+                        offsetMinutes: safeMins,
+                        message: tServer(uiLang, 'reminder.meal_conflict')
+                    }
+                };
+            }
+            return {
+                status: 200,
+                payload: {
+                    ok: false,
+                    conflict: true,
+                    code: outcome.payload?.code || 'MEAL_BREAK_AGENDA_CONFLICT',
+                    action: 'conflict',
+                    key,
+                    targetView: 'meals',
+                    mealTargetId: conflictTargetId,
+                    offsetMinutes: safeMins,
+                    conflicts: outcome.payload?.conflicts || [],
+                    suggestedSlots: outcome.payload?.suggestedSlots || [],
+                    message: tServer(uiLang, 'reminder.meal_conflict')
+                }
+            };
+        }
+        if (outcome.status >= 400) return outcome;
+        if (key) {
+            await applyReminderSnoozeOrDismiss({
+                userId,
+                key,
+                type: 'meals',
+                refId: outcome.payload?.item?.id || row.id || null,
+                action: 'dismiss',
+                title,
+                message
+            });
+        }
+        return {
+            status: 200,
+            payload: {
+                ok: true,
+                key,
+                action: 'snoozed',
+                minutes: safeMins,
+                rescheduled: true,
+                newFecha: fechaStr,
+                newHora: nextHhMm,
+                item: outcome.payload?.item || null,
+                message: tServer(uiLang, 'reminder.postponed', { minutes: safeMins })
+            }
+        };
+    }
+
+    return null;
+}
+
 const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => {
     const key = typeof req.body.key === 'string' ? req.body.key.trim() : '';
     const rawAction = typeof forcedAction === 'string'
         ? forcedAction
         : (typeof req.body.action === 'string' ? req.body.action.trim().toLowerCase() : 'snooze');
-    const allowedWorkoutActions = new Set(['start_workout', 'finish_workout', 'skip_workout']);
+    const allowedWorkoutActions = new Set(['start_workout', 'finish_workout', 'skip_workout', 'complete_meal']);
     const action = rawAction === 'ack'
         ? 'ack'
         : (allowedWorkoutActions.has(rawAction)
@@ -14079,6 +16330,7 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
     const message = typeof req.body.message === 'string' ? req.body.message : '';
     const refId = req.body.refId ? parseAgendaId(req.body.refId) : null;
     const workoutTargetId = typeof req.body.workoutTargetId === 'string' ? req.body.workoutTargetId.trim().slice(0, 80) : null;
+    const mealTargetId = typeof req.body.mealTargetId === 'string' ? req.body.mealTargetId.trim().slice(0, 80) : null;
 
     if (!key || key.length > 120) {
         return res.status(400).send(tServer(uiLang, 'reminder.invalid_key'));
@@ -14109,6 +16361,24 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
                 return res.status(workoutOutcome.status).json(workoutOutcome.payload);
             }
         }
+        if (type === 'meals' && ['complete_meal', 'complete', 'snooze'].includes(action)) {
+            const mealOutcome = await executeMealBreakReminderAction({
+                userId: req.user.id,
+                settings,
+                uiLang,
+                key,
+                refId,
+                mealTargetId,
+                action,
+                minutes: Number(req.body.minutes ?? 15),
+                title,
+                message,
+                allowConflictHttp409: true
+            });
+            if (mealOutcome) {
+                return res.status(mealOutcome.status).json(mealOutcome.payload);
+            }
+        }
         if (action === 'ack' && type === 'workout') {
             const mKey = /^workout(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
             if (mKey) {
@@ -14116,6 +16386,20 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
                     userId: req.user.id,
                     key: `workout:${mKey[1]}:${mKey[2]}`,
                     type: 'workout',
+                    refId,
+                    action: 'ack',
+                    title,
+                    message
+                });
+            }
+        }
+        if (action === 'ack' && type === 'meals') {
+            const mKey = /^meal(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
+            if (mKey) {
+                await applyReminderSnoozeOrDismiss({
+                    userId: req.user.id,
+                    key: `meals:${mKey[1]}:${mKey[2]}`,
+                    type: 'meals',
                     refId,
                     action: 'ack',
                     title,
@@ -14146,7 +16430,9 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
                     ? tServer(uiLang, 'reminder.agenda_ack_success')
                     : (type === 'workout'
                         ? tServer(uiLang, 'reminder.workout_ack_success')
-                        : tServer(uiLang, 'reminder.ack_success'))
+                        : (type === 'meals'
+                            ? tServer(uiLang, 'reminder.meal_ack_success')
+                            : tServer(uiLang, 'reminder.ack_success')))
             });
         }
         res.json({
@@ -14187,6 +16473,7 @@ const handleReminderExternalAction = async (req, res) => {
     const type = typeof src.type === 'string' && src.type.trim() ? src.type.trim().slice(0, 30) : 'general';
     const refId = parsePositiveInt(src.refId, null);
     const workoutTargetId = typeof src.workoutTargetId === 'string' ? src.workoutTargetId.trim().slice(0, 80) : null;
+    const mealTargetId = typeof src.mealTargetId === 'string' ? src.mealTargetId.trim().slice(0, 80) : null;
     const title = typeof src.title === 'string' && src.title.trim() ? src.title.trim().slice(0, 140) : 'Reminder';
     const message = typeof src.message === 'string' ? src.message.trim().slice(0, 320) : '';
 
@@ -14263,6 +16550,25 @@ const handleReminderExternalAction = async (req, res) => {
             }
         }
 
+        if (type === 'meals' && ['complete_meal', 'complete', 'snooze'].includes(action)) {
+            const mealOutcome = await executeMealBreakReminderAction({
+                userId: effectiveUserId,
+                settings,
+                uiLang,
+                key,
+                refId,
+                mealTargetId,
+                action,
+                minutes,
+                title,
+                message,
+                allowConflictHttp409: false
+            });
+            if (mealOutcome) {
+                return res.status(mealOutcome.status).json(mealOutcome.payload);
+            }
+        }
+
         if ((action === 'complete_agenda' || action === 'complete') && refId) {
             await dbQueryAsync("UPDATE RegistrosAgenda SET estado = 'done', completada = 1, en_progreso_desde = NULL WHERE id = ?", [refId]);
             await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [refId]);
@@ -14293,6 +16599,20 @@ const handleReminderExternalAction = async (req, res) => {
                     });
                 }
             }
+            if (type === 'meals') {
+                const mKey = /^meal(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
+                if (mKey) {
+                    await applyReminderSnoozeOrDismiss({
+                        userId: effectiveUserId,
+                        key: `meals:${mKey[1]}:${mKey[2]}`,
+                        type: 'meals',
+                        refId,
+                        action: 'ack',
+                        title,
+                        message
+                    });
+                }
+            }
             const ackRes = await applyReminderSnoozeOrDismiss({
                 userId: effectiveUserId,
                 key,
@@ -14310,7 +16630,9 @@ const handleReminderExternalAction = async (req, res) => {
                     ? tServer(uiLang, 'reminder.agenda_ack_success')
                     : (type === 'workout'
                         ? tServer(uiLang, 'reminder.workout_ack_success')
-                        : tServer(uiLang, 'reminder.ack_success'))
+                        : (type === 'meals'
+                            ? tServer(uiLang, 'reminder.meal_ack_success')
+                            : tServer(uiLang, 'reminder.ack_success')))
             });
         }
 
@@ -18670,7 +20992,7 @@ app.get('/api/system/logs', apiReadLimiter.middleware, requireAdmin, (req, res) 
 // =========================================================================
 // SINCRONIZACIÓN EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE + SyncRevisions)
 // =========================================================================
-const SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout'];
+const SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals'];
 const CLINICAL_SYNC_SCOPES = ['mood', 'sleep', 'crisis'];
 const SYNC_CACHE_TTL_MS = 1500;
 const SYNC_POLL_INTERVAL_MS = 3000;
@@ -18689,7 +21011,8 @@ const syncRevisionsSnapshot = {
     settings: 1,
     music: 1,
     journal: 1,
-    workout: 1
+    workout: 1,
+    meals: 1
 };
 let syncRevisionsCacheAt = 0;
 
@@ -18971,17 +21294,25 @@ module.exports = {
     parseAgendaDurationMin,
     findAgendaTimeConflict,
     findWorkoutAndAgendaConflicts,
+    findScheduleCrossConflicts,
     resolveAgendaCascadePeriod,
     computeSameDayCascadePostpone,
     zonedDateTimeToUtcMs,
     getLocalNowParts,
     evaluateWorkoutReminders,
+    evaluateMealBreakReminders,
     computeCandidateReminders,
     evaluateAndDispatchUserReminders,
     runReminderSchedulerTick,
     sanitizeAcademicPlanner,
     sanitizeWorkoutSchedule,
     validateWorkoutScheduleInput,
+    sanitizeMandatoryMealsSchedule,
+    validateMandatoryMealsScheduleInput,
+    sanitizeBreakAndNapSchedule,
+    validateBreakAndNapScheduleInput,
+    buildEffectiveMealsBreaksForRange,
+    buildMealBreakSummaryForDate,
     getDefaultUserSettings,
     sanitizeUserSettings,
     publicizeUserSettings,

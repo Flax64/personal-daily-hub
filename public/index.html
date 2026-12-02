@@ -315,6 +315,12 @@
                             </span>
                             <span class="nav-label">🏋️ Workout</span>
                         </button>
+                        <button type="button" class="nav-item admin-only-nav" data-view="meals" title="Meals, Breaks &amp; Naps">
+                            <span class="nav-icon" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v7a2.5 2.5 0 0 0 5 0V3M7.5 3v18"/><path d="M16 3v18M16 3c2.5 0 4 2.2 4 5.5S18.5 13 16 13"/></svg>
+                            </span>
+                            <span class="nav-label">🍽️ Meals &amp; Breaks</span>
+                        </button>
                         <button type="button" class="nav-item" data-view="journal" title="Journal Notes">
                             <span class="nav-icon" aria-hidden="true">
                                 <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2.2" fill="currentColor" fill-opacity="0.12"/><path d="M3.5 7.5h3M3.5 12h3M3.5 16.5h3"/><path d="m14.8 8.7 2.2 2.2-5 5-2.5.4.4-2.5 4.9-5.1Z"/></svg>
@@ -486,6 +492,32 @@
                             </div>
                             <button type="button" class="summary-action" data-go-view="agenda">Go to Weekly Agenda →</button>
                         </article>
+
+                        <article class="summary-card admin-only-nav">
+                            <div class="summary-card-header">
+                                <span class="summary-icon" aria-hidden="true">
+                                    <svg class="ui-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11"/><rect x="3" y="8.5" width="3.5" height="7" rx="1" fill="currentColor" fill-opacity="0.16"/><rect x="17.5" y="8.5" width="3.5" height="7" rx="1" fill="currentColor" fill-opacity="0.16"/><path d="M6.5 12h11"/></svg>
+                                </span>
+                                <h3>Workout</h3>
+                            </div>
+                            <div class="summary-card-body" id="homeWorkoutSummary">
+                                <p class="muted-text">Loading today's workout...</p>
+                            </div>
+                            <button type="button" class="summary-action" data-go-view="workout">Go to Workout Tracker →</button>
+                        </article>
+
+                        <article class="summary-card admin-only-nav">
+                            <div class="summary-card-header">
+                                <span class="summary-icon" aria-hidden="true">
+                                    <svg class="ui-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v7a2.5 2.5 0 0 0 5 0V3M7.5 3v18"/><path d="M16 3v18M16 3c2.5 0 4 2.2 4 5.5S18.5 13 16 13"/></svg>
+                                </span>
+                                <h3>Meals, Breaks &amp; Naps</h3>
+                            </div>
+                            <div class="summary-card-body" id="homeMealsSummary">
+                                <p class="muted-text">Loading today's meals &amp; breaks...</p>
+                            </div>
+                            <button type="button" class="summary-action" data-go-view="meals">Go to Meals &amp; Breaks →</button>
+                        </article>
                     </div>
 
                     <h2 class="section-heading">All Features</h2>
@@ -517,6 +549,26 @@
                             <div>
                                 <strong>Sleep Tracker</strong>
                                 <p>Calculate your sleep duration and rest quality upon waking.</p>
+                            </div>
+                        </button>
+
+                        <button type="button" class="shortcut-card admin-only-nav" data-go-view="workout">
+                            <span class="shortcut-emoji" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11"/><rect x="3" y="8.5" width="3.5" height="7" rx="1" fill="currentColor" fill-opacity="0.16"/><rect x="17.5" y="8.5" width="3.5" height="7" rx="1" fill="currentColor" fill-opacity="0.16"/><path d="M6.5 12h11"/></svg>
+                            </span>
+                            <div>
+                                <strong>Workout Tracker</strong>
+                                <p>Run your live training timer, configure weekly workout days, and avoid Agenda overlaps.</p>
+                            </div>
+                        </button>
+
+                        <button type="button" class="shortcut-card admin-only-nav" data-go-view="meals">
+                            <span class="shortcut-emoji" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v7a2.5 2.5 0 0 0 5 0V3M7.5 3v18"/><path d="M16 3v18M16 3c2.5 0 4 2.2 4 5.5S18.5 13 16 13"/></svg>
+                            </span>
+                            <div>
+                                <strong>Meals, Breaks &amp; Naps</strong>
+                                <p>Protect your 3 daily mandatory meals, recharge breaks, and nap laps against schedule overlaps.</p>
                             </div>
                         </button>
 
@@ -849,6 +901,8 @@
                             </div>
                         </div>
                         <div class="view-header-actions">
+                            <button type="button" class="btn-secondary-pill icon-only-mobile admin-only-nav" data-go-view="meals"
+                                title="Schedule Naps (Breaks)" aria-label="Schedule Naps (Breaks)"><span class="btn-icon-glyph" aria-hidden="true">💤</span><span class="btn-responsive-text">Schedule Naps (Breaks)</span></button>
                             <button type="button" class="btn-secondary-pill icon-only-mobile" id="btnSleepOpenSettings"
                                 title="Configure sleep rules and morning reminder" aria-label="Configure sleep rules and morning reminder"><span class="btn-icon-glyph" aria-hidden="true">⚙️</span><span class="btn-responsive-text">Sleep Rules &amp; Alert</span></button>
                             <button type="button" class="btn-secondary-pill icon-only-mobile" data-go-view="resumen" data-go-resumen-tab="sleep"
@@ -1216,6 +1270,253 @@
                             <p class="muted-text">Loading workout history...</p>
                         </div>
                     </article>
+                </div>
+            </section>
+
+            <!-- ==========================================
+                 VIEW 3C: MEALS, BREAKS & NAPS (#view-meals)
+            ========================================== -->
+            <section class="app-view" id="view-meals" data-title="Meals, Breaks &amp; Naps">
+                <div class="view-shell">
+                    <div class="view-header-card">
+                        <div class="view-header-main">
+                            <span class="view-header-icon" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v7a2.5 2.5 0 0 0 5 0V3M7.5 3v18"/><path d="M16 3v18M16 3c2.5 0 4 2.2 4 5.5S18.5 13 16 13"/></svg>
+                            </span>
+                            <div>
+                                <h2>Meals, Breaks &amp; Naps</h2>
+                                <p class="view-header-subtitle">Keep your 3 mandatory daily meals protected, schedule recharge breaks or naps (which count as breaks), and block overlaps across Agenda and Workout.</p>
+                            </div>
+                        </div>
+                        <div class="view-header-actions">
+                            <button type="button" class="btn-secondary-pill icon-only-mobile" data-go-view="agenda"
+                                title="Open Weekly Agenda" aria-label="Open Weekly Agenda"><span class="btn-icon-glyph" aria-hidden="true">🗓️</span><span class="btn-responsive-text">View Agenda</span></button>
+                            <button type="button" class="btn-secondary-pill icon-only-mobile" id="btnMealsRefresh"
+                                title="Reload meals and breaks" aria-label="Reload meals and breaks"><span class="btn-icon-glyph" aria-hidden="true">🔄</span><span class="btn-responsive-text">Refresh</span></button>
+                        </div>
+                    </div>
+
+                    <div id="mealsGlobalStatusBanner" class="inline-status-banner" hidden aria-live="polite"></div>
+
+                    <div class="meals-top-grid">
+                        <!-- 1. TARJETA HOY: 3 COMIDAS OBLIGATORIAS + BREAKS Y SIESTAS -->
+                        <article class="card meals-today-card" id="mealsTodayCard">
+                            <div class="workout-card-head">
+                                <div>
+                                    <h3>Today — 3 Mandatory Meals &amp; Breaks</h3>
+                                    <span class="muted-text" id="mealsTodayDateBadge" data-no-i18n="true">--</span>
+                                </div>
+                                <button type="button" class="btn-primary btn-small" id="btnAddMealBreakToday">+ Add Break or Nap Today</button>
+                            </div>
+
+                            <div class="meals-kpi-strip">
+                                <span class="sleep-kpi-pill is-mandatory" id="mealsMandatoryProgressBadge">Meals today: 0/3 (Mandatory)</span>
+                                <span class="sleep-kpi-pill" id="mealsBreaksSummaryBadge">Breaks / Naps today: 0 (0 min)</span>
+                            </div>
+
+                            <div class="meals-subsection">
+                                <h4 class="meals-subsection-title">🍽️ 3 Daily Mandatory Meals</h4>
+                                <div id="mealsMandatoryTodayList" class="meals-today-list">
+                                    <p class="muted-text">Loading today's mandatory meals...</p>
+                                </div>
+                            </div>
+
+                            <div class="meals-subsection">
+                                <h4 class="meals-subsection-title">☕ Breaks &amp; Scheduled Naps (Count as Break)</h4>
+                                <div id="mealsBreaksTodayList" class="meals-today-list">
+                                    <p class="muted-text">Loading today's breaks and naps...</p>
+                                </div>
+                            </div>
+
+                            <!-- Control rápido de Posponer comida/break/siesta -->
+                            <div class="workout-postpone-box" id="mealBreakPostponeControls" hidden>
+                                <div class="workout-postpone-head">
+                                    <strong id="mealBreakPostponeTitle">⏳ Postpone Meal / Break</strong>
+                                    <button type="button" class="modal-close-btn" id="btnMealBreakPostponeClose" aria-label="Close postpone controls">✕</button>
+                                </div>
+                                <div class="workout-postpone-presets">
+                                    <button type="button" class="workout-preset-btn" data-meal-postpone="15">+15 min</button>
+                                    <button type="button" class="workout-preset-btn" data-meal-postpone="30">+30 min</button>
+                                    <button type="button" class="workout-preset-btn" data-meal-postpone="60">+1 hour</button>
+                                    <button type="button" class="workout-preset-btn" data-meal-postpone="120">+2 hours</button>
+                                </div>
+                                <div class="workout-postpone-custom-row">
+                                    <input type="number" id="mealBreakPostponeCustomVal" class="select-compact" min="1" max="720" value="20" aria-label="Custom postpone amount">
+                                    <select id="mealBreakPostponeCustomUnit" class="select-input select-compact" aria-label="Custom postpone unit">
+                                        <option value="minutes" selected>minutes</option>
+                                        <option value="hours">hours</option>
+                                    </select>
+                                    <button type="button" class="btn-primary btn-small" id="btnMealBreakPostponeApply">Apply</button>
+                                </div>
+                            </div>
+
+                            <!-- Formulario inline para agregar Break/Siesta hoy o ajustar hora/nota -->
+                            <form id="mealBreakTodayForm" class="workout-today-form" autocomplete="off" hidden>
+                                <input type="hidden" id="mealBreakTodayEditId">
+                                <input type="hidden" id="mealBreakTodaySlotClave">
+                                <div class="form-row-2">
+                                    <div class="form-group" id="mealBreakTodayTipoGroup">
+                                        <label for="mealBreakTodayTipoInput">Block Type:</label>
+                                        <select id="mealBreakTodayTipoInput">
+                                            <option value="break">☕ Break / Recharge (e.g. YouTube, Snack)</option>
+                                            <option value="nap">💤 Nap (Counts as Break)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="mealBreakTodayTitleInput">Title:</label>
+                                        <input type="text" id="mealBreakTodayTitleInput" maxlength="120" required
+                                            placeholder="e.g. Watch YouTube / Recharge / Afternoon Nap">
+                                    </div>
+                                </div>
+                                <div class="form-row-2">
+                                    <div class="form-group">
+                                        <label for="mealBreakTodayTimeInput">Start Time:</label>
+                                        <input type="time" id="mealBreakTodayTimeInput" class="hour-picker" required>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="mealBreakTodayDurationInput">Duration (min):</label>
+                                        <input type="number" id="mealBreakTodayDurationInput" min="5" max="180" value="20" required>
+                                    </div>
+                                </div>
+                                <div class="form-group">
+                                    <label for="mealBreakTodayNotesInput">Notes (optional):</label>
+                                    <input type="text" id="mealBreakTodayNotesInput" maxlength="250"
+                                        placeholder="e.g. Rest away from screen or watch 1 episode">
+                                </div>
+                                <div class="workout-form-actions">
+                                    <button type="submit" class="btn-submit" id="btnSaveMealBreakTodayForm">Save Block Today</button>
+                                    <button type="button" class="btn-cancel" id="btnCancelMealBreakTodayForm">Cancel</button>
+                                </div>
+                            </form>
+                        </article>
+
+                        <!-- 2. TARJETA CONFIGURACIÓN DE HORARIOS -->
+                        <article class="card meals-schedule-card" id="mealsScheduleCard">
+                            <div class="workout-card-head">
+                                <div>
+                                    <h3>Schedule Configuration</h3>
+                                    <span class="muted-text" id="mealsScheduleCountBadge">3 mandatory meals · 0 breaks</span>
+                                </div>
+                            </div>
+
+                            <div class="workout-reminder-toggles">
+                                <label class="switch-row workout-switch-row" for="chkMealRemindersPaused">
+                                    <input type="checkbox" id="chkMealRemindersPaused">
+                                    <span>🔕 Pause meal &amp; break reminders</span>
+                                </label>
+                                <label class="switch-row workout-switch-row" for="chkMealRemindersEnabled">
+                                    <input type="checkbox" id="chkMealRemindersEnabled">
+                                    <span>🔔 Enable meal &amp; break reminders</span>
+                                </label>
+                            </div>
+
+                            <div class="meals-sleep-isolation-note" id="mealsSleepIsolationNote">
+                                💤 Naps scheduled here count strictly as break time and never modify your Night Sleep or Desvelo Tracker.
+                            </div>
+
+                            <form id="mandatoryMealsScheduleForm" class="mandatory-meals-form" autocomplete="off">
+                                <div class="meals-subsection-head">
+                                    <h4>🍽️ 3 Daily Mandatory Meals (Cannot Be Deleted)</h4>
+                                </div>
+                                <div class="mandatory-meals-edit-grid">
+                                    <div class="mandatory-meal-row" data-meal-slot="breakfast">
+                                        <div class="mandatory-meal-row-label">
+                                            <strong>1. Breakfast</strong>
+                                            <span class="meal-mandatory-badge">Mandatory</span>
+                                        </div>
+                                        <div class="mandatory-meal-inputs">
+                                            <input type="text" id="mealSlotTitleBreakfast" maxlength="120" value="Desayuno" aria-label="Breakfast title" required>
+                                            <input type="time" id="mealSlotHoraBreakfast" class="hour-picker" value="08:30" aria-label="Breakfast start time" required>
+                                            <input type="number" id="mealSlotDurBreakfast" min="15" max="180" value="40" aria-label="Breakfast duration minutes" required>
+                                        </div>
+                                    </div>
+                                    <div class="mandatory-meal-row" data-meal-slot="lunch">
+                                        <div class="mandatory-meal-row-label">
+                                            <strong>2. Lunch</strong>
+                                            <span class="meal-mandatory-badge">Mandatory</span>
+                                        </div>
+                                        <div class="mandatory-meal-inputs">
+                                            <input type="text" id="mealSlotTitleLunch" maxlength="120" value="Comida" aria-label="Lunch title" required>
+                                            <input type="time" id="mealSlotHoraLunch" class="hour-picker" value="14:00" aria-label="Lunch start time" required>
+                                            <input type="number" id="mealSlotDurLunch" min="15" max="180" value="50" aria-label="Lunch duration minutes" required>
+                                        </div>
+                                    </div>
+                                    <div class="mandatory-meal-row" data-meal-slot="dinner">
+                                        <div class="mandatory-meal-row-label">
+                                            <strong>3. Dinner</strong>
+                                            <span class="meal-mandatory-badge">Mandatory</span>
+                                        </div>
+                                        <div class="mandatory-meal-inputs">
+                                            <input type="text" id="mealSlotTitleDinner" maxlength="120" value="Cena" aria-label="Dinner title" required>
+                                            <input type="time" id="mealSlotHoraDinner" class="hour-picker" value="20:30" aria-label="Dinner start time" required>
+                                            <input type="number" id="mealSlotDurDinner" min="15" max="180" value="40" aria-label="Dinner duration minutes" required>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="workout-form-actions">
+                                    <button type="submit" class="btn-submit" id="btnSaveMandatoryMeals">Save 3 Mandatory Meals</button>
+                                </div>
+                            </form>
+
+                            <div class="meals-breaks-schedule-block">
+                                <div class="meals-subsection-head">
+                                    <h4>☕ Variable Breaks &amp; Nap Schedule</h4>
+                                    <button type="button" class="btn-primary btn-small" id="btnOpenBreakNapSlotForm">+ Add Break / Nap</button>
+                                </div>
+
+                                <form id="breakNapScheduleForm" class="workout-slot-form" autocomplete="off" hidden>
+                                    <input type="hidden" id="breakNapSlotIdInput">
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="breakNapSlotTipoInput">Type:</label>
+                                            <select id="breakNapSlotTipoInput">
+                                                <option value="break">☕ Break / Recharge (e.g. YouTube)</option>
+                                                <option value="nap">💤 Nap (Counts as Break)</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="breakNapSlotTitleInput">Name:</label>
+                                            <input type="text" id="breakNapSlotTitleInput" maxlength="120" required
+                                                placeholder="e.g. Watch YouTube / Power Nap">
+                                        </div>
+                                    </div>
+
+                                    <div class="form-group">
+                                        <label>Days of the Week:</label>
+                                        <div class="workout-day-pills" id="breakNapSlotDaysPills" role="group" aria-label="Break and nap days of the week">
+                                            <button type="button" class="workout-day-pill" data-day="1">Mon</button>
+                                            <button type="button" class="workout-day-pill" data-day="2">Tue</button>
+                                            <button type="button" class="workout-day-pill" data-day="3">Wed</button>
+                                            <button type="button" class="workout-day-pill" data-day="4">Thu</button>
+                                            <button type="button" class="workout-day-pill" data-day="5">Fri</button>
+                                            <button type="button" class="workout-day-pill" data-day="6">Sat</button>
+                                            <button type="button" class="workout-day-pill" data-day="0">Sun</button>
+                                        </div>
+                                    </div>
+
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="breakNapSlotHoraInput">Start Time:</label>
+                                            <input type="time" id="breakNapSlotHoraInput" class="hour-picker" value="16:00" required>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="breakNapSlotDuracionInput">Duration (min):</label>
+                                            <input type="number" id="breakNapSlotDuracionInput" min="5" max="180" value="20" required>
+                                        </div>
+                                    </div>
+
+                                    <div class="workout-form-actions">
+                                        <button type="submit" class="btn-submit" id="btnSaveBreakNapSlot">Save Break / Nap Schedule</button>
+                                        <button type="button" class="btn-cancel" id="btnCancelBreakNapSlot">Cancel</button>
+                                    </div>
+                                </form>
+
+                                <div id="breakNapScheduleList" class="workout-schedule-list">
+                                    <p class="muted-text">No recurring breaks or naps configured yet.</p>
+                                </div>
+                            </div>
+                        </article>
+                    </div>
                 </div>
             </section>
 
@@ -3106,6 +3407,23 @@
                                     <button type="button" class="agenda-chip-btn" id="btnSettingsGoWorkoutSchedule">🏋️ Configure Workout Schedule</button>
                                 </div>
                             </div>
+
+                            <div class="reminder-rule-block" id="settingsMealsRulesBlock">
+                                <div class="rule-row-split">
+                                    <label class="switch-row">
+                                        <input type="checkbox" id="setMealRemindersEnabled">
+                                        <span data-i18n-html="rem_meals_title"><strong>🍽️ Meals, Breaks &amp; Naps</strong> — Daily meal &amp; recharge alerts</span>
+                                    </label>
+                                </div>
+                                <label class="switch-row switch-sub-row">
+                                    <input type="checkbox" id="setMealRemindersPaused">
+                                    <span>🔕 Pause meal &amp; break reminders temporarily</span>
+                                </label>
+                                <p class="form-hint">Reminds you for your 3 daily mandatory meals, optional breaks, and scheduled naps (counted as breaks, separate from night sleep).</p>
+                                <div class="workout-settings-rule-actions">
+                                    <button type="button" class="agenda-chip-btn" id="btnSettingsGoMealsSchedule">🍽️ Configure Meals &amp; Breaks</button>
+                                </div>
+                            </div>
                         </section>
 
                         <!-- Card B2: Smart Commute Notifications (Google Maps / GPS) -->
@@ -4508,6 +4826,45 @@
                 <button type="button" class="btn-secondary workout-conflict-btn" id="btnWorkoutConflictKeepAgenda">📅 Do Scheduled Agenda Activity</button>
                 <button type="button" class="btn-submit workout-conflict-btn" id="btnWorkoutConflictShiftBlock">⏩ Shift Activities in This Block</button>
                 <button type="button" class="btn-cancel workout-conflict-btn" id="btnWorkoutConflictCancel">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Meal / Break / Nap vs Agenda Schedule Conflict Resolution -->
+    <div class="modal-overlay" id="mealBreakConflictModal" hidden aria-modal="true" role="dialog"
+        aria-labelledby="mealBreakConflictModalTitle">
+        <div class="modal-card modal-card-wide workout-conflict-modal-card">
+            <div class="modal-header">
+                <div>
+                    <h3 id="mealBreakConflictModalTitle">⚠️ Meal / Break Conflict with Agenda</h3>
+                    <p class="muted-text workout-conflict-subtitle" id="mealBreakConflictModalSubtitle">
+                        The selected meal, break, or nap time overlaps with scheduled activities in your Weekly Agenda.
+                    </p>
+                </div>
+                <button type="button" class="modal-close-btn" id="btnCloseMealBreakConflictModal" aria-label="Close">✕</button>
+            </div>
+
+            <div class="workout-conflict-target-summary" id="mealBreakConflictTargetSummary" data-no-i18n="true"></div>
+
+            <div class="workout-conflict-items-section">
+                <strong class="workout-conflict-section-label">Conflicting Agenda Activities:</strong>
+                <div id="mealBreakConflictItemsList" class="workout-conflict-items-list"></div>
+            </div>
+
+            <div class="workout-conflict-suggestions-box" id="mealBreakConflictSuggestionsBox" hidden>
+                <strong class="workout-conflict-section-label">Or pick a free time slot today:</strong>
+                <div id="mealBreakConflictSuggestionsList" class="workout-conflict-suggestions"></div>
+            </div>
+
+            <label class="switch-row workout-conflict-skip-row" id="mealBreakConflictSkipRow" for="chkConflictSkipBreakToday">
+                <input type="checkbox" id="chkConflictSkipBreakToday">
+                <span>Also mark today's break/nap as Skipped</span>
+            </label>
+
+            <div class="workout-conflict-actions">
+                <button type="button" class="btn-secondary workout-conflict-btn" id="btnMealBreakConflictKeepAgenda">📅 Keep Scheduled Agenda</button>
+                <button type="button" class="btn-submit workout-conflict-btn" id="btnMealBreakConflictShiftBlock">⏩ Shift Activities in This Block</button>
+                <button type="button" class="btn-cancel workout-conflict-btn" id="btnMealBreakConflictCancel">Cancel</button>
             </div>
         </div>
     </div>

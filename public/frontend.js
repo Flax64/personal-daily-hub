@@ -1713,7 +1713,7 @@ function updateYouTubePlatformUI() {
 // ==========================================
 // MAIN NAVIGATION & FIXED SIDEBAR
 // ==========================================
-const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
+const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'meals', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
 let currentUser = null;
 let sundayWatcherInterval = null;
 let reminderPollInterval = null;
@@ -2031,6 +2031,8 @@ function showView(viewName, updateHash = true, options = {}) {
         if (typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
     } else if (targetView === 'workout') {
         if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista();
+    } else if (targetView === 'meals') {
+        if (typeof cargarMealsVista === 'function') cargarMealsVista();
     } else if (targetView === 'journal') {
         updateE2eeKeyStatusUI();
         if (typeof cargarEstadoDiarioJournal === 'function') cargarEstadoDiarioJournal({ silent: true });
@@ -2160,6 +2162,11 @@ function openReminderTarget(reminder = {}) {
 
     if (targetView === 'workout') {
         showView('workout', true, { preserveTarget: true });
+        return;
+    }
+
+    if (targetView === 'meals') {
+        showView('meals', true, { preserveTarget: true });
         return;
     }
 
@@ -2510,6 +2517,136 @@ function cargarInicioResumen() {
             if (isAbortError(err) || !homeSummaryTracker.isCurrent(reqToken.seq)) return;
             agendaBox.innerHTML = `<p class="muted-text">${tUi('Agenda unavailable or missing table in DB.', 'Agenda no disponible o tabla faltante en BD.')}</p>`;
         });
+
+    const workoutBox = document.getElementById('homeWorkoutSummary');
+    const mealsBox = document.getElementById('homeMealsSummary');
+    if (currentUser && currentUser.rol === 'admin') {
+        if (workoutBox) {
+            workoutBox.replaceChildren(createLoadingBanner(tUi('Loading...', 'Cargando...'), 'sm'));
+            fetch(`/api/get-workout?begin=${hoyStr}&end=${hoyStr}`, fetchOpts)
+                .then(res => (res.ok ? res.json() : Promise.reject(new Error('Failed to fetch workout'))))
+                .then(sessions => {
+                    if (!homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    workoutBox.replaceChildren();
+                    const list = Array.isArray(sessions) ? sessions : [];
+                    if (!list.length) {
+                        const p = document.createElement('p');
+                        p.className = 'muted-text';
+                        p.textContent = tUi('No workout scheduled today.', 'Sin entrenamiento programado hoy.');
+                        workoutBox.appendChild(p);
+                        return;
+                    }
+                    const preferred = list.find(s => s.estado === 'en_progreso' || s.estado === 'pausado')
+                        || list.find(s => s.estado === 'programado')
+                        || list[0];
+                    const wrap = document.createElement('div');
+                    wrap.className = 'home-workout-meta';
+
+                    const topRow = document.createElement('div');
+                    topRow.style.display = 'flex';
+                    topRow.style.justifyContent = 'space-between';
+                    topRow.style.alignItems = 'center';
+                    topRow.style.gap = '8px';
+                    topRow.style.flexWrap = 'wrap';
+
+                    const titleStrong = document.createElement('strong');
+                    protectUserNode(titleStrong);
+                    titleStrong.textContent = preferred.titulo || tUi('Workout', 'Entrenamiento');
+
+                    const estado = String(preferred.estado || 'programado').toLowerCase();
+                    const badge = document.createElement('span');
+                    badge.className = `workout-status-badge is-${estado}`;
+                    badge.textContent = typeof getWorkoutStatusBadgeLabel === 'function'
+                        ? getWorkoutStatusBadgeLabel(estado)
+                        : estado;
+
+                    topRow.append(titleStrong, badge);
+
+                    const timeP = document.createElement('p');
+                    timeP.className = 'muted-text';
+                    timeP.style.margin = '0';
+                    const startClock = String(preferred.hora || preferred.hora_programada || '').slice(0, 5);
+                    const endClock = preferred.endHora || startClock;
+                    const durMin = Number(preferred.duracion_programada_min) || 60;
+                    timeP.textContent = `${startClock} – ${endClock} · ${durMin} min`;
+
+                    wrap.append(topRow, timeP);
+                    if (list.length > 1) {
+                        const extraP = document.createElement('p');
+                        extraP.className = 'muted-text';
+                        extraP.style.margin = '0';
+                        extraP.textContent = tUi(`${list.length} sessions today`, `${list.length} sesiones hoy`);
+                        wrap.appendChild(extraP);
+                    }
+                    workoutBox.appendChild(wrap);
+                })
+                .catch(err => {
+                    if (isAbortError(err) || !homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    workoutBox.replaceChildren();
+                    const p = document.createElement('p');
+                    p.className = 'muted-text';
+                    p.textContent = tUi("Could not load today's workout.", 'No se pudo cargar el entrenamiento de hoy.');
+                    workoutBox.appendChild(p);
+                });
+        }
+
+        if (mealsBox) {
+            mealsBox.replaceChildren(createLoadingBanner(tUi('Loading...', 'Cargando...'), 'sm'));
+            fetch(`/api/get-meals-breaks?begin=${hoyStr}&end=${hoyStr}`, fetchOpts)
+                .then(res => (res.ok ? res.json() : Promise.reject(new Error('Failed to fetch meals & breaks'))))
+                .then(data => {
+                    if (!homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    mealsBox.replaceChildren();
+                    const items = Array.isArray(data?.items) ? data.items : [];
+                    const summary = data?.summary || { mealsCompleted: 0, mealsTotal: 3, breaksCount: 0, totalBreakMinutes: 0 };
+
+                    const wrap = document.createElement('div');
+                    wrap.className = 'home-meals-meta';
+
+                    const progressP = document.createElement('p');
+                    progressP.style.margin = '0';
+                    const strongMeals = document.createElement('strong');
+                    strongMeals.textContent = tUi(
+                        `${summary.mealsCompleted || 0}/${summary.mealsTotal || 3} mandatory meals`,
+                        `${summary.mealsCompleted || 0}/${summary.mealsTotal || 3} comidas obligatorias`
+                    );
+                    progressP.append(strongMeals);
+                    wrap.appendChild(progressP);
+
+                    const breaksP = document.createElement('p');
+                    breaksP.className = 'muted-text';
+                    breaksP.style.margin = '0';
+                    breaksP.textContent = tUi(
+                        `Breaks / Naps today: ${summary.breaksCount || 0} (${summary.totalBreakMinutes || 0} min)`,
+                        `Breaks / Siestas hoy: ${summary.breaksCount || 0} (${summary.totalBreakMinutes || 0} min)`
+                    );
+                    wrap.appendChild(breaksP);
+
+                    const nextPending = items.find(i => i && i.estado !== 'completado' && i.estado !== 'omitido' && !i.paused);
+                    if (nextPending) {
+                        const nextP = document.createElement('p');
+                        nextP.className = 'muted-text';
+                        nextP.style.margin = '0';
+                        protectUserNode(nextP);
+                        const icon = nextPending.tipo === 'meal' ? '🍽️' : (nextPending.tipo === 'nap' ? '💤' : '☕');
+                        nextP.textContent = tUi(
+                            `Next: ${icon} ${nextPending.titulo} (${nextPending.hora}–${nextPending.endHora || nextPending.hora})`,
+                            `Siguiente: ${icon} ${nextPending.titulo} (${nextPending.hora}–${nextPending.endHora || nextPending.hora})`
+                        );
+                        wrap.appendChild(nextP);
+                    }
+                    mealsBox.appendChild(wrap);
+                })
+                .catch(err => {
+                    if (isAbortError(err) || !homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    mealsBox.replaceChildren();
+                    const p = document.createElement('p');
+                    p.className = 'muted-text';
+                    p.textContent = tUi("Could not load today's meals & breaks.", 'No se pudieron cargar comidas y breaks de hoy.');
+                    mealsBox.appendChild(p);
+                });
+        }
+    }
 }
 
 // ==========================================
@@ -17850,6 +17987,7 @@ function renderReminderTray(data) {
         agenda: tUi('Open Agenda', 'Abrir Agenda'),
         horario: tUi('Open Schedule', 'Abrir Horario'),
         workout: tUi('Open Workout', 'Abrir Entrenamiento'),
+        meals: tUi('Open Meals & Breaks', 'Abrir Comidas y Breaks'),
         journal: tUi('Open Journal', 'Abrir Diario'),
         english: tUi('Open English', 'Abrir Idiomas')
     };
@@ -17932,6 +18070,27 @@ function renderReminderTray(data) {
                 ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
                 actions.appendChild(ackBtn);
             }
+        } else if (reminder.type === 'meals') {
+            const doneBtn = document.createElement('button');
+            doneBtn.type = 'button';
+            doneBtn.className = 'reminder-btn done';
+            doneBtn.textContent = tUi('✅ Complete', '✅ Listo');
+            doneBtn.addEventListener('click', () => runMealBreakTrayAction(reminder, 'complete_meal', 0, doneBtn, card));
+            actions.appendChild(doneBtn);
+
+            const snzBtn = document.createElement('button');
+            snzBtn.type = 'button';
+            snzBtn.className = 'reminder-btn';
+            snzBtn.textContent = tUi('Snooze 15m', 'Posponer 15m');
+            snzBtn.addEventListener('click', () => runMealBreakTrayAction(reminder, 'snooze', 15, snzBtn, card));
+            actions.appendChild(snzBtn);
+
+            const ackBtn = document.createElement('button');
+            ackBtn.type = 'button';
+            ackBtn.className = 'reminder-btn';
+            ackBtn.textContent = '✓ OK';
+            ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
+            actions.appendChild(ackBtn);
         } else {
         if (reminder.canComplete && reminder.refId) {
             const doneBtn = document.createElement('button');
@@ -18073,6 +18232,64 @@ function runWorkoutTrayAction(reminder, action, minutes = 0, triggerBtn = null, 
                         url: `/api/workout/${encodeURIComponent(targetId)}/postpone`,
                         method: 'POST',
                         body: { offsetMinutes: Number(err.payload.offsetMinutes || minutes || 15) },
+                        conflictData: err.payload
+                    });
+                }
+                showToast('info', tServer(err.payload.message || err.message));
+                return;
+            }
+            showToast('err', `${tUi('Error updating reminder', 'Error al actualizar recordatorio')}: ${tServer(err.message)}`);
+        }
+    }, { loadingText: '...' });
+}
+
+function runMealBreakTrayAction(reminder, action, minutes = 0, triggerBtn = null, cardEl = null) {
+    runWithButtonLock(triggerBtn, async () => {
+        try {
+            const resData = await submitMutationRequest({
+                url: '/api/reminders/snooze',
+                method: 'POST',
+                scopeKey: `reminder-meals-${action}:${reminder.key}`,
+                signature: `${action}:${minutes}:${Date.now()}`,
+                buildBody: () => ({
+                    key: reminder.key,
+                    action,
+                    minutes,
+                    type: 'meals',
+                    refId: reminder.refId || null,
+                    mealTargetId: reminder.mealTargetId || null,
+                    title: reminder.title,
+                    message: reminder.message || ''
+                }),
+                parseJson: true
+            });
+            if (cardEl && cardEl.parentElement) {
+                cardEl.remove();
+            }
+            const tray = document.getElementById('reminderTray');
+            if (tray && tray.children.length === 0) {
+                tray.hidden = true;
+            }
+            showToast('ok', tServer(resData?.message || 'Meal/break updated.'));
+            if (typeof cargarMealsVista === 'function') {
+                cargarMealsVista({ silent: true });
+            }
+            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                cargarInicioResumen();
+            }
+            cargarRecordatoriosActivos();
+        } catch (err) {
+            if (err && err.status === 409 && err.payload?.code === 'MEAL_BREAK_AGENDA_CONFLICT') {
+                const targetId = err.payload.mealTargetId || reminder.mealTargetId || reminder.refId || 'day';
+                if (typeof showView === 'function') {
+                    showView('meals', true);
+                }
+                if (typeof openMealBreakConflictModal === 'function') {
+                    openMealBreakConflictModal({
+                        url: `/api/meals-breaks/${encodeURIComponent(targetId)}/postpone`,
+                        method: 'POST',
+                        body: { offsetMinutes: Number(err.payload.offsetMinutes || minutes || 15) },
+                        itemTipo: reminder.mealKind || 'meal',
                         conflictData: err.payload
                     });
                 }
@@ -18390,6 +18607,14 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (setWkEn) setWkEn.checked = settings.workoutRemindersEnabled === true;
     const setWkPause = document.getElementById('setWorkoutRemindersPaused');
     if (setWkPause) setWkPause.checked = settings.workoutRemindersPaused === true;
+
+    if (typeof renderMealsScheduleCardUI === 'function') {
+        renderMealsScheduleCardUI();
+    }
+    const setMealsEn = document.getElementById('setMealRemindersEnabled');
+    if (setMealsEn) setMealsEn.checked = settings.mealRemindersEnabled === true;
+    const setMealsPause = document.getElementById('setMealRemindersPaused');
+    if (setMealsPause) setMealsPause.checked = settings.mealRemindersPaused === true;
 
     if (syncAgendaDefaults) {
         if (settings.defaultAgendaCategory) {
@@ -18761,6 +18986,8 @@ function populateSettingsForm(settings = {}) {
 
     setCheck('setWorkoutRemindersEnabled', settings.workoutRemindersEnabled === true);
     setCheck('setWorkoutRemindersPaused', settings.workoutRemindersPaused === true);
+    setCheck('setMealRemindersEnabled', settings.mealRemindersEnabled === true);
+    setCheck('setMealRemindersPaused', settings.mealRemindersPaused === true);
 
     setVal('setDefaultCat', settings.defaultAgendaCategory || 'all');
     setVal('setDefaultLayout', settings.defaultAgendaLayout || 'auto');
@@ -18904,6 +19131,8 @@ function collectSettingsFormPayload() {
 
         workoutRemindersEnabled: Boolean(document.getElementById('setWorkoutRemindersEnabled')?.checked),
         workoutRemindersPaused: Boolean(document.getElementById('setWorkoutRemindersPaused')?.checked),
+        mealRemindersEnabled: Boolean(document.getElementById('setMealRemindersEnabled')?.checked),
+        mealRemindersPaused: Boolean(document.getElementById('setMealRemindersPaused')?.checked),
 
         preferredStudyLanguage: document.getElementById('setPreferredStudyLang')?.value || 'en_ko',
         geminiMode: resolvedGeminiMode,
@@ -19116,6 +19345,19 @@ function initSettingsHandlers() {
                 showView('workout', true);
             }
             const cardEl = document.getElementById('workoutScheduleCard');
+            if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+                setTimeout(() => cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+            }
+        });
+    }
+
+    const btnGoMealsSchedule = document.getElementById('btnSettingsGoMealsSchedule');
+    if (btnGoMealsSchedule) {
+        btnGoMealsSchedule.addEventListener('click', () => {
+            if (typeof showView === 'function') {
+                showView('meals', true);
+            }
+            const cardEl = document.getElementById('mealsScheduleCard');
             if (cardEl && typeof cardEl.scrollIntoView === 'function') {
                 setTimeout(() => cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
             }
@@ -24303,6 +24545,9 @@ function refreshDynamicLanguageViews(forcedLang = '') {
     if (typeof renderWorkoutScheduleCardUI === 'function') {
         renderWorkoutScheduleCardUI();
     }
+    if (typeof renderMealsScheduleCardUI === 'function') {
+        renderMealsScheduleCardUI();
+    }
 
     if (activeViewEl) {
         const vid = activeViewEl.id;
@@ -24311,6 +24556,7 @@ function refreshDynamicLanguageViews(forcedLang = '') {
         else if (vid === 'view-crisis' && typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
         else if (vid === 'view-sueno' && typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
         else if (vid === 'view-workout' && typeof renderWorkoutAllSections === 'function') renderWorkoutAllSections();
+        else if (vid === 'view-meals' && typeof renderMealsAllSections === 'function') renderMealsAllSections();
         else if (vid === 'view-journal' && typeof renderJournalDailyCoverage === 'function' && lastJournalDailyStatus) renderJournalDailyCoverage(lastJournalDailyStatus);
         else if (vid === 'view-english') {
             if (typeof renderMusicCatalog === 'function') renderMusicCatalog();
@@ -24655,7 +24901,7 @@ function applyDeepLinkParamsFromUrl(searchStr = '', hashStr = '') {
 // ==========================================
 // REAL-TIME CROSS-SESSION SYNC (SSE + /api/sync/revisions)
 // ==========================================
-const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout'];
+const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals'];
 const lastAppliedSyncRevisions = {};
 const localSyncWriteTimestamps = {};
 const pendingSyncScopes = new Set();
@@ -24676,6 +24922,7 @@ function inferSyncScopeFromUrl(urlStr = '') {
     if (/\/api\/(english\/music|send-english|language\/lessons)/i.test(clean)) return 'music';
     if (/\/api\/(send-to-pc|journal\/)/i.test(clean)) return 'journal';
     if (/\/api\/(get-workout|workout)/i.test(clean)) return 'workout';
+    if (/\/api\/(get-meals-breaks|meals-breaks)/i.test(clean)) return 'meals';
     return '';
 }
 
@@ -24720,7 +24967,7 @@ function applySyncScopesToActiveView(scopesToApply) {
             .catch(() => { });
     }
 
-    if (activeViewId === 'view-inicio' && (scopeSet.has('mood') || scopeSet.has('sleep') || scopeSet.has('agenda'))) {
+    if (activeViewId === 'view-inicio' && (scopeSet.has('mood') || scopeSet.has('sleep') || scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('settings'))) {
         if (typeof cargarInicioResumen === 'function') cargarInicioResumen();
     } else if (activeViewId === 'view-mood' && scopeSet.has('mood')) {
         if (typeof cargarMoodsHoy === 'function') cargarMoodsHoy();
@@ -24728,6 +24975,8 @@ function applySyncScopesToActiveView(scopesToApply) {
         if (typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
     } else if (activeViewId === 'view-workout' && (scopeSet.has('workout') || scopeSet.has('settings'))) {
         if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
+    } else if (activeViewId === 'view-meals' && (scopeSet.has('meals') || scopeSet.has('settings'))) {
+        if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
     } else if (activeViewId === 'view-crisis' && scopeSet.has('crisis')) {
         if (typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
     } else if (activeViewId === 'view-agenda' && scopeSet.has('agenda')) {
@@ -26362,6 +26611,963 @@ function initWorkoutHandlers() {
     }
 }
 
+// ==========================================
+// MÓDULO DE COMER, BREAKS Y SIESTAS (#view-meals)
+// ==========================================
+const mealsState = {
+    todayDate: '',
+    todayItems: [],
+    todaySummary: null,
+    selectedBreakDays: new Set([1, 2, 3, 4, 5]),
+    postponeTargetItem: null,
+    pendingConflict: null,
+    loading: false
+};
+let mealsHandlersInitialized = false;
+
+function getMealsStatusBadgeLabel(estado) {
+    const clean = String(estado || 'programado').toLowerCase();
+    if (clean === 'en_progreso') return tUi('In Progress', 'En progreso');
+    if (clean === 'completado') return tUi('Completed', 'Completado');
+    if (clean === 'omitido') return tUi('Skipped', 'Omitido');
+    return tUi('Scheduled', 'Programado');
+}
+
+function getDefaultMandatoryMealsClient() {
+    return [
+        { slot: 'breakfast', titulo: 'Desayuno', hora: '08:30', duracionMin: 40 },
+        { slot: 'lunch', titulo: 'Comida', hora: '14:00', duracionMin: 50 },
+        { slot: 'dinner', titulo: 'Cena', hora: '20:30', duracionMin: 40 }
+    ];
+}
+
+function renderMealsTodayCard() {
+    const todayDate = mealsState.todayDate || formatLocalDate(new Date());
+    const dateBadge = document.getElementById('mealsTodayDateBadge');
+    const progBadge = document.getElementById('mealsMandatoryProgressBadge');
+    const brkBadge = document.getElementById('mealsBreaksSummaryBadge');
+    const mealsListEl = document.getElementById('mealsMandatoryTodayList');
+    const breaksListEl = document.getElementById('mealsBreaksTodayList');
+
+    if (dateBadge) dateBadge.textContent = todayDate;
+
+    const items = Array.isArray(mealsState.todayItems) ? mealsState.todayItems : [];
+    const mandatoryItems = items.filter((i) => i && i.tipo === 'meal');
+    const breakAndNapItems = items.filter((i) => i && (i.tipo === 'break' || i.tipo === 'nap'));
+
+    const summary = mealsState.todaySummary || {
+        mealsTotal: Math.max(3, mandatoryItems.length),
+        mealsCompleted: mandatoryItems.filter((m) => m.estado === 'completado').length,
+        breaksCount: breakAndNapItems.filter((b) => b.estado !== 'omitido' && !b.paused).length,
+        totalBreakMinutes: breakAndNapItems
+            .filter((b) => b.estado !== 'omitido' && !b.paused)
+            .reduce((acc, b) => acc + (Number(b.duracion_min) || 0), 0)
+    };
+
+    if (progBadge) {
+        progBadge.textContent = tUi(
+            `Meals today: ${summary.mealsCompleted}/${summary.mealsTotal || 3} (Mandatory)`,
+            `Comidas hoy: ${summary.mealsCompleted}/${summary.mealsTotal || 3} (Obligatorias)`
+        );
+    }
+    if (brkBadge) {
+        brkBadge.textContent = tUi(
+            `Breaks / Naps today: ${summary.breaksCount} (${summary.totalBreakMinutes} min)`,
+            `Breaks / Siestas hoy: ${summary.breaksCount} (${summary.totalBreakMinutes} min)`
+        );
+    }
+
+    const buildCard = (item) => {
+        const card = document.createElement('div');
+        const estado = String(item.estado || 'programado').toLowerCase();
+        card.className = `meal-item-card is-${estado}`;
+
+        const head = document.createElement('div');
+        head.className = 'meal-item-head';
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'meal-item-title-wrap';
+
+        const titleStrong = document.createElement('strong');
+        protectUserNode(titleStrong);
+        titleStrong.textContent = item.titulo || tUi('Meal', 'Comida');
+        titleWrap.appendChild(titleStrong);
+
+        if (item.tipo === 'meal') {
+            const mPill = document.createElement('span');
+            mPill.className = 'meal-mandatory-badge';
+            mPill.textContent = tUi('Mandatory', 'Obligatoria');
+            titleWrap.appendChild(mPill);
+        } else if (item.tipo === 'nap') {
+            const nPill = document.createElement('span');
+            nPill.className = 'meal-nap-break-badge';
+            nPill.textContent = tUi('💤 Nap · Break', '💤 Siesta · Break');
+            titleWrap.appendChild(nPill);
+        } else {
+            const bPill = document.createElement('span');
+            bPill.className = 'meal-break-badge';
+            bPill.textContent = tUi('☕ Break', '☕ Break');
+            titleWrap.appendChild(bPill);
+        }
+
+        const stBadge = document.createElement('span');
+        stBadge.className = `workout-status-badge is-${estado}`;
+        stBadge.textContent = getMealsStatusBadgeLabel(estado);
+
+        head.append(titleWrap, stBadge);
+
+        const meta = document.createElement('div');
+        meta.className = 'meal-item-meta';
+        const startClock = String(item.hora || item.hora_programada || '').slice(0, 5);
+        const endClock = item.endHora || startClock;
+        const durMin = Number(item.duracion_min) || 45;
+        meta.textContent = `${startClock} – ${endClock} · ${durMin} min`;
+
+        card.append(head, meta);
+
+        if (item.notas) {
+            const notesDiv = document.createElement('div');
+            notesDiv.className = 'meal-item-meta';
+            protectUserNode(notesDiv);
+            notesDiv.textContent = item.notas;
+            card.appendChild(notesDiv);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'meal-item-actions';
+
+        if (estado === 'programado') {
+            const btnStart = document.createElement('button');
+            btnStart.type = 'button';
+            btnStart.className = 'btn-secondary btn-small';
+            btnStart.textContent = tUi('▶ Start', '▶ Empezar');
+            btnStart.addEventListener('click', () => submitMealBreakMutation({
+                url: `/api/meals-breaks/${encodeURIComponent(item.id)}/start`,
+                body: { fecha: todayDate, slot_clave: item.slot_clave || undefined },
+                btnEl: btnStart,
+                successMsg: tUi('Block started.', 'Bloque iniciado.')
+            }));
+            actions.appendChild(btnStart);
+        }
+
+        if (estado !== 'completado' && estado !== 'omitido') {
+            const btnDone = document.createElement('button');
+            btnDone.type = 'button';
+            btnDone.className = 'btn-submit btn-small';
+            btnDone.textContent = tUi('✅ Done', '✅ Listo');
+            btnDone.addEventListener('click', () => submitMealBreakMutation({
+                url: `/api/meals-breaks/${encodeURIComponent(item.id)}/complete`,
+                body: { fecha: todayDate, slot_clave: item.slot_clave || undefined },
+                btnEl: btnDone,
+                successMsg: tUi('Marked as completed!', '¡Marcado como completado!')
+            }));
+            actions.appendChild(btnDone);
+
+            const btnPostpone = document.createElement('button');
+            btnPostpone.type = 'button';
+            btnPostpone.className = 'btn-secondary btn-small';
+            btnPostpone.textContent = tUi('⏳ Postpone', '⏳ Posponer');
+            btnPostpone.addEventListener('click', () => openMealBreakPostponeControls(item));
+            actions.appendChild(btnPostpone);
+
+            const btnEdit = document.createElement('button');
+            btnEdit.type = 'button';
+            btnEdit.className = 'btn-secondary btn-small';
+            btnEdit.textContent = tUi('✏️ Adjust time', '✏️ Ajustar hora');
+            btnEdit.addEventListener('click', () => openMealBreakTodayForm({ mode: 'edit', item }));
+            actions.appendChild(btnEdit);
+        }
+
+        // Obligatorio: las 3 comidas diarias NUNCA tienen botón de omitir ni eliminar
+        if (item.tipo !== 'meal') {
+            if (estado !== 'completado' && estado !== 'omitido') {
+                const btnSkip = document.createElement('button');
+                btnSkip.type = 'button';
+                btnSkip.className = 'btn-secondary btn-small';
+                btnSkip.textContent = tUi('⏭ Skip today', '⏭ Omitir hoy');
+                btnSkip.addEventListener('click', () => submitMealBreakMutation({
+                    url: `/api/meals-breaks/${encodeURIComponent(item.id)}/skip`,
+                    body: { fecha: todayDate, slot_clave: item.slot_clave || undefined },
+                    btnEl: btnSkip,
+                    successMsg: tUi('Break/nap skipped for today.', 'Break/siesta omitido por hoy.')
+                }));
+                actions.appendChild(btnSkip);
+            }
+            if (/^\d+$/.test(String(item.id || ''))) {
+                const btnDel = document.createElement('button');
+                btnDel.type = 'button';
+                btnDel.className = 'btn-secondary btn-small btn-danger-outline';
+                btnDel.textContent = tUi('Remove', 'Quitar');
+                btnDel.addEventListener('click', () => submitMealBreakMutation({
+                    url: `/api/meals-breaks/${encodeURIComponent(item.id)}`,
+                    method: 'DELETE',
+                    body: null,
+                    btnEl: btnDel,
+                    successMsg: tUi('Break/nap removed.', 'Break/siesta eliminado.')
+                }));
+                actions.appendChild(btnDel);
+            }
+        }
+
+        if (actions.children.length > 0) {
+            card.appendChild(actions);
+        }
+        return card;
+    };
+
+    if (mealsListEl) {
+        if (mandatoryItems.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No mandatory meals loaded.', 'No se cargaron comidas obligatorias.');
+            mealsListEl.replaceChildren(p);
+        } else {
+            const frag = document.createDocumentFragment();
+            mandatoryItems.forEach((m) => frag.appendChild(buildCard(m)));
+            mealsListEl.replaceChildren(frag);
+        }
+    }
+
+    if (breaksListEl) {
+        if (breakAndNapItems.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi(
+                'No breaks or naps scheduled for today yet. Add one anytime.',
+                'Sin breaks o siestas programados hoy todavía. Puedes agregar uno cuando gustes.'
+            );
+            breaksListEl.replaceChildren(p);
+        } else {
+            const frag = document.createDocumentFragment();
+            breakAndNapItems.forEach((b) => frag.appendChild(buildCard(b)));
+            breaksListEl.replaceChildren(frag);
+        }
+    }
+}
+
+function renderMealsScheduleCardUI() {
+    const chkPaused = document.getElementById('chkMealRemindersPaused');
+    const chkEnabled = document.getElementById('chkMealRemindersEnabled');
+    const countBadge = document.getElementById('mealsScheduleCountBadge');
+    const listEl = document.getElementById('breakNapScheduleList');
+
+    if (chkPaused) chkPaused.checked = Boolean(currentSettings?.mealRemindersPaused);
+    if (chkEnabled) chkEnabled.checked = Boolean(currentSettings?.mealRemindersEnabled);
+
+    const mandatory = Array.isArray(currentSettings?.mandatoryMealsSchedule) && currentSettings.mandatoryMealsSchedule.length === 3
+        ? currentSettings.mandatoryMealsSchedule
+        : getDefaultMandatoryMealsClient();
+    const bySlot = new Map(mandatory.map((m) => [String(m.slot || '').toLowerCase(), m]));
+    const bf = bySlot.get('breakfast') || mandatory[0];
+    const ln = bySlot.get('lunch') || mandatory[1];
+    const dn = bySlot.get('dinner') || mandatory[2];
+
+    const setField = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && document.activeElement !== el) el.value = val;
+    };
+    setField('mealSlotTitleBreakfast', bf.titulo || 'Desayuno');
+    setField('mealSlotHoraBreakfast', bf.hora || '08:30');
+    setField('mealSlotDurBreakfast', String(bf.duracionMin || 40));
+
+    setField('mealSlotTitleLunch', ln.titulo || 'Comida');
+    setField('mealSlotHoraLunch', ln.hora || '14:00');
+    setField('mealSlotDurLunch', String(ln.duracionMin || 50));
+
+    setField('mealSlotTitleDinner', dn.titulo || 'Cena');
+    setField('mealSlotHoraDinner', dn.hora || '20:30');
+    setField('mealSlotDurDinner', String(dn.duracionMin || 40));
+
+    const breaks = Array.isArray(currentSettings?.breakAndNapSchedule) ? currentSettings.breakAndNapSchedule : [];
+    if (countBadge) {
+        countBadge.textContent = tUi(
+            `3 mandatory meals · ${breaks.length} break/nap rule(s)`,
+            `3 comidas obligatorias · ${breaks.length} regla(s) break/siesta`
+        );
+    }
+
+    if (!listEl) return;
+    if (breaks.length === 0) {
+        const emptyP = document.createElement('p');
+        emptyP.className = 'muted-text';
+        emptyP.textContent = tUi('No recurring breaks or naps configured yet.', 'Aún no hay breaks o siestas recurrentes configurados.');
+        listEl.replaceChildren(emptyP);
+        return;
+    }
+
+    const frag = document.createDocumentFragment();
+    breaks.forEach((slot) => {
+        const card = document.createElement('div');
+        card.className = `workout-slot-card${slot.paused ? ' is-paused' : ''}`;
+
+        const info = document.createElement('div');
+        info.className = 'workout-slot-info';
+
+        const titleRow = document.createElement('div');
+        titleRow.className = 'workout-slot-title-row';
+
+        const titleStrong = document.createElement('strong');
+        protectUserNode(titleStrong);
+        titleStrong.textContent = slot.titulo || (slot.tipo === 'nap' ? 'Siesta' : 'Break');
+        titleRow.appendChild(titleStrong);
+
+        const kindPill = document.createElement('span');
+        kindPill.className = slot.tipo === 'nap' ? 'meal-nap-break-badge' : 'meal-break-badge';
+        kindPill.textContent = slot.tipo === 'nap'
+            ? tUi('💤 Nap · Break', '💤 Siesta · Break')
+            : tUi('☕ Break', '☕ Break');
+        titleRow.appendChild(kindPill);
+
+        const statePill = document.createElement('span');
+        statePill.className = `workout-status-badge ${slot.paused ? 'is-pausado' : 'is-completado'}`;
+        statePill.textContent = slot.paused ? tUi('Paused', 'Pausado') : tUi('Active', 'Activo');
+        titleRow.appendChild(statePill);
+
+        const meta = document.createElement('div');
+        meta.className = 'workout-slot-meta';
+        const daysLabel = (Array.isArray(slot.days) ? slot.days : []).map(getWorkoutDayShortLabel).join(', ');
+        const dur = Number(slot.duracionMin) || 20;
+        const rawStart = hhmmToMinutes(slot.hora || '16:00');
+        const startMin = Number.isFinite(rawStart) ? rawStart : (16 * 60);
+        const endHh = String(Math.floor(((startMin + dur) % 1440) / 60)).padStart(2, '0');
+        const endMm = String(((startMin + dur) % 1440) % 60).padStart(2, '0');
+        meta.textContent = `${daysLabel} · ${slot.hora} – ${endHh}:${endMm} (${dur} min)`;
+
+        info.append(titleRow, meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'workout-slot-actions';
+
+        const btnTogglePause = document.createElement('button');
+        btnTogglePause.type = 'button';
+        btnTogglePause.className = 'btn-secondary btn-small';
+        btnTogglePause.textContent = slot.paused ? tUi('🔔 Activate', '🔔 Activar') : tUi('🔕 Pause', '🔕 Pausar');
+        btnTogglePause.addEventListener('click', () => toggleBreakNapSlotPaused(slot.id, btnTogglePause));
+
+        const btnEdit = document.createElement('button');
+        btnEdit.type = 'button';
+        btnEdit.className = 'btn-secondary btn-small';
+        btnEdit.textContent = tUi('Edit', 'Editar');
+        btnEdit.addEventListener('click', () => openBreakNapSlotFormForEdit(slot));
+
+        const btnDelete = document.createElement('button');
+        btnDelete.type = 'button';
+        btnDelete.className = 'btn-secondary btn-small btn-danger-outline';
+        btnDelete.textContent = tUi('Remove', 'Quitar');
+        btnDelete.addEventListener('click', () => deleteBreakNapSlot(slot.id, btnDelete));
+
+        actions.append(btnTogglePause, btnEdit, btnDelete);
+        card.append(info, actions);
+        frag.appendChild(card);
+    });
+    listEl.replaceChildren(frag);
+}
+
+function renderMealsAllSections() {
+    renderMealsTodayCard();
+    renderMealsScheduleCardUI();
+}
+
+async function cargarMealsVista({ silent = false } = {}) {
+    if (!currentUser || currentUser.rol !== 'admin') return;
+    const todayIso = formatLocalDate(new Date());
+    mealsState.todayDate = todayIso;
+
+    if (!silent) {
+        setInlineBanner('mealsGlobalStatusBanner', '', '');
+    }
+
+    try {
+        mealsState.loading = true;
+        const res = await fetch(`/api/get-meals-breaks?begin=${encodeURIComponent(todayIso)}&end=${encodeURIComponent(todayIso)}`, {
+            cache: 'no-store'
+        });
+        if (!res.ok) {
+            throw new Error(await res.text().catch(() => `HTTP ${res.status}`));
+        }
+        const data = await res.json();
+        mealsState.todayItems = Array.isArray(data?.items) ? data.items : [];
+        mealsState.todaySummary = data?.summary || null;
+        renderMealsAllSections();
+    } catch (err) {
+        if (!silent) {
+            const msg = tServer(err?.message || 'Error loading meals and breaks.');
+            setInlineBanner('mealsGlobalStatusBanner', 'err', msg);
+        }
+    } finally {
+        mealsState.loading = false;
+    }
+}
+
+function closeMealBreakConflictModal() {
+    const modal = document.getElementById('mealBreakConflictModal');
+    if (modal) modal.hidden = true;
+    mealsState.pendingConflict = null;
+    syncModalScrollLock();
+}
+
+function renderMealBreakConflictModalBody() {
+    const ctx = mealsState.pendingConflict;
+    if (!ctx) return;
+
+    const summaryEl = document.getElementById('mealBreakConflictTargetSummary');
+    const listEl = document.getElementById('mealBreakConflictItemsList');
+    const sugBox = document.getElementById('mealBreakConflictSuggestionsBox');
+    const sugList = document.getElementById('mealBreakConflictSuggestionsList');
+    const skipRow = document.getElementById('mealBreakConflictSkipRow');
+    const skipChk = document.getElementById('chkConflictSkipBreakToday');
+    const shiftBtn = document.getElementById('btnMealBreakConflictShiftBlock');
+
+    const conflictData = ctx.conflictData || {};
+    const periodLabel = window.DailyHubI18n?.agendaBlockLabel
+        ? window.DailyHubI18n.agendaBlockLabel(conflictData.affectedPeriod || 'tarde')
+        : (conflictData.affectedPeriod || 'tarde');
+
+    if (summaryEl) {
+        const reqHora = String(ctx.body?.hora_programada || ctx.body?.hora || '').slice(0, 5);
+        const reqFecha = ctx.body?.fecha || mealsState.todayDate || formatLocalDate(new Date());
+        summaryEl.textContent = tUi(
+            `Requested block on ${reqFecha}${reqHora ? ` at ${reqHora}` : ''} · Affected block: ${periodLabel}`,
+            `Bloque solicitado el ${reqFecha}${reqHora ? ` a las ${reqHora}` : ''} · Bloque afectado: ${periodLabel}`
+        );
+    }
+
+    if (listEl) {
+        listEl.replaceChildren();
+        const conflicts = Array.isArray(conflictData.conflicts) ? conflictData.conflicts : [];
+        conflicts.forEach((item) => {
+            const row = document.createElement('div');
+            row.className = 'workout-conflict-item';
+
+            const left = document.createElement('div');
+            const titleStrong = document.createElement('strong');
+            protectUserNode(titleStrong);
+            titleStrong.textContent = item.titulo || item.actividad || tUi('Agenda Activity', 'Actividad de Agenda');
+            const catMeta = document.createElement('div');
+            catMeta.className = 'muted-text';
+            catMeta.style.fontSize = '0.82rem';
+            const catTxt = item.categoria === 'universidad'
+                ? tUi('University', 'Universidad')
+                : tUi('Personal', 'Personal');
+            const blkTxt = window.DailyHubI18n?.agendaBlockLabel
+                ? window.DailyHubI18n.agendaBlockLabel(item.bloque || conflictData.affectedPeriod)
+                : (item.bloque || '');
+            catMeta.textContent = `${catTxt} · ${blkTxt}`;
+            left.append(titleStrong, catMeta);
+
+            const timeBadge = document.createElement('span');
+            timeBadge.className = 'workout-status-badge is-programado';
+            timeBadge.textContent = item.endHora ? `${item.hora} – ${item.endHora}` : (item.hora || '--');
+
+            row.append(left, timeBadge);
+            listEl.appendChild(row);
+        });
+    }
+
+    if (sugBox && sugList) {
+        const slots = Array.isArray(conflictData.suggestedSlots) ? conflictData.suggestedSlots : [];
+        if (slots.length > 0) {
+            sugBox.hidden = false;
+            sugList.replaceChildren();
+            slots.forEach((slot) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'suggestion-chip';
+                btn.textContent = `${slot.hora} – ${slot.endHora}`;
+                btn.addEventListener('click', async () => {
+                    const savedCtx = mealsState.pendingConflict;
+                    closeMealBreakConflictModal();
+                    if (!savedCtx) return;
+                    const nextBody = { ...(savedCtx.body || {}), hora_programada: slot.hora };
+                    delete nextBody.offsetMinutes;
+                    delete nextBody.conflictResolution;
+                    await submitMealBreakMutation({
+                        url: savedCtx.url,
+                        method: savedCtx.method || 'POST',
+                        body: nextBody,
+                        itemTipo: savedCtx.itemTipo,
+                        successMsg: tUi(`Scheduled at ${slot.hora}.`, `Programado a las ${slot.hora}.`)
+                    });
+                });
+                sugList.appendChild(btn);
+            });
+        } else {
+            sugBox.hidden = true;
+            sugList.replaceChildren();
+        }
+    }
+
+    const isMeal = ctx.itemTipo === 'meal';
+    if (skipRow) skipRow.hidden = isMeal;
+    if (skipChk) skipChk.checked = false;
+    if (shiftBtn) {
+        const hasMovable = (Array.isArray(conflictData.conflicts) ? conflictData.conflicts : [])
+            .some((c) => c.estado === 'todo' || c.estado === 'in_progress');
+        shiftBtn.disabled = !hasMovable;
+    }
+}
+
+function openMealBreakConflictModal(pendingCtx) {
+    const modal = document.getElementById('mealBreakConflictModal');
+    if (!modal) return;
+    mealsState.pendingConflict = pendingCtx;
+    renderMealBreakConflictModalBody();
+    modal.hidden = false;
+    syncModalScrollLock();
+}
+
+async function submitMealBreakMutation({ url, method = 'POST', body = {}, btnEl = null, successMsg = '', itemTipo = 'break' }) {
+    const runTask = async () => {
+        try {
+            const data = await submitMutationRequest({
+                url,
+                method,
+                buildBody: () => (body === null ? undefined : body),
+                parseJson: true
+            });
+
+            const todayForm = document.getElementById('mealBreakTodayForm');
+            if (todayForm) todayForm.hidden = true;
+            const postponeBox = document.getElementById('mealBreakPostponeControls');
+            if (postponeBox) postponeBox.hidden = true;
+
+            await cargarMealsVista({ silent: true });
+
+            if (data?.action === 'shifted_agenda_block' && typeof cargarAgendaSemana === 'function') {
+                cargarAgendaSemana();
+            }
+            if (document.querySelector('.app-view.active')?.id === 'view-inicio' && typeof cargarInicioResumen === 'function') {
+                cargarInicioResumen();
+            }
+
+            let toastMsg = successMsg;
+            if (data?.action === 'shifted_agenda_block') {
+                const count = Number(data.cascadedCount) || 0;
+                toastMsg = tUi(
+                    `Saved and ${count} agenda activity(s) in this block shifted.`,
+                    `Guardado y ${count} actividad(es) de este bloque recorridas.`
+                );
+            } else if (data?.action === 'kept_agenda') {
+                toastMsg = data.breakSkipped
+                    ? tUi('Agenda kept intact and today\'s break/nap skipped.', 'Agenda intacta y break/siesta omitido hoy.')
+                    : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
+            }
+            if (toastMsg) {
+                showToast('ok', toastMsg);
+            }
+            setInlineBanner('mealsGlobalStatusBanner', '', '');
+            return data;
+        } catch (err) {
+            if (err && err.status === 409 && err.payload?.code === 'MEAL_BREAK_AGENDA_CONFLICT') {
+                openMealBreakConflictModal({ url, method, body, itemTipo, conflictData: err.payload });
+                return null;
+            }
+            const msg = tServer(err?.message || 'Error updating meal/break.');
+            setInlineBanner('mealsGlobalStatusBanner', 'err', msg);
+            showToast('err', msg);
+            return null;
+        }
+    };
+    return btnEl ? runWithButtonLock(btnEl, runTask) : runTask();
+}
+
+async function persistMealBreakSettingsPatch(patchObj, btnEl = null, successMsg = '') {
+    const runTask = async () => {
+        try {
+            const res = await submitMutationRequest({
+                url: '/api/settings',
+                method: 'PUT',
+                buildBody: () => patchObj,
+                parseJson: true
+            });
+            if (res && res.settings && typeof aplicarSettingsEnEstado === 'function') {
+                aplicarSettingsEnEstado(res.settings);
+            }
+            await cargarMealsVista({ silent: true });
+            if (successMsg) showToast('ok', successMsg);
+            setInlineBanner('mealsGlobalStatusBanner', '', '');
+            return true;
+        } catch (err) {
+            const msg = tServer(err?.message || 'Error saving meal/break settings.');
+            setInlineBanner('mealsGlobalStatusBanner', 'err', msg);
+            showToast('err', msg);
+            return false;
+        }
+    };
+    return btnEl ? runWithButtonLock(btnEl, runTask) : runTask();
+}
+
+function openMealBreakPostponeControls(item) {
+    const box = document.getElementById('mealBreakPostponeControls');
+    const titleEl = document.getElementById('mealBreakPostponeTitle');
+    if (!box || !item) return;
+    mealsState.postponeTargetItem = item;
+    if (titleEl) {
+        titleEl.textContent = tUi(`⏳ Postpone: ${item.titulo}`, `⏳ Posponer: ${item.titulo}`);
+    }
+    box.hidden = false;
+}
+
+function openMealBreakTodayForm({ mode = 'new', item = null } = {}) {
+    const form = document.getElementById('mealBreakTodayForm');
+    const idEl = document.getElementById('mealBreakTodayEditId');
+    const slotEl = document.getElementById('mealBreakTodaySlotClave');
+    const tipoGroup = document.getElementById('mealBreakTodayTipoGroup');
+    const tipoEl = document.getElementById('mealBreakTodayTipoInput');
+    const titleEl = document.getElementById('mealBreakTodayTitleInput');
+    const timeEl = document.getElementById('mealBreakTodayTimeInput');
+    const durEl = document.getElementById('mealBreakTodayDurationInput');
+    const notesEl = document.getElementById('mealBreakTodayNotesInput');
+    if (!form) return;
+
+    const target = mode === 'edit' ? item : null;
+    const isNumericId = target && /^\d+$/.test(String(target.id || ''));
+    const isMeal = target && target.tipo === 'meal';
+    if (idEl) idEl.value = isNumericId ? String(target.id) : '';
+    if (slotEl) slotEl.value = target?.slot_clave || '';
+    if (tipoGroup) tipoGroup.hidden = Boolean(isMeal);
+    if (tipoEl) {
+        tipoEl.value = target?.tipo === 'nap' ? 'nap' : 'break';
+        tipoEl.disabled = Boolean(isMeal);
+    }
+    if (titleEl) titleEl.value = target?.titulo || '';
+    if (timeEl) timeEl.value = String(target?.hora || target?.hora_programada || '16:00').slice(0, 5);
+    if (durEl) durEl.value = String(target?.duracion_min || (target?.tipo === 'nap' ? 25 : 20));
+    if (notesEl) notesEl.value = target?.notas || '';
+    form.hidden = false;
+    if (timeEl) timeEl.focus();
+}
+
+function syncBreakNapSlotDaysPillsUI() {
+    document.querySelectorAll('#breakNapSlotDaysPills .workout-day-pill').forEach((btn) => {
+        const d = Number(btn.dataset.day);
+        btn.classList.toggle('active', mealsState.selectedBreakDays.has(d));
+    });
+}
+
+function openBreakNapSlotFormForEdit(slot = null) {
+    const form = document.getElementById('breakNapScheduleForm');
+    const idEl = document.getElementById('breakNapSlotIdInput');
+    const tipoEl = document.getElementById('breakNapSlotTipoInput');
+    const titleEl = document.getElementById('breakNapSlotTitleInput');
+    const horaEl = document.getElementById('breakNapSlotHoraInput');
+    const durEl = document.getElementById('breakNapSlotDuracionInput');
+    if (!form) return;
+
+    if (slot) {
+        if (idEl) idEl.value = slot.id || '';
+        if (tipoEl) tipoEl.value = slot.tipo === 'nap' ? 'nap' : 'break';
+        if (titleEl) titleEl.value = slot.titulo || '';
+        if (horaEl) horaEl.value = slot.hora || '16:00';
+        if (durEl) durEl.value = String(slot.duracionMin || 20);
+        mealsState.selectedBreakDays = new Set(Array.isArray(slot.days) ? slot.days.map(Number) : [1, 2, 3, 4, 5]);
+    } else {
+        if (idEl) idEl.value = '';
+        if (tipoEl) tipoEl.value = 'break';
+        if (titleEl) titleEl.value = '';
+        if (horaEl) horaEl.value = '16:00';
+        if (durEl) durEl.value = '20';
+        mealsState.selectedBreakDays = new Set([1, 2, 3, 4, 5]);
+    }
+    syncBreakNapSlotDaysPillsUI();
+    form.hidden = false;
+    if (titleEl) titleEl.focus();
+}
+
+async function toggleBreakNapSlotPaused(slotId, btnEl) {
+    const currentList = Array.isArray(currentSettings?.breakAndNapSchedule) ? currentSettings.breakAndNapSchedule : [];
+    const nextList = currentList.map((s) => (s.id === slotId ? { ...s, paused: !s.paused } : s));
+    await persistMealBreakSettingsPatch(
+        { breakAndNapSchedule: nextList },
+        btnEl,
+        tUi('Break/nap schedule updated.', 'Horario de break/siesta actualizado.')
+    );
+}
+
+async function deleteBreakNapSlot(slotId, btnEl) {
+    const currentList = Array.isArray(currentSettings?.breakAndNapSchedule) ? currentSettings.breakAndNapSchedule : [];
+    const nextList = currentList.filter((s) => s.id !== slotId);
+    await persistMealBreakSettingsPatch(
+        { breakAndNapSchedule: nextList },
+        btnEl,
+        tUi('Break/nap slot removed.', 'Horario de break/siesta eliminado.')
+    );
+}
+
+function initMealsHandlers() {
+    if (mealsHandlersInitialized || typeof document === 'undefined') return;
+    mealsHandlersInitialized = true;
+
+    const btnRefresh = document.getElementById('btnMealsRefresh');
+    if (btnRefresh) btnRefresh.addEventListener('click', () => cargarMealsVista());
+
+    const btnAddToday = document.getElementById('btnAddMealBreakToday');
+    if (btnAddToday) btnAddToday.addEventListener('click', () => openMealBreakTodayForm({ mode: 'new' }));
+
+    const btnCancelToday = document.getElementById('btnCancelMealBreakTodayForm');
+    const todayForm = document.getElementById('mealBreakTodayForm');
+    if (btnCancelToday && todayForm) {
+        btnCancelToday.addEventListener('click', () => { todayForm.hidden = true; });
+    }
+
+    if (todayForm) {
+        todayForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const btnSave = document.getElementById('btnSaveMealBreakTodayForm');
+            const editId = document.getElementById('mealBreakTodayEditId')?.value || '';
+            const slotClave = document.getElementById('mealBreakTodaySlotClave')?.value || '';
+            const isMeal = slotClave === 'breakfast' || slotClave === 'lunch' || slotClave === 'dinner';
+            const tipo = isMeal ? 'meal' : (document.getElementById('mealBreakTodayTipoInput')?.value || 'break');
+            const titulo = String(document.getElementById('mealBreakTodayTitleInput')?.value || '').trim()
+                || (tipo === 'nap' ? 'Siesta' : (tipo === 'meal' ? 'Comida' : 'Break'));
+            const horaProgramada = String(document.getElementById('mealBreakTodayTimeInput')?.value || '').trim();
+            const duracionMin = Number.parseInt(document.getElementById('mealBreakTodayDurationInput')?.value || '20', 10);
+            const notas = String(document.getElementById('mealBreakTodayNotesInput')?.value || '').trim();
+
+            await submitMealBreakMutation({
+                url: '/api/meals-breaks/save-day',
+                body: {
+                    fecha: mealsState.todayDate || formatLocalDate(new Date()),
+                    tipo,
+                    ...(slotClave ? { slot_clave: slotClave } : {}),
+                    ...(editId ? { id: Number(editId) } : {}),
+                    titulo,
+                    hora_programada: horaProgramada,
+                    duracion_min: duracionMin,
+                    notas: notas || null
+                },
+                btnEl: btnSave,
+                itemTipo: tipo,
+                successMsg: tUi('Saved for today.', 'Guardado para hoy.')
+            });
+        });
+    }
+
+    const postponeBox = document.getElementById('mealBreakPostponeControls');
+    const btnClosePostpone = document.getElementById('btnMealBreakPostponeClose');
+    if (btnClosePostpone && postponeBox) {
+        btnClosePostpone.addEventListener('click', () => { postponeBox.hidden = true; });
+    }
+
+    const runMealPostponeMinutes = (minutes, btnEl = null) => {
+        const target = mealsState.postponeTargetItem;
+        if (!target) return;
+        const safeMins = Number.parseInt(minutes, 10);
+        if (!Number.isInteger(safeMins) || safeMins < 1 || safeMins > 720) {
+            showToast('err', tUi('Postpone duration must be between 1 and 720 minutes.', 'El tiempo para posponer debe estar entre 1 y 720 minutos.'));
+            return;
+        }
+        submitMealBreakMutation({
+            url: `/api/meals-breaks/${encodeURIComponent(target.id)}/postpone`,
+            body: {
+                offsetMinutes: safeMins,
+                fecha: mealsState.todayDate || formatLocalDate(new Date()),
+                ...(target.slot_clave ? { slot_clave: target.slot_clave } : {})
+            },
+            btnEl,
+            itemTipo: target.tipo || 'break',
+            successMsg: tUi(`Postponed by ${safeMins} min.`, `Pospuesto ${safeMins} min.`)
+        });
+    };
+
+    document.querySelectorAll('[data-meal-postpone]').forEach((btn) => {
+        btn.addEventListener('click', () => runMealPostponeMinutes(btn.dataset.mealPostpone, btn));
+    });
+
+    const btnPostponeApply = document.getElementById('btnMealBreakPostponeApply');
+    if (btnPostponeApply) {
+        btnPostponeApply.addEventListener('click', () => {
+            const val = Number.parseInt(document.getElementById('mealBreakPostponeCustomVal')?.value || '0', 10);
+            const unit = document.getElementById('mealBreakPostponeCustomUnit')?.value || 'minutes';
+            const totalMins = unit === 'hours' ? val * 60 : val;
+            runMealPostponeMinutes(totalMins, btnPostponeApply);
+        });
+    }
+
+    const chkPaused = document.getElementById('chkMealRemindersPaused');
+    if (chkPaused) {
+        chkPaused.addEventListener('change', () => {
+            persistMealBreakSettingsPatch(
+                { mealRemindersPaused: Boolean(chkPaused.checked) },
+                null,
+                chkPaused.checked
+                    ? tUi('Meal & break reminders paused.', 'Recordatorios de comidas y breaks pausados.')
+                    : tUi('Meal & break reminders resumed.', 'Recordatorios de comidas y breaks activos.')
+            );
+        });
+    }
+
+    const chkEnabled = document.getElementById('chkMealRemindersEnabled');
+    if (chkEnabled) {
+        chkEnabled.addEventListener('change', () => {
+            persistMealBreakSettingsPatch(
+                { mealRemindersEnabled: Boolean(chkEnabled.checked) },
+                null,
+                chkEnabled.checked
+                    ? tUi('Meal & break reminders enabled.', 'Recordatorios de comidas y breaks activados.')
+                    : tUi('Meal & break reminders disabled.', 'Recordatorios de comidas y breaks desactivados.')
+            );
+        });
+    }
+
+    const mandatoryForm = document.getElementById('mandatoryMealsScheduleForm');
+    if (mandatoryForm) {
+        mandatoryForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const btnSave = document.getElementById('btnSaveMandatoryMeals');
+            const payloadMeals = [
+                {
+                    slot: 'breakfast',
+                    titulo: String(document.getElementById('mealSlotTitleBreakfast')?.value || 'Desayuno').trim() || 'Desayuno',
+                    hora: String(document.getElementById('mealSlotHoraBreakfast')?.value || '08:30').trim(),
+                    duracionMin: Number.parseInt(document.getElementById('mealSlotDurBreakfast')?.value || '40', 10)
+                },
+                {
+                    slot: 'lunch',
+                    titulo: String(document.getElementById('mealSlotTitleLunch')?.value || 'Comida').trim() || 'Comida',
+                    hora: String(document.getElementById('mealSlotHoraLunch')?.value || '14:00').trim(),
+                    duracionMin: Number.parseInt(document.getElementById('mealSlotDurLunch')?.value || '50', 10)
+                },
+                {
+                    slot: 'dinner',
+                    titulo: String(document.getElementById('mealSlotTitleDinner')?.value || 'Cena').trim() || 'Cena',
+                    hora: String(document.getElementById('mealSlotHoraDinner')?.value || '20:30').trim(),
+                    duracionMin: Number.parseInt(document.getElementById('mealSlotDurDinner')?.value || '40', 10)
+                }
+            ];
+            await persistMealBreakSettingsPatch(
+                { mandatoryMealsSchedule: payloadMeals, mandatoryMealsConfigured: true },
+                btnSave,
+                tUi('3 mandatory daily meals saved.', 'Las 3 comidas obligatorias fueron guardadas.')
+            );
+        });
+    }
+
+    const btnOpenBreakSlot = document.getElementById('btnOpenBreakNapSlotForm');
+    const btnCancelBreakSlot = document.getElementById('btnCancelBreakNapSlot');
+    const breakSlotForm = document.getElementById('breakNapScheduleForm');
+    if (btnOpenBreakSlot) btnOpenBreakSlot.addEventListener('click', () => openBreakNapSlotFormForEdit(null));
+    if (btnCancelBreakSlot && breakSlotForm) {
+        btnCancelBreakSlot.addEventListener('click', () => { breakSlotForm.hidden = true; });
+    }
+
+    document.querySelectorAll('#breakNapSlotDaysPills .workout-day-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const d = Number(btn.dataset.day);
+            if (mealsState.selectedBreakDays.has(d)) {
+                mealsState.selectedBreakDays.delete(d);
+            } else {
+                mealsState.selectedBreakDays.add(d);
+            }
+            syncBreakNapSlotDaysPillsUI();
+        });
+    });
+
+    if (breakSlotForm) {
+        breakSlotForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const btnSave = document.getElementById('btnSaveBreakNapSlot');
+            const days = Array.from(mealsState.selectedBreakDays).sort((a, b) => a - b);
+            if (days.length === 0) {
+                showToast('err', tUi('Select at least one day of the week.', 'Selecciona al menos un día de la semana.'));
+                return;
+            }
+            const tipo = document.getElementById('breakNapSlotTipoInput')?.value === 'nap' ? 'nap' : 'break';
+            const slotId = document.getElementById('breakNapSlotIdInput')?.value || `${tipo}-${Date.now()}`;
+            const titulo = String(document.getElementById('breakNapSlotTitleInput')?.value || '').trim()
+                || (tipo === 'nap' ? 'Siesta' : 'Break');
+            const hora = String(document.getElementById('breakNapSlotHoraInput')?.value || '16:00').trim();
+            const duracionMin = Number.parseInt(document.getElementById('breakNapSlotDuracionInput')?.value || '20', 10);
+
+            const currentList = Array.isArray(currentSettings?.breakAndNapSchedule) ? [...currentSettings.breakAndNapSchedule] : [];
+            const existingIdx = currentList.findIndex((s) => s.id === slotId);
+            const nextSlot = {
+                id: slotId,
+                tipo,
+                titulo,
+                days,
+                hora,
+                duracionMin,
+                paused: existingIdx !== -1 ? Boolean(currentList[existingIdx].paused) : false
+            };
+
+            if (existingIdx !== -1) {
+                currentList[existingIdx] = nextSlot;
+            } else {
+                if (currentList.length >= 14) {
+                    showToast('err', tUi('Maximum 14 break/nap slots allowed.', 'Máximo 14 horarios de break/siesta permitidos.'));
+                    return;
+                }
+                currentList.push(nextSlot);
+            }
+
+            const ok = await persistMealBreakSettingsPatch(
+                { breakAndNapSchedule: currentList },
+                btnSave,
+                tUi('Break/nap schedule saved.', 'Horario de break/siesta guardado.')
+            );
+            if (ok) breakSlotForm.hidden = true;
+        });
+    }
+
+    const conflictModal = document.getElementById('mealBreakConflictModal');
+    const btnCloseConflict = document.getElementById('btnCloseMealBreakConflictModal');
+    const btnCancelConflict = document.getElementById('btnMealBreakConflictCancel');
+    const btnKeepAgenda = document.getElementById('btnMealBreakConflictKeepAgenda');
+    const btnShiftBlock = document.getElementById('btnMealBreakConflictShiftBlock');
+
+    if (btnCloseConflict) btnCloseConflict.addEventListener('click', closeMealBreakConflictModal);
+    if (btnCancelConflict) btnCancelConflict.addEventListener('click', closeMealBreakConflictModal);
+    if (conflictModal) {
+        conflictModal.addEventListener('click', (e) => {
+            if (e.target === conflictModal) closeMealBreakConflictModal();
+        });
+    }
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && conflictModal && !conflictModal.hidden) {
+            closeMealBreakConflictModal();
+        }
+    });
+
+    if (btnKeepAgenda) {
+        btnKeepAgenda.addEventListener('click', async () => {
+            const ctx = mealsState.pendingConflict;
+            if (!ctx) return;
+            const skipToday = ctx.itemTipo !== 'meal' && Boolean(document.getElementById('chkConflictSkipBreakToday')?.checked);
+            closeMealBreakConflictModal();
+            await submitMealBreakMutation({
+                url: ctx.url,
+                method: ctx.method || 'POST',
+                body: {
+                    ...(ctx.body || {}),
+                    conflictResolution: 'keep_agenda',
+                    skipBreakOnKeepAgenda: skipToday
+                },
+                itemTipo: ctx.itemTipo,
+                btnEl: btnKeepAgenda
+            });
+        });
+    }
+
+    if (btnShiftBlock) {
+        btnShiftBlock.addEventListener('click', async () => {
+            const ctx = mealsState.pendingConflict;
+            if (!ctx) return;
+            closeMealBreakConflictModal();
+            await submitMealBreakMutation({
+                url: ctx.url,
+                method: ctx.method || 'POST',
+                body: {
+                    ...(ctx.body || {}),
+                    conflictResolution: 'shift_agenda_block'
+                },
+                itemTipo: ctx.itemTipo,
+                btnEl: btnShiftBlock
+            });
+        });
+    }
+}
+
 function initApp() {
     initTheme();
     actualizarCabecerasDeFecha();
@@ -26386,6 +27592,7 @@ function initApp() {
     initVersionHistoryHandlers();
     initJournalDownloadHandlers();
     initWorkoutHandlers();
+    initMealsHandlers();
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange((nextLang, meta) => {
             if (!meta || meta.source !== 'server') {

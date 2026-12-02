@@ -224,6 +224,28 @@ CREATE TABLE IF NOT EXISTS RegistrosWorkout (
 );
 
 -- =========================================================================
+-- MÓDULO DE COMER, BREAKS Y SIESTAS (MEALS, BREAKS & NAPS) — SOLO ADMIN
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS RegistrosMealBreak (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    fecha DATE NOT NULL,
+    tipo ENUM('meal','break','nap') NOT NULL,
+    slot_clave VARCHAR(48) NULL,
+    titulo VARCHAR(120) NOT NULL,
+    hora_programada TIME NOT NULL,
+    duracion_min INT NOT NULL DEFAULT 45,
+    estado ENUM('programado','en_progreso','completado','omitido') NOT NULL DEFAULT 'programado',
+    hora_inicio_real DATETIME NULL,
+    hora_fin_real DATETIME NULL,
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_meal_break_user_fecha (usuario_id, fecha),
+    INDEX idx_meal_break_tipo (usuario_id, tipo, estado)
+);
+
+-- =========================================================================
 -- CONTROL DE REVISIONES EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE)
 -- =========================================================================
 CREATE TABLE IF NOT EXISTS SyncRevisions (
