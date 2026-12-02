@@ -200,6 +200,30 @@ CREATE TABLE IF NOT EXISTS EstudioLecciones (
 );
 
 -- =========================================================================
+-- MÓDULO DE ENTRENAMIENTO (WORKOUT) — SOLO ADMIN
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS RegistrosWorkout (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    fecha DATE NOT NULL,
+    titulo VARCHAR(120) NOT NULL DEFAULT 'Entrenamiento',
+    hora_programada TIME NOT NULL,
+    duracion_programada_min INT NOT NULL DEFAULT 60,
+    estado ENUM('programado','en_progreso','pausado','completado','omitido') NOT NULL DEFAULT 'programado',
+    hora_inicio_real DATETIME NULL,
+    hora_fin_real DATETIME NULL,
+    en_progreso_desde DATETIME NULL,
+    pausado_desde DATETIME NULL,
+    segundos_pausados INT NOT NULL DEFAULT 0,
+    duracion_real_min INT NULL,
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_workout_user_fecha (usuario_id, fecha),
+    INDEX idx_workout_estado (usuario_id, estado)
+);
+
+-- =========================================================================
 -- CONTROL DE REVISIONES EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE)
 -- =========================================================================
 CREATE TABLE IF NOT EXISTS SyncRevisions (

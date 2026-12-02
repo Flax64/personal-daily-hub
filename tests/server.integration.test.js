@@ -54,6 +54,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
     const sleepInserts = [];
     const crisisInserts = [];
     const agendaInserts = [];
+    const workoutInserts = [];
+    let workoutIdSeq = 1;
     const syncRevisions = {
         mood: 1,
         sleep: 1,
@@ -62,7 +64,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         planner: 1,
         settings: 1,
         music: 1,
-        journal: 1
+        journal: 1,
+        workout: 1
     };
     const userSettingsMap = new Map();
     const reminderStatesMap = new Map();
@@ -560,8 +563,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
                 if (normalized.startsWith("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ?")) {
                     const targetRefId = Number(params[0]);
+                    const targetTipo = normalized.includes("tipo = 'workout'") ? 'workout' : 'agenda';
                     for (const val of reminderStatesMap.values()) {
-                        if (Number(val.ref_id) === targetRefId && val.tipo === 'agenda') {
+                        if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             val.estado = 'dismissed';
                         }
                     }
@@ -570,12 +574,75 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
                 if (normalized.startsWith('DELETE FROM RecordatoriosEstado WHERE ref_id = ?')) {
                     const targetRefId = Number(params[0]);
+                    const targetTipo = normalized.includes("tipo = 'workout'") ? 'workout' : 'agenda';
                     for (const [k, val] of reminderStatesMap.entries()) {
-                        if (Number(val.ref_id) === targetRefId && val.tipo === 'agenda') {
+                        if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             reminderStatesMap.delete(k);
                         }
                     }
                     return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('INSERT INTO RegistrosWorkout')) {
+                    const newRow = {
+                        id: workoutIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        fecha: params[1],
+                        titulo: params[2] || 'Entrenamiento',
+                        hora_programada: params[3],
+                        duracion_programada_min: Number(params[4]) || 60,
+                        estado: params[5] || 'programado',
+                        hora_inicio_real: params[6] ?? null,
+                        hora_fin_real: params[7] ?? null,
+                        en_progreso_desde: params[8] ?? null,
+                        pausado_desde: params[9] ?? null,
+                        segundos_pausados: Number(params[10]) || 0,
+                        duracion_real_min: params[11] ?? null,
+                        notas: params[12] ?? null,
+                        creado_en: '2026-12-02 10:00:00',
+                        actualizado_en: '2026-12-02 10:00:00'
+                    };
+                    workoutInserts.push(newRow);
+                    return finish(null, { insertId: newRow.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE RegistrosWorkout SET')) {
+                    const id = Number(params[12]);
+                    const uid = Number(params[13]);
+                    const row = workoutInserts.find((w) => w.id === id && w.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.fecha = params[0];
+                    row.titulo = params[1];
+                    row.hora_programada = params[2];
+                    row.duracion_programada_min = Number(params[3]) || 60;
+                    row.estado = params[4];
+                    row.hora_inicio_real = params[5] ?? null;
+                    row.hora_fin_real = params[6] ?? null;
+                    row.en_progreso_desde = params[7] ?? null;
+                    row.pausado_desde = params[8] ?? null;
+                    row.segundos_pausados = Number(params[9]) || 0;
+                    row.duracion_real_min = params[10] ?? null;
+                    row.notas = params[11] ?? null;
+                    row.actualizado_en = '2026-12-02 10:05:00';
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosWorkout') && normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const row = workoutInserts.find((w) => w.id === Number(id) && w.usuario_id === Number(uid));
+                    return finish(null, row ? [{ ...row }] : []);
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosWorkout') && normalized.includes('WHERE usuario_id = ? AND fecha BETWEEN ? AND ?')) {
+                    const [uid, begin, end] = params;
+                    const rows = workoutInserts
+                        .filter((w) => w.usuario_id === Number(uid) && w.fecha >= begin && w.fecha <= end)
+                        .sort((a, b) =>
+                            String(a.fecha).localeCompare(String(b.fecha)) ||
+                            String(a.hora_programada).localeCompare(String(b.hora_programada)) ||
+                            a.id - b.id
+                        );
+                    return finish(null, rows.map((r) => ({ ...r })));
                 }
 
                 if (normalized.startsWith('SELECT id FROM MusicaArtistas WHERE id = ? AND usuario_id = ?')) {
@@ -9633,6 +9700,436 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(srv.getNtfyDiagnosticsSnapshot(1, testSettings).lastError, null);
         } finally {
             globalThis.fetch = originalFetch;
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+        }
+    });
+
+    it('módulo workout: RBAC, configuración de horarios variables, ciclo completo, skip y conflicto bidireccional con Agenda', async () => {
+        const backupAgenda = [...agendaInserts];
+        const backupWorkout = [...workoutInserts];
+        const backupStates = new Map(reminderStatesMap);
+        const origSettingsRes = await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } });
+        assert.strictEqual(origSettingsRes.status, 200);
+        const origSettings = JSON.parse(origSettingsRes.body).settings;
+
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const fmtLocalSql = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+
+        try {
+            // 1. RBAC: psiquiatra recibe 403 en todos los endpoints de workout y no ve el scope 'workout' en sync
+            const psychGet = await request({
+                port,
+                reqPath: '/api/get-workout?begin=2027-01-11&end=2027-01-17',
+                headers: { Cookie: medicoCookie }
+            });
+            assert.strictEqual(psychGet.status, 403);
+
+            for (const [reqPath, body] of [
+                ['/api/workout/save-day', { fecha: '2027-01-11', hora_programada: '18:00' }],
+                ['/api/workout/1/start', {}],
+                ['/api/workout/1/pause', {}],
+                ['/api/workout/1/resume', {}],
+                ['/api/workout/1/finish', {}],
+                ['/api/workout/1/skip', {}],
+                ['/api/workout/1/postpone', { offsetMinutes: 30 }]
+            ]) {
+                const forbiddenRes = await request({
+                    port,
+                    method: 'POST',
+                    reqPath,
+                    headers: { Cookie: medicoCookie },
+                    body
+                });
+                assert.strictEqual(forbiddenRes.status, 403, `Psiquiatra debe recibir 403 en ${reqPath}`);
+            }
+
+            const adminRevs = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+            const psychRevs = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: medicoCookie } })).body).revisions;
+            assert.strictEqual(typeof adminRevs.workout, 'number');
+            assert.strictEqual(psychRevs.workout, undefined, 'Psiquiatra no debe recibir scope workout');
+
+            // 2. Configuración de workoutSchedule, workoutDefaultDurationMin y workoutRemindersPaused vía PUT /api/settings
+            const badDurRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: { workoutDefaultDurationMin: 5 }
+            });
+            assert.strictEqual(badDurRes.status, 400);
+
+            const badSchedRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    workoutSchedule: [
+                        { id: 'bad', titulo: 'Gym', days: [9], hora: '18:00', duracionMin: 60, paused: false }
+                    ]
+                }
+            });
+            assert.strictEqual(badSchedRes.status, 400);
+
+            const saveSettingsRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    workoutRemindersEnabled: true,
+                    workoutRemindersPaused: true,
+                    workoutDefaultDurationMin: 75,
+                    workoutSchedule: [
+                        { id: 'wk-lw', titulo: 'Fuerza Tren Superior', days: [1, 3], hora: '18:00', duracionMin: 60, paused: false },
+                        { id: 'wk-sat', titulo: 'Cardio + Pierna', days: [6], hora: '09:00', duracionMin: 90, paused: true }
+                    ]
+                }
+            });
+            assert.strictEqual(saveSettingsRes.status, 200);
+            const savedSettings = JSON.parse(saveSettingsRes.body).settings;
+            assert.strictEqual(savedSettings.workoutRemindersEnabled, true);
+            assert.strictEqual(savedSettings.workoutRemindersPaused, true);
+            assert.strictEqual(savedSettings.workoutDefaultDurationMin, 75);
+            assert.strictEqual(savedSettings.workoutSchedule.length, 2);
+            assert.deepStrictEqual(savedSettings.workoutSchedule[0].days, [1, 3]);
+            assert.strictEqual(savedSettings.workoutSchedule[1].duracionMin, 90);
+
+            // GET /api/get-workout genera sesiones virtuales para Lunes (2027-01-11), Miércoles (2027-01-13) y Sábado (2027-01-16)
+            const weekRes = await request({
+                port,
+                reqPath: '/api/get-workout?begin=2027-01-11&end=2027-01-17',
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(weekRes.status, 200);
+            const weekItems = JSON.parse(weekRes.body);
+            assert.strictEqual(weekItems.length, 3);
+            assert.strictEqual(weekItems[0].fecha, '2027-01-11');
+            assert.strictEqual(weekItems[0].hora, '18:00');
+            assert.strictEqual(weekItems[0].duracion_programada_min, 60);
+            assert.strictEqual(weekItems[0].isScheduledTemplate, true);
+            assert.strictEqual(weekItems[2].fecha, '2027-01-16');
+            assert.strictEqual(weekItems[2].hora, '09:00');
+            assert.strictEqual(weekItems[2].duracion_programada_min, 90);
+
+            // 3. Ciclo completo: save-day -> start -> pause -> resume -> finish antes de tiempo
+            const cycleDate = '2027-01-12'; // Martes (sin plantilla)
+            const saveDayRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: cycleDate,
+                    titulo: 'Entrenamiento Funcional',
+                    hora_programada: '17:30',
+                    duracion_programada_min: 60,
+                    notas: 'Enfoque movilidad'
+                }
+            });
+            assert.strictEqual(saveDayRes.status, 201);
+            const createdWorkout = JSON.parse(saveDayRes.body).item;
+            const workoutId = createdWorkout.id;
+            assert.ok(workoutId > 0);
+            assert.strictEqual(createdWorkout.estado, 'programado');
+            assert.strictEqual(createdWorkout.hora_programada, '17:30:00');
+
+            const startRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${workoutId}/start`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(startRes.status, 200);
+            const startJson = JSON.parse(startRes.body);
+            assert.strictEqual(startJson.item.estado, 'en_progreso');
+            assert.ok(startJson.item.hora_inicio_real);
+            assert.ok(startJson.item.en_progreso_desde);
+            assert.strictEqual(startJson.item.pausado_desde, null);
+            assert.strictEqual(typeof startJson.elapsedSeconds, 'number');
+            assert.strictEqual(typeof startJson.remainingSeconds, 'number');
+
+            const pauseRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${workoutId}/pause`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(pauseRes.status, 200);
+            const pauseJson = JSON.parse(pauseRes.body);
+            assert.strictEqual(pauseJson.item.estado, 'pausado');
+            assert.ok(pauseJson.item.pausado_desde);
+
+            // Simular que inició hace 35 min y estuvo pausado durante 10 min (25 min activos reales)
+            const dbRowForCycle = workoutInserts.find((w) => w.id === workoutId);
+            const nowMs = Date.now();
+            dbRowForCycle.hora_inicio_real = fmtLocalSql(new Date(nowMs - 35 * 60 * 1000));
+            dbRowForCycle.en_progreso_desde = dbRowForCycle.hora_inicio_real;
+            dbRowForCycle.pausado_desde = fmtLocalSql(new Date(nowMs - 10 * 60 * 1000));
+
+            const resumeRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${workoutId}/resume`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(resumeRes.status, 200);
+            const resumeJson = JSON.parse(resumeRes.body);
+            assert.strictEqual(resumeJson.item.estado, 'en_progreso');
+            assert.strictEqual(resumeJson.item.pausado_desde, null);
+            assert.ok(resumeJson.item.segundos_pausados >= 595 && resumeJson.item.segundos_pausados <= 605);
+
+            const finishRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${workoutId}/finish`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(finishRes.status, 200);
+            const finishJson = JSON.parse(finishRes.body);
+            assert.strictEqual(finishJson.item.estado, 'completado');
+            assert.ok(finishJson.item.hora_inicio_real);
+            assert.ok(finishJson.item.hora_fin_real);
+            assert.strictEqual(finishJson.item.duracion_real_min, 25, 'Debe descontar los 10 min pausados de los 35 min transcurridos');
+            assert.strictEqual(finishJson.remainingSeconds, 0);
+
+            // Arrancar directo desde una plantilla virtual del lunes (2027-01-11)
+            const tplStartRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${encodeURIComponent(weekItems[0].id)}/start`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(tplStartRes.status, 200);
+            const tplStarted = JSON.parse(tplStartRes.body).item;
+            assert.strictEqual(tplStarted.fecha, '2027-01-11');
+            assert.strictEqual(tplStarted.estado, 'en_progreso');
+
+            // 4. Skip del día: cambia a omitido y libera el horario para RegistrosAgenda sin conflicto
+            const skipDate = '2027-01-13'; // Miércoles (tiene plantilla a las 18:00 60m)
+            const agendaConflictBeforeSkip = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'wk-before-skip-ag' },
+                body: {
+                    fecha: skipDate,
+                    bloque: 'tarde',
+                    hora: '18:15',
+                    actividad: 'Reunión sobre horario de entrenamiento programado',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(agendaConflictBeforeSkip.status, 409);
+            assert.strictEqual(JSON.parse(agendaConflictBeforeSkip.body).code, 'AGENDA_TIME_CONFLICT');
+
+            const skipRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/skip',
+                headers: { Cookie: adminCookie },
+                body: { fecha: skipDate }
+            });
+            assert.strictEqual(skipRes.status, 200);
+            const skippedItem = JSON.parse(skipRes.body).item;
+            assert.strictEqual(skippedItem.estado, 'omitido');
+            assert.strictEqual(skippedItem.duracion_real_min, 0);
+
+            const agendaAfterSkip = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'wk-after-skip-ag' },
+                body: {
+                    fecha: skipDate,
+                    bloque: 'tarde',
+                    hora: '18:15',
+                    actividad: 'Reunión tras omitir entrenamiento',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(agendaAfterSkip.status, 201);
+
+            // 5. Conflicto bidireccional con RegistrosAgenda (2027-01-14, Jueves sin plantilla)
+            const biDate = '2027-01-14';
+            const mkAgenda = async (key, payload) => {
+                const r = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/insert-agenda',
+                    headers: { Cookie: adminCookie, 'X-Idempotency-Key': key },
+                    body: { fecha: biDate, tipo: 'tarea', ...payload }
+                });
+                assert.strictEqual(r.status, 201);
+                return JSON.parse(r.body).item.id;
+            };
+
+            const idManana = await mkAgenda('bi-manana', { bloque: 'manana', hora: '09:00', actividad: 'Desayuno', categoria: 'personal', duracion_min: 30 });
+            const idUni = await mkAgenda('bi-uni', { bloque: 'escuela', hora: '11:00', actividad: 'Clase Redes', categoria: 'universidad', duracion_min: 60 });
+            const idTarde1 = await mkAgenda('bi-tarde-1', { bloque: 'tarde', hora: '16:00', actividad: 'Lectura técnica', categoria: 'personal', duracion_min: 45 });
+            const idTarde2 = await mkAgenda('bi-tarde-2', { bloque: 'tarde', hora: '17:00', actividad: 'Repaso inglés', categoria: 'personal', duracion_min: 30 });
+            const idNoche = await mkAgenda('bi-noche', { bloque: 'noche', hora: '20:00', actividad: 'Cena ligera', categoria: 'personal', duracion_min: 30 });
+
+            // 5a. Intentar programar entrenamiento en 16:00 (60m) sin conflictResolution -> 409 WORKOUT_AGENDA_CONFLICT
+            const conflict409Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: biDate,
+                    titulo: 'Entrenamiento Tarde',
+                    hora_programada: '16:00',
+                    duracion_programada_min: 60
+                }
+            });
+            assert.strictEqual(conflict409Res.status, 409);
+            const conflict409Json = JSON.parse(conflict409Res.body);
+            assert.strictEqual(conflict409Json.code, 'WORKOUT_AGENDA_CONFLICT');
+            assert.strictEqual(conflict409Json.affectedPeriod, 'tarde');
+            assert.ok(Array.isArray(conflict409Json.conflicts) && conflict409Json.conflicts.length === 1);
+            assert.ok(Array.isArray(conflict409Json.suggestedWorkoutSlots) && conflict409Json.suggestedWorkoutSlots.length > 0);
+
+            // 5b. conflictResolution: 'keep_agenda' mantiene Agenda intacta
+            const keepAgendaRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: biDate,
+                    titulo: 'Entrenamiento Tarde',
+                    hora_programada: '16:00',
+                    duracion_programada_min: 60,
+                    conflictResolution: 'keep_agenda'
+                }
+            });
+            assert.strictEqual(keepAgendaRes.status, 200);
+            assert.strictEqual(JSON.parse(keepAgendaRes.body).action, 'kept_agenda');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde1).hora, '16:00');
+
+            // 5c. conflictResolution: 'shift_agenda_block' guarda workout y recorre SOLO el bloque tarde
+            const revBeforeShift = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+            const shiftRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: biDate,
+                    titulo: 'Entrenamiento Tarde',
+                    hora_programada: '16:00',
+                    duracion_programada_min: 60,
+                    conflictResolution: 'shift_agenda_block'
+                }
+            });
+            assert.strictEqual(shiftRes.status, 201);
+            const shiftJson = JSON.parse(shiftRes.body);
+            assert.strictEqual(shiftJson.action, 'shifted_agenda_block');
+            assert.strictEqual(shiftJson.item.hora, '16:00');
+            const biWorkoutId = shiftJson.item.id;
+
+            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde1).hora, '17:00', 'Tarde 1 debe recorrerse después del workout');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde2).hora, '18:00', 'Tarde 2 debe recorrerse en cascada');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idManana).hora, '09:00', 'Mañana no debe modificarse');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idUni).hora, '11:00', 'Universidad no debe modificarse');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idNoche).hora, '20:00', 'Noche no debe modificarse');
+
+            const revAfterShift = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+            assert.ok(revAfterShift.agenda > revBeforeShift.agenda);
+            assert.ok(revAfterShift.workout > revBeforeShift.workout);
+
+            // 5d. Posponer workout sobre una actividad existente en Agenda (20:00) -> 409 WORKOUT_AGENDA_CONFLICT
+            const postConflictRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${biWorkoutId}/postpone`,
+                headers: { Cookie: adminCookie },
+                body: { hora_programada: '19:45' }
+            });
+            assert.strictEqual(postConflictRes.status, 409);
+            assert.strictEqual(JSON.parse(postConflictRes.body).code, 'WORKOUT_AGENDA_CONFLICT');
+
+            // Posponer pasando medianoche -> 400 WORKOUT_MIDNIGHT_CROSS
+            const midnightRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${biWorkoutId}/postpone`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 540 }
+            });
+            assert.strictEqual(midnightRes.status, 400);
+            assert.strictEqual(JSON.parse(midnightRes.body).code, 'WORKOUT_MIDNIGHT_CROSS');
+
+            // 5e. Protección en RegistrosAgenda: insert, update y postpone sobre workout activo (16:00-17:00) devuelven 409 AGENDA_TIME_CONFLICT
+            const insertOverWorkout = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'bi-over-wk-insert' },
+                body: {
+                    fecha: biDate,
+                    bloque: 'tarde',
+                    hora: '16:30',
+                    actividad: 'Actividad empalmada con workout',
+                    duracion_min: 20
+                }
+            });
+            assert.strictEqual(insertOverWorkout.status, 409);
+            assert.strictEqual(JSON.parse(insertOverWorkout.body).code, 'AGENDA_TIME_CONFLICT');
+
+            const updateOverWorkout = await request({
+                port,
+                method: 'PUT',
+                reqPath: `/api/update-agenda/${idManana}`,
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: biDate,
+                    bloque: 'tarde',
+                    hora: '16:15',
+                    actividad: 'Desayuno movido sobre workout',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(updateOverWorkout.status, 409);
+            assert.strictEqual(JSON.parse(updateOverWorkout.body).code, 'AGENDA_TIME_CONFLICT');
+
+            const idTardeBeforeWk = await mkAgenda('bi-tarde-before', {
+                bloque: 'tarde',
+                hora: '15:30',
+                actividad: 'Lectura previa',
+                categoria: 'personal',
+                duracion_min: 20
+            });
+            const postponeOverWorkout = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/postpone-agenda/${idTardeBeforeWk}`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 45 }
+            });
+            assert.strictEqual(postponeOverWorkout.status, 409);
+            assert.strictEqual(JSON.parse(postponeOverWorkout.body).code, 'AGENDA_TIME_CONFLICT');
+        } finally {
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    workoutRemindersEnabled: origSettings.workoutRemindersEnabled ?? false,
+                    workoutRemindersPaused: origSettings.workoutRemindersPaused ?? false,
+                    workoutDefaultDurationMin: origSettings.workoutDefaultDurationMin ?? 60,
+                    workoutSchedule: origSettings.workoutSchedule ?? []
+                }
+            }).catch(() => {});
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
             reminderStatesMap.clear();
             for (const [k, v] of backupStates.entries()) {
                 reminderStatesMap.set(k, v);
