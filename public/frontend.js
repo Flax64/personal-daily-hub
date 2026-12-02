@@ -1713,7 +1713,7 @@ function updateYouTubePlatformUI() {
 // ==========================================
 // MAIN NAVIGATION & FIXED SIDEBAR
 // ==========================================
-const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
+const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
 let currentUser = null;
 let sundayWatcherInterval = null;
 let reminderPollInterval = null;
@@ -2029,6 +2029,8 @@ function showView(viewName, updateHash = true, options = {}) {
             initSleepViewDefaults();
         }
         if (typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
+    } else if (targetView === 'workout') {
+        if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista();
     } else if (targetView === 'journal') {
         updateE2eeKeyStatusUI();
         if (typeof cargarEstadoDiarioJournal === 'function') cargarEstadoDiarioJournal({ silent: true });
@@ -2153,6 +2155,11 @@ function openReminderTarget(reminder = {}) {
         } else if (sleepInput) {
             setTimeout(() => sleepInput.focus(), 60);
         }
+        return;
+    }
+
+    if (targetView === 'workout') {
+        showView('workout', true, { preserveTarget: true });
         return;
     }
 
@@ -16959,6 +16966,9 @@ function showAuthScreen(defaultForm = 'authLoginForm') {
         clearInterval(reminderPollInterval);
         reminderPollInterval = null;
     }
+    if (typeof stopWorkoutLiveTicker === 'function') {
+        stopWorkoutLiveTicker();
+    }
     if (typeof stopRealtimeSessionSync === 'function') {
         stopRealtimeSessionSync({ resetRevisions: true });
     }
@@ -18270,6 +18280,9 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     }
     if (typeof updateJournalDownloadPasswordStatusUI === 'function') {
         updateJournalDownloadPasswordStatusUI();
+    }
+    if (typeof renderWorkoutScheduleCardUI === 'function') {
+        renderWorkoutScheduleCardUI();
     }
 
     if (syncAgendaDefaults) {
@@ -24162,6 +24175,9 @@ function refreshDynamicLanguageViews(forcedLang = '') {
     if (typeof updateJournalDownloadPasswordStatusUI === 'function') {
         updateJournalDownloadPasswordStatusUI();
     }
+    if (typeof renderWorkoutScheduleCardUI === 'function') {
+        renderWorkoutScheduleCardUI();
+    }
 
     if (activeViewEl) {
         const vid = activeViewEl.id;
@@ -24169,6 +24185,7 @@ function refreshDynamicLanguageViews(forcedLang = '') {
         else if (vid === 'view-mood' && typeof cargarMoodsHoy === 'function') cargarMoodsHoy();
         else if (vid === 'view-crisis' && typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
         else if (vid === 'view-sueno' && typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
+        else if (vid === 'view-workout' && typeof renderWorkoutAllSections === 'function') renderWorkoutAllSections();
         else if (vid === 'view-journal' && typeof renderJournalDailyCoverage === 'function' && lastJournalDailyStatus) renderJournalDailyCoverage(lastJournalDailyStatus);
         else if (vid === 'view-english') {
             if (typeof renderMusicCatalog === 'function') renderMusicCatalog();
@@ -24212,6 +24229,10 @@ function refreshDynamicLanguageViews(forcedLang = '') {
     const versionModalEl = document.getElementById('versionHistoryModal');
     if (versionModalEl && !versionModalEl.hidden && typeof renderVersionHistoryModal === 'function') {
         renderVersionHistoryModal();
+    }
+    const workoutConflictEl = document.getElementById('workoutConflictModal');
+    if (workoutConflictEl && !workoutConflictEl.hidden && typeof renderWorkoutConflictModalBody === 'function') {
+        renderWorkoutConflictModalBody();
     }
 }
 
@@ -24509,7 +24530,7 @@ function applyDeepLinkParamsFromUrl(searchStr = '', hashStr = '') {
 // ==========================================
 // REAL-TIME CROSS-SESSION SYNC (SSE + /api/sync/revisions)
 // ==========================================
-const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal'];
+const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout'];
 const lastAppliedSyncRevisions = {};
 const localSyncWriteTimestamps = {};
 const pendingSyncScopes = new Set();
@@ -24529,6 +24550,7 @@ function inferSyncScopeFromUrl(urlStr = '') {
     if (/\/api\/(settings|language\/memory)/i.test(clean)) return 'settings';
     if (/\/api\/(english\/music|send-english|language\/lessons)/i.test(clean)) return 'music';
     if (/\/api\/(send-to-pc|journal\/)/i.test(clean)) return 'journal';
+    if (/\/api\/(get-workout|workout)/i.test(clean)) return 'workout';
     return '';
 }
 
@@ -24579,6 +24601,8 @@ function applySyncScopesToActiveView(scopesToApply) {
         if (typeof cargarMoodsHoy === 'function') cargarMoodsHoy();
     } else if (activeViewId === 'view-sueno' && scopeSet.has('sleep')) {
         if (typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
+    } else if (activeViewId === 'view-workout' && (scopeSet.has('workout') || scopeSet.has('settings'))) {
+        if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
     } else if (activeViewId === 'view-crisis' && scopeSet.has('crisis')) {
         if (typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
     } else if (activeViewId === 'view-agenda' && scopeSet.has('agenda')) {
@@ -24777,6 +24801,9 @@ function initSingleTabAndNtfyHandover() {
         if (sundayWatcherInterval) {
             clearInterval(sundayWatcherInterval);
             sundayWatcherInterval = null;
+        }
+        if (typeof stopWorkoutLiveTicker === 'function') {
+            stopWorkoutLiveTicker();
         }
         stopRealtimeSessionSync({ resetRevisions: false });
         if (titleEl && customTitle) titleEl.textContent = customTitle;
@@ -24999,6 +25026,1202 @@ function initGlobalModalScrollLock() {
     syncModalScrollLock();
 }
 
+// ==========================================
+// MÓDULO DE ENTRENAMIENTO (#view-workout)
+// ==========================================
+const workoutState = {
+    todayDate: '',
+    todaySessions: [],
+    selectedTodayKey: '',
+    historyItems: [],
+    historyRangeMode: '14d',
+    historyWeekOffset: 0,
+    selectedSlotDays: new Set([1, 3, 5]),
+    pendingConflict: null,
+    loading: false
+};
+let workoutLiveInterval = null;
+let workoutHandlersInitialized = false;
+
+function parseWorkoutDateTimeLocalMs(val) {
+    if (val === undefined || val === null || val === '') return NaN;
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+    const raw = String(val).trim();
+    if (!raw) return NaN;
+    const sqlMatch = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
+    if (sqlMatch) {
+        return new Date(
+            Number(sqlMatch[1]),
+            Number(sqlMatch[2]) - 1,
+            Number(sqlMatch[3]),
+            Number(sqlMatch[4]),
+            Number(sqlMatch[5]),
+            Number(sqlMatch[6] || '0'),
+            0
+        ).getTime();
+    }
+    return new Date(raw).getTime();
+}
+
+function formatWorkoutDurationClock(totalSeconds) {
+    const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const mins = Math.floor(safe / 60);
+    const secs = safe % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function computeWorkoutLiveTimerState(session, nowMs = Date.now()) {
+    const plannedMin = Number.isFinite(Number(session?.duracion_programada_min)) && Number(session.duracion_programada_min) > 0
+        ? Number(session.duracion_programada_min)
+        : 60;
+    const plannedSeconds = Math.round(plannedMin * 60);
+    const pausedSeconds = Math.max(0, Math.floor(Number(session?.segundos_pausados) || 0));
+    const estado = String(session?.estado || 'programado').trim().toLowerCase();
+
+    let elapsedSeconds = 0;
+    if (estado === 'en_progreso') {
+        if (session?.hora_inicio_real) {
+            const startMs = parseWorkoutDateTimeLocalMs(session.hora_inicio_real);
+            const wall = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
+            elapsedSeconds = Math.max(0, wall - pausedSeconds);
+        } else if (session?.en_progreso_desde) {
+            const sinceMs = parseWorkoutDateTimeLocalMs(session.en_progreso_desde);
+            elapsedSeconds = Number.isFinite(sinceMs) ? Math.max(0, Math.floor((nowMs - sinceMs) / 1000)) : 0;
+        } else {
+            elapsedSeconds = Math.max(0, Math.floor(Number(session?.elapsedSeconds) || 0));
+        }
+    } else if (estado === 'pausado') {
+        const startMs = parseWorkoutDateTimeLocalMs(session?.hora_inicio_real || session?.en_progreso_desde);
+        const pauseMs = parseWorkoutDateTimeLocalMs(session?.pausado_desde);
+        if (Number.isFinite(startMs) && Number.isFinite(pauseMs)) {
+            elapsedSeconds = Math.max(0, Math.floor((pauseMs - startMs) / 1000) - pausedSeconds);
+        } else {
+            elapsedSeconds = Math.max(0, Math.floor(Number(session?.elapsedSeconds) || 0));
+        }
+    } else if (estado === 'completado') {
+        const startMs = parseWorkoutDateTimeLocalMs(session?.hora_inicio_real);
+        const endMs = parseWorkoutDateTimeLocalMs(session?.hora_fin_real);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+            elapsedSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000) - pausedSeconds);
+        } else if (session?.duracion_real_min !== null && session?.duracion_real_min !== undefined) {
+            elapsedSeconds = Math.max(0, Math.round(Number(session.duracion_real_min) * 60));
+        }
+    }
+
+    const remainingSeconds = (estado === 'completado' || estado === 'omitido')
+        ? 0
+        : Math.max(0, plannedSeconds - elapsedSeconds);
+    const progressPct = plannedSeconds > 0
+        ? Math.min(100, Math.max(0, Math.round((elapsedSeconds / plannedSeconds) * 100)))
+        : 0;
+    const timerText = `${formatWorkoutDurationClock(elapsedSeconds)} / ${formatWorkoutDurationClock(plannedSeconds)}`;
+
+    return {
+        estado,
+        plannedSeconds,
+        elapsedSeconds,
+        remainingSeconds,
+        progressPct,
+        timerText
+    };
+}
+
+function stopWorkoutLiveTicker() {
+    if (workoutLiveInterval) {
+        clearInterval(workoutLiveInterval);
+        workoutLiveInterval = null;
+    }
+}
+
+function getWorkoutStatusBadgeLabel(estado) {
+    if (window.DailyHubI18n && typeof window.DailyHubI18n.workoutStatusLabel === 'function') {
+        return window.DailyHubI18n.workoutStatusLabel(estado);
+    }
+    const clean = String(estado || 'programado').toLowerCase();
+    if (clean === 'en_progreso') return tUi('In Progress', 'En progreso');
+    if (clean === 'pausado') return tUi('Paused', 'Pausado');
+    if (clean === 'completado') return tUi('Completed', 'Completado');
+    if (clean === 'omitido') return tUi('Skipped', 'Omitido');
+    return tUi('Scheduled', 'Programado');
+}
+
+function getWorkoutDayShortLabel(dayNum) {
+    const map = {
+        0: ['Sun', 'Dom'],
+        1: ['Mon', 'Lun'],
+        2: ['Tue', 'Mar'],
+        3: ['Wed', 'Mié'],
+        4: ['Thu', 'Jue'],
+        5: ['Fri', 'Vie'],
+        6: ['Sat', 'Sáb']
+    };
+    const pair = map[Number(dayNum)] || ['--', '--'];
+    return tUi(pair[0], pair[1]);
+}
+
+function getSelectedTodayWorkout() {
+    const list = Array.isArray(workoutState.todaySessions) ? workoutState.todaySessions : [];
+    if (list.length === 0) return null;
+    if (workoutState.selectedTodayKey) {
+        const matched = list.find((s) => String(s.id) === String(workoutState.selectedTodayKey));
+        if (matched) return matched;
+    }
+    const preferred = list.find((s) => s.estado === 'en_progreso' || s.estado === 'pausado')
+        || list.find((s) => s.estado === 'programado')
+        || list[0];
+    if (preferred) {
+        workoutState.selectedTodayKey = String(preferred.id);
+    }
+    return preferred || null;
+}
+
+function updateWorkoutLiveTimerDisplay() {
+    const timerEl = document.getElementById('workoutLiveTimer');
+    const barEl = document.getElementById('workoutTimerProgressBar');
+    const hintEl = document.getElementById('workoutLiveTimerHint');
+    const panelEl = document.getElementById('workoutLiveTimerPanel');
+    if (!timerEl) return;
+
+    const session = getSelectedTodayWorkout();
+    if (!session) {
+        const defDur = Number(currentSettings?.workoutDefaultDurationMin) || 60;
+        timerEl.textContent = `00:00 / ${formatWorkoutDurationClock(defDur * 60)}`;
+        if (barEl) barEl.style.width = '0%';
+        if (panelEl) panelEl.classList.remove('is-running');
+        if (hintEl) {
+            hintEl.textContent = tUi(
+                'No workout scheduled for today yet. Click "+ Schedule Today\'s Workout" to add one.',
+                'Sin entrenamiento programado hoy. Toca "+ Programar entrenamiento hoy" para agregar uno.'
+            );
+        }
+        return;
+    }
+
+    const st = computeWorkoutLiveTimerState(session, Date.now());
+    timerEl.textContent = st.timerText;
+    if (barEl) barEl.style.width = `${st.progressPct}%`;
+    if (panelEl) panelEl.classList.toggle('is-running', st.estado === 'en_progreso');
+
+    if (hintEl) {
+        if (st.estado === 'en_progreso') {
+            const remMin = Math.ceil(st.remainingSeconds / 60);
+            hintEl.textContent = st.remainingSeconds > 0
+                ? tUi(`Live timer running · ${remMin} min remaining`, `Cronómetro activo · faltan ${remMin} min`)
+                : tUi('Planned duration reached — finish whenever you are ready!', '¡Meta de duración alcanzada! Termina cuando estés listo.');
+        } else if (st.estado === 'pausado') {
+            hintEl.textContent = tUi('Timer paused — click Resume to continue.', 'Cronómetro en pausa — presiona Reanudar para continuar.');
+        } else if (st.estado === 'completado') {
+            const realMin = session.duracion_real_min ?? Math.max(0, Math.round(st.elapsedSeconds / 60));
+            hintEl.textContent = tUi(`Session completed · ${realMin} min trained`, `Sesión completada · ${realMin} min entrenados`);
+        } else if (st.estado === 'omitido') {
+            hintEl.textContent = tUi('Today is marked as skipped.', 'Hoy está marcado como omitido.');
+        } else {
+            hintEl.textContent = tUi('Ready to start when you begin training.', 'Listo para iniciar cuando comiences a entrenar.');
+        }
+    }
+}
+
+function syncWorkoutLiveTicker() {
+    const activeInProgress = (workoutState.todaySessions || []).some((s) => s && s.estado === 'en_progreso');
+    if (activeInProgress && currentUser && !isCurrentTabSuspended) {
+        if (!workoutLiveInterval) {
+            workoutLiveInterval = setInterval(updateWorkoutLiveTimerDisplay, 1000);
+        }
+    } else {
+        stopWorkoutLiveTicker();
+    }
+}
+
+function renderWorkoutTodayCard() {
+    const todayDate = workoutState.todayDate || formatLocalDate(new Date());
+    const dateBadge = document.getElementById('workoutTodayDateBadge');
+    const statusBadge = document.getElementById('workoutTodayStatusBadge');
+    const tabsEl = document.getElementById('workoutTodaySessionTabs');
+    const titleEl = document.getElementById('workoutTodayTitle');
+    const rangeEl = document.getElementById('workoutTodayScheduleRange');
+    const notesEl = document.getElementById('workoutTodayNotes');
+    const completedBanner = document.getElementById('workoutCompletedBanner');
+    const skippedBanner = document.getElementById('workoutSkippedBanner');
+
+    const grpScheduled = document.getElementById('workoutActionsScheduled');
+    const grpInProg = document.getElementById('workoutActionsInProgress');
+    const grpPaused = document.getElementById('workoutActionsPaused');
+    const grpDone = document.getElementById('workoutActionsCompleted');
+    const grpSkipped = document.getElementById('workoutActionsSkipped');
+    const grpEmpty = document.getElementById('workoutActionsEmpty');
+    const postponeBox = document.getElementById('workoutPostponeControls');
+
+    if (dateBadge) dateBadge.textContent = todayDate;
+
+    const list = Array.isArray(workoutState.todaySessions) ? workoutState.todaySessions : [];
+    const session = getSelectedTodayWorkout();
+
+    if (tabsEl) {
+        if (list.length > 1) {
+            tabsEl.hidden = false;
+            tabsEl.replaceChildren();
+            list.forEach((s) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `workout-session-tab-btn${String(s.id) === String(session?.id) ? ' active' : ''}`;
+                protectUserNode(btn);
+                btn.textContent = `${s.titulo || 'Workout'} (${String(s.hora || s.hora_programada || '').slice(0, 5)})`;
+                btn.addEventListener('click', () => {
+                    workoutState.selectedTodayKey = String(s.id);
+                    renderWorkoutTodayCard();
+                });
+                tabsEl.appendChild(btn);
+            });
+        } else {
+            tabsEl.hidden = true;
+            tabsEl.replaceChildren();
+        }
+    }
+
+    const estado = session ? String(session.estado || 'programado').toLowerCase() : 'empty';
+    if (statusBadge) {
+        statusBadge.className = `workout-status-badge is-${estado === 'empty' ? 'omitido' : estado}`;
+        statusBadge.textContent = session
+            ? getWorkoutStatusBadgeLabel(estado)
+            : tUi('No session', 'Sin sesión');
+    }
+
+    if (titleEl) {
+        protectUserNode(titleEl);
+        titleEl.textContent = session
+            ? (session.titulo || tUi('Workout', 'Entrenamiento'))
+            : tUi('No workout scheduled today', 'Sin entrenamiento programado hoy');
+    }
+
+    if (rangeEl) {
+        if (session) {
+            const startClock = String(session.hora || session.hora_programada || '').slice(0, 5);
+            const endClock = session.endHora || startClock;
+            const durMin = Number(session.duracion_programada_min) || 60;
+            rangeEl.textContent = `${startClock} – ${endClock} · ${durMin} min`;
+        } else {
+            rangeEl.textContent = tUi('Free day / Configure schedule', 'Día libre / Programa una sesión');
+        }
+    }
+
+    if (notesEl) {
+        protectUserNode(notesEl);
+        const cleanNotes = session && session.notas ? String(session.notas).trim() : '';
+        notesEl.hidden = !cleanNotes;
+        notesEl.textContent = cleanNotes;
+    }
+
+    if (completedBanner) {
+        if (session && estado === 'completado') {
+            const startReal = session.hora_inicio_real ? formatClockTime12h(String(session.hora_inicio_real).slice(11, 16)) : '--';
+            const endReal = session.hora_fin_real ? formatClockTime12h(String(session.hora_fin_real).slice(11, 16)) : '--';
+            const realMin = session.duracion_real_min ?? Math.round(computeWorkoutLiveTimerState(session).elapsedSeconds / 60);
+            completedBanner.hidden = false;
+            completedBanner.textContent = tUi(
+                `✅ Completed (${startReal} – ${endReal}) · Real time trained: ${realMin} min`,
+                `✅ Completado (${startReal} – ${endReal}) · Tiempo real entrenado: ${realMin} min`
+            );
+        } else {
+            completedBanner.hidden = true;
+            completedBanner.textContent = '';
+        }
+    }
+
+    if (skippedBanner) {
+        skippedBanner.hidden = !(session && estado === 'omitido');
+    }
+
+    if (grpScheduled) grpScheduled.hidden = estado !== 'programado';
+    if (grpInProg) grpInProg.hidden = estado !== 'en_progreso';
+    if (grpPaused) grpPaused.hidden = estado !== 'pausado';
+    if (grpDone) grpDone.hidden = estado !== 'completado';
+    if (grpSkipped) grpSkipped.hidden = estado !== 'omitido';
+    if (grpEmpty) grpEmpty.hidden = estado !== 'empty';
+    if (postponeBox && estado !== 'programado') {
+        postponeBox.hidden = true;
+    }
+
+    updateWorkoutLiveTimerDisplay();
+    syncWorkoutLiveTicker();
+}
+
+function renderWorkoutScheduleCardUI() {
+    const chkPaused = document.getElementById('chkWorkoutRemindersPaused');
+    const chkEnabled = document.getElementById('chkWorkoutRemindersEnabled');
+    const countBadge = document.getElementById('workoutScheduleCountBadge');
+    const listEl = document.getElementById('workoutScheduleList');
+
+    if (chkPaused) chkPaused.checked = Boolean(currentSettings?.workoutRemindersPaused);
+    if (chkEnabled) chkEnabled.checked = Boolean(currentSettings?.workoutRemindersEnabled);
+
+    const schedule = Array.isArray(currentSettings?.workoutSchedule) ? currentSettings.workoutSchedule : [];
+    if (countBadge) {
+        countBadge.textContent = schedule.length === 1
+            ? tUi('1 session', '1 sesión')
+            : tUi(`${schedule.length} sessions`, `${schedule.length} sesiones`);
+    }
+
+    if (!listEl) return;
+    if (schedule.length === 0) {
+        const emptyP = document.createElement('p');
+        emptyP.className = 'muted-text';
+        emptyP.textContent = tUi(
+            'No workout schedule configured yet. Add variable days and times above.',
+            'Aún no hay horarios de entrenamiento configurados. Agrega días y horas arriba.'
+        );
+        listEl.replaceChildren(emptyP);
+        return;
+    }
+
+    const frag = document.createDocumentFragment();
+    schedule.forEach((slot) => {
+        const card = document.createElement('div');
+        card.className = `workout-slot-card${slot.paused ? ' is-paused' : ''}`;
+
+        const info = document.createElement('div');
+        info.className = 'workout-slot-info';
+
+        const titleRow = document.createElement('div');
+        titleRow.className = 'workout-slot-title-row';
+
+        const titleStrong = document.createElement('strong');
+        protectUserNode(titleStrong);
+        titleStrong.textContent = slot.titulo || tUi('Workout', 'Entrenamiento');
+        titleRow.appendChild(titleStrong);
+
+        const statePill = document.createElement('span');
+        statePill.className = `workout-status-badge ${slot.paused ? 'is-pausado' : 'is-completado'}`;
+        statePill.textContent = slot.paused ? tUi('Paused', 'Pausado') : tUi('Active', 'Activo');
+        titleRow.appendChild(statePill);
+
+        const meta = document.createElement('div');
+        meta.className = 'workout-slot-meta';
+        const daysLabel = (Array.isArray(slot.days) ? slot.days : []).map(getWorkoutDayShortLabel).join(', ');
+        const dur = Number(slot.duracionMin) || 60;
+        const startMin = hhmmToMinutes(slot.hora || '18:00');
+        const endHh = String(Math.floor(((startMin + dur) % 1440) / 60)).padStart(2, '0');
+        const endMm = String(((startMin + dur) % 1440) % 60).padStart(2, '0');
+        meta.textContent = `${daysLabel} · ${slot.hora} – ${endHh}:${endMm} (${dur} min)`;
+
+        info.append(titleRow, meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'workout-slot-actions';
+
+        const btnTogglePause = document.createElement('button');
+        btnTogglePause.type = 'button';
+        btnTogglePause.className = 'btn-secondary btn-small';
+        btnTogglePause.textContent = slot.paused ? tUi('🔔 Activate', '🔔 Activar') : tUi('🔕 Pause', '🔕 Pausar');
+        btnTogglePause.addEventListener('click', () => toggleWorkoutSlotPaused(slot.id, btnTogglePause));
+
+        const btnEdit = document.createElement('button');
+        btnEdit.type = 'button';
+        btnEdit.className = 'btn-secondary btn-small';
+        btnEdit.textContent = tUi('Edit', 'Editar');
+        btnEdit.addEventListener('click', () => openWorkoutSlotFormForEdit(slot));
+
+        const btnDelete = document.createElement('button');
+        btnDelete.type = 'button';
+        btnDelete.className = 'btn-secondary btn-small btn-danger-outline';
+        btnDelete.textContent = tUi('Remove', 'Quitar');
+        btnDelete.addEventListener('click', () => deleteWorkoutSlot(slot.id, btnDelete));
+
+        actions.append(btnTogglePause, btnEdit, btnDelete);
+        card.append(info, actions);
+        frag.appendChild(card);
+    });
+    listEl.replaceChildren(frag);
+}
+
+function getWorkoutHistoryDateWindow() {
+    const todayIso = formatLocalDate(new Date());
+    if (workoutState.historyRangeMode === 'week') {
+        const now = new Date();
+        const monday = getMonday(now);
+        monday.setDate(monday.getDate() + (workoutState.historyWeekOffset * 7));
+        const sunday = new Date(monday);
+        sunday.setDate(monday.getDate() + 6);
+        return { begin: formatLocalDate(monday), end: formatLocalDate(sunday) };
+    }
+    const daysBack = workoutState.historyRangeMode === '30d' ? 29 : 13;
+    const startDt = new Date();
+    startDt.setDate(startDt.getDate() - daysBack);
+    return { begin: formatLocalDate(startDt), end: todayIso };
+}
+
+function renderWorkoutHistoryCard() {
+    const labelEl = document.getElementById('workoutHistoryRangeLabel');
+    const weekNavEl = document.getElementById('workoutHistoryWeekNav');
+    const summaryEl = document.getElementById('workoutHistorySummaryStrip');
+    const listEl = document.getElementById('workoutHistoryList');
+
+    const { begin, end } = getWorkoutHistoryDateWindow();
+    if (labelEl) labelEl.textContent = `${begin} → ${end}`;
+    if (weekNavEl) weekNavEl.hidden = workoutState.historyRangeMode !== 'week';
+
+    const items = [...(Array.isArray(workoutState.historyItems) ? workoutState.historyItems : [])]
+        .filter((item) => item && !item.isScheduledTemplate)
+        .sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')) || String(b.hora_programada || '').localeCompare(String(a.hora_programada || '')));
+
+    const completedItems = items.filter((i) => i.estado === 'completado');
+    const skippedItems = items.filter((i) => i.estado === 'omitido');
+    const totalRealMin = completedItems.reduce((acc, i) => acc + (Number(i.duracion_real_min) || 0), 0);
+
+    if (summaryEl) {
+        summaryEl.replaceChildren();
+        [
+            tUi(`Completed: ${completedItems.length}`, `Completados: ${completedItems.length}`),
+            tUi(`Total trained: ${totalRealMin} min`, `Tiempo entrenado: ${totalRealMin} min`),
+            tUi(`Skipped: ${skippedItems.length}`, `Omitidos: ${skippedItems.length}`)
+        ].forEach((txt) => {
+            const pill = document.createElement('span');
+            pill.className = 'sleep-kpi-pill';
+            pill.textContent = txt;
+            summaryEl.appendChild(pill);
+        });
+    }
+
+    if (!listEl) return;
+    if (items.length === 0) {
+        const emptyP = document.createElement('p');
+        emptyP.className = 'muted-text';
+        emptyP.textContent = tUi(
+            'No workout sessions recorded in this period.',
+            'No hay sesiones de entrenamiento registradas en este periodo.'
+        );
+        listEl.replaceChildren(emptyP);
+        return;
+    }
+
+    const frag = document.createDocumentFragment();
+    items.forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'workout-history-row';
+
+        const main = document.createElement('div');
+        main.className = 'workout-history-row-main';
+
+        const dateDiv = document.createElement('div');
+        dateDiv.className = 'workout-history-row-date';
+        dateDiv.textContent = item.fecha || '--';
+
+        const titleStrong = document.createElement('strong');
+        titleStrong.className = 'workout-history-row-title';
+        protectUserNode(titleStrong);
+        titleStrong.textContent = item.titulo || tUi('Workout', 'Entrenamiento');
+
+        const meta = document.createElement('div');
+        meta.className = 'workout-history-row-meta';
+        const schedStart = String(item.hora || item.hora_programada || '').slice(0, 5);
+        const schedEnd = item.endHora || schedStart;
+        const realStart = item.hora_inicio_real ? String(item.hora_inicio_real).slice(11, 16) : '';
+        const realEnd = item.hora_fin_real ? String(item.hora_fin_real).slice(11, 16) : '';
+        const timePart = (realStart && realEnd)
+            ? tUi(`Actual ${realStart}–${realEnd} (planned ${schedStart}–${schedEnd})`, `Real ${realStart}–${realEnd} (prog. ${schedStart}–${schedEnd})`)
+            : tUi(`Scheduled ${schedStart}–${schedEnd}`, `Programado ${schedStart}–${schedEnd}`);
+        const durPart = item.duracion_real_min !== null && item.duracion_real_min !== undefined
+            ? tUi(`${item.duracion_real_min} / ${item.duracion_programada_min || 60} min`, `${item.duracion_real_min} / ${item.duracion_programada_min || 60} min`)
+            : `${item.duracion_programada_min || 60} min`;
+        meta.textContent = `${timePart} · ${durPart}`;
+        main.append(dateDiv, titleStrong, meta);
+
+        if (item.notas) {
+            const notesDiv = document.createElement('div');
+            notesDiv.className = 'workout-history-row-meta';
+            protectUserNode(notesDiv);
+            notesDiv.textContent = item.notas;
+            main.appendChild(notesDiv);
+        }
+
+        const side = document.createElement('div');
+        side.className = 'workout-history-row-side';
+        const badge = document.createElement('span');
+        badge.className = `workout-status-badge is-${String(item.estado || 'programado').toLowerCase()}`;
+        badge.textContent = getWorkoutStatusBadgeLabel(item.estado);
+        side.appendChild(badge);
+
+        row.append(main, side);
+        frag.appendChild(row);
+    });
+    listEl.replaceChildren(frag);
+}
+
+function renderWorkoutAllSections() {
+    renderWorkoutTodayCard();
+    renderWorkoutScheduleCardUI();
+    renderWorkoutHistoryCard();
+}
+
+async function cargarWorkoutVista({ silent = false } = {}) {
+    if (!currentUser || currentUser.rol !== 'admin') return;
+    const todayIso = formatLocalDate(new Date());
+    workoutState.todayDate = todayIso;
+    const { begin, end } = getWorkoutHistoryDateWindow();
+    const minQuery = begin < todayIso ? begin : todayIso;
+    const maxQuery = end > todayIso ? end : todayIso;
+
+    if (!silent) {
+        setInlineBanner('workoutGlobalStatusBanner', '', '');
+    }
+
+    try {
+        workoutState.loading = true;
+        const res = await fetch(`/api/get-workout?begin=${encodeURIComponent(minQuery)}&end=${encodeURIComponent(maxQuery)}`, {
+            cache: 'no-store'
+        });
+        if (!res.ok) {
+            throw new Error(await res.text().catch(() => `HTTP ${res.status}`));
+        }
+        const rows = await res.json();
+        const allRows = Array.isArray(rows) ? rows : [];
+        workoutState.todaySessions = allRows.filter((r) => String(r.fecha || '').slice(0, 10) === todayIso);
+        workoutState.historyItems = allRows.filter((r) => String(r.fecha || '').slice(0, 10) >= begin && String(r.fecha || '').slice(0, 10) <= end);
+        renderWorkoutAllSections();
+    } catch (err) {
+        if (!silent) {
+            const msg = tServer(err?.message || 'Error loading workout sessions.');
+            setInlineBanner('workoutGlobalStatusBanner', 'err', msg);
+        }
+    } finally {
+        workoutState.loading = false;
+    }
+}
+
+function closeWorkoutConflictModal() {
+    const modal = document.getElementById('workoutConflictModal');
+    if (modal) modal.hidden = true;
+    workoutState.pendingConflict = null;
+    syncModalScrollLock();
+}
+
+function renderWorkoutConflictModalBody() {
+    const ctx = workoutState.pendingConflict;
+    if (!ctx) return;
+
+    const summaryEl = document.getElementById('workoutConflictTargetSummary');
+    const listEl = document.getElementById('workoutConflictItemsList');
+    const sugBox = document.getElementById('workoutConflictSuggestionsBox');
+    const sugList = document.getElementById('workoutConflictSuggestionsList');
+    const skipChk = document.getElementById('chkConflictSkipWorkoutToday');
+    const shiftBtn = document.getElementById('btnWorkoutConflictShiftBlock');
+
+    const conflictData = ctx.conflictData || {};
+    const periodLabel = window.DailyHubI18n?.agendaBlockLabel
+        ? window.DailyHubI18n.agendaBlockLabel(conflictData.affectedPeriod || 'tarde')
+        : (conflictData.affectedPeriod || 'tarde');
+
+    if (summaryEl) {
+        const reqHora = String(ctx.body?.hora_programada || ctx.body?.hora || '').slice(0, 5);
+        const reqFecha = ctx.body?.fecha || workoutState.todayDate || formatLocalDate(new Date());
+        summaryEl.textContent = tUi(
+            `Requested workout on ${reqFecha}${reqHora ? ` at ${reqHora}` : ''} · Affected block: ${periodLabel}`,
+            `Entrenamiento solicitado el ${reqFecha}${reqHora ? ` a las ${reqHora}` : ''} · Bloque afectado: ${periodLabel}`
+        );
+    }
+
+    if (listEl) {
+        listEl.replaceChildren();
+        const conflicts = Array.isArray(conflictData.conflicts) ? conflictData.conflicts : [];
+        conflicts.forEach((item) => {
+            const row = document.createElement('div');
+            row.className = 'workout-conflict-item';
+
+            const left = document.createElement('div');
+            const titleStrong = document.createElement('strong');
+            protectUserNode(titleStrong);
+            titleStrong.textContent = item.titulo || item.actividad || tUi('Agenda Activity', 'Actividad de Agenda');
+            const catMeta = document.createElement('div');
+            catMeta.className = 'muted-text';
+            catMeta.style.fontSize = '0.82rem';
+            const catTxt = item.categoria === 'universidad'
+                ? tUi('University', 'Universidad')
+                : tUi('Personal', 'Personal');
+            const blkTxt = window.DailyHubI18n?.agendaBlockLabel
+                ? window.DailyHubI18n.agendaBlockLabel(item.bloque || conflictData.affectedPeriod)
+                : (item.bloque || '');
+            catMeta.textContent = `${catTxt} · ${blkTxt}`;
+            left.append(titleStrong, catMeta);
+
+            const timeBadge = document.createElement('span');
+            timeBadge.className = 'workout-status-badge is-programado';
+            timeBadge.textContent = item.endHora ? `${item.hora} – ${item.endHora}` : (item.hora || '--');
+
+            row.append(left, timeBadge);
+            listEl.appendChild(row);
+        });
+    }
+
+    if (sugBox && sugList) {
+        const slots = Array.isArray(conflictData.suggestedWorkoutSlots) ? conflictData.suggestedWorkoutSlots : [];
+        if (slots.length > 0) {
+            sugBox.hidden = false;
+            sugList.replaceChildren();
+            slots.forEach((slot) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'suggestion-chip';
+                btn.textContent = `${slot.hora} – ${slot.endHora}`;
+                btn.addEventListener('click', async () => {
+                    const savedCtx = workoutState.pendingConflict;
+                    closeWorkoutConflictModal();
+                    if (!savedCtx) return;
+                    const nextBody = { ...(savedCtx.body || {}), hora_programada: slot.hora };
+                    delete nextBody.offsetMinutes;
+                    delete nextBody.conflictResolution;
+                    await submitWorkoutMutation({
+                        url: savedCtx.url,
+                        method: savedCtx.method || 'POST',
+                        body: nextBody,
+                        successMsg: tUi(`Workout scheduled at ${slot.hora}.`, `Entrenamiento programado a las ${slot.hora}.`)
+                    });
+                });
+                sugList.appendChild(btn);
+            });
+        } else {
+            sugBox.hidden = true;
+            sugList.replaceChildren();
+        }
+    }
+
+    if (skipChk) skipChk.checked = false;
+    if (shiftBtn) {
+        const hasMovable = (Array.isArray(conflictData.conflicts) ? conflictData.conflicts : [])
+            .some((c) => c.estado === 'todo' || c.estado === 'in_progress');
+        shiftBtn.disabled = !hasMovable;
+    }
+}
+
+function openWorkoutConflictModal(pendingCtx) {
+    const modal = document.getElementById('workoutConflictModal');
+    if (!modal) return;
+    workoutState.pendingConflict = pendingCtx;
+    renderWorkoutConflictModalBody();
+    modal.hidden = false;
+    syncModalScrollLock();
+}
+
+async function submitWorkoutMutation({ url, method = 'POST', body = {}, btnEl = null, successMsg = '' }) {
+    const runTask = async () => {
+        try {
+            const data = await submitMutationRequest({
+                url,
+                method,
+                buildBody: () => body,
+                parseJson: true
+            });
+
+            if (data?.item && data.item.id) {
+                workoutState.selectedTodayKey = String(data.item.id);
+            }
+            const todayForm = document.getElementById('workoutTodayForm');
+            if (todayForm) todayForm.hidden = true;
+            const postponeBox = document.getElementById('workoutPostponeControls');
+            if (postponeBox) postponeBox.hidden = true;
+
+            await cargarWorkoutVista({ silent: true });
+
+            if (data?.action === 'shifted_agenda_block' && typeof cargarAgendaSemana === 'function') {
+                cargarAgendaSemana();
+            }
+
+            let toastMsg = successMsg;
+            if (data?.action === 'shifted_agenda_block') {
+                const count = Number(data.cascadedCount) || 0;
+                toastMsg = tUi(
+                    `Workout saved and ${count} agenda activity(s) in this block shifted.`,
+                    `Entrenamiento guardado y ${count} actividad(es) de este bloque recorridas.`
+                );
+            } else if (data?.action === 'kept_agenda') {
+                toastMsg = data.workoutSkipped
+                    ? tUi('Agenda kept intact and today\'s workout marked as skipped.', 'Agenda intacta y entrenamiento de hoy marcado como omitido.')
+                    : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
+            }
+            if (toastMsg) {
+                showToast('ok', toastMsg);
+            }
+            setInlineBanner('workoutGlobalStatusBanner', '', '');
+            return data;
+        } catch (err) {
+            if (err && err.status === 409 && err.payload?.code === 'WORKOUT_AGENDA_CONFLICT') {
+                openWorkoutConflictModal({ url, method, body, conflictData: err.payload });
+                return null;
+            }
+            const msg = tServer(err?.message || 'Error updating workout.');
+            setInlineBanner('workoutGlobalStatusBanner', 'err', msg);
+            showToast('err', msg);
+            return null;
+        }
+    };
+
+    if (btnEl) {
+        return await runWithButtonLock(btnEl, runTask);
+    }
+    return await runTask();
+}
+
+async function persistWorkoutSettingsPatch(patchObj, btnEl = null, successMsg = '') {
+    const runTask = async () => {
+        try {
+            const res = await submitMutationRequest({
+                url: '/api/settings',
+                method: 'PUT',
+                buildBody: () => patchObj,
+                parseJson: true
+            });
+            if (res && res.settings && typeof aplicarSettingsEnEstado === 'function') {
+                aplicarSettingsEnEstado(res.settings);
+            }
+            await cargarWorkoutVista({ silent: true });
+            if (successMsg) showToast('ok', successMsg);
+            return true;
+        } catch (err) {
+            const msg = tServer(err?.message || 'Error saving workout settings.');
+            setInlineBanner('workoutGlobalStatusBanner', 'err', msg);
+            showToast('err', msg);
+            return false;
+        }
+    };
+    return btnEl ? runWithButtonLock(btnEl, runTask) : runTask();
+}
+
+function syncWorkoutSlotDaysPillsUI() {
+    document.querySelectorAll('#workoutSlotDaysPills .workout-day-pill').forEach((btn) => {
+        const d = Number(btn.dataset.day);
+        btn.classList.toggle('active', workoutState.selectedSlotDays.has(d));
+    });
+}
+
+function openWorkoutSlotFormForEdit(slot = null) {
+    const form = document.getElementById('workoutScheduleForm');
+    const idEl = document.getElementById('workoutSlotIdInput');
+    const titleEl = document.getElementById('workoutSlotTitleInput');
+    const horaEl = document.getElementById('workoutSlotHoraInput');
+    const durEl = document.getElementById('workoutSlotDuracionInput');
+    if (!form) return;
+
+    if (slot) {
+        if (idEl) idEl.value = slot.id || '';
+        if (titleEl) titleEl.value = slot.titulo || '';
+        if (horaEl) horaEl.value = slot.hora || '18:00';
+        if (durEl) durEl.value = String(slot.duracionMin || 60);
+        workoutState.selectedSlotDays = new Set(Array.isArray(slot.days) ? slot.days.map(Number) : [1, 3, 5]);
+    } else {
+        if (idEl) idEl.value = '';
+        if (titleEl) titleEl.value = '';
+        if (horaEl) horaEl.value = '18:00';
+        if (durEl) durEl.value = String(currentSettings?.workoutDefaultDurationMin || 60);
+        workoutState.selectedSlotDays = new Set([1, 3, 5]);
+    }
+    syncWorkoutSlotDaysPillsUI();
+    form.hidden = false;
+    if (titleEl) titleEl.focus();
+}
+
+async function toggleWorkoutSlotPaused(slotId, btnEl) {
+    const currentList = Array.isArray(currentSettings?.workoutSchedule) ? currentSettings.workoutSchedule : [];
+    const nextList = currentList.map((s) => (s.id === slotId ? { ...s, paused: !s.paused } : s));
+    await persistWorkoutSettingsPatch(
+        { workoutSchedule: nextList },
+        btnEl,
+        tUi('Workout schedule updated.', 'Horario de entrenamiento actualizado.')
+    );
+}
+
+async function deleteWorkoutSlot(slotId, btnEl) {
+    const currentList = Array.isArray(currentSettings?.workoutSchedule) ? currentSettings.workoutSchedule : [];
+    const nextList = currentList.filter((s) => s.id !== slotId);
+    await persistWorkoutSettingsPatch(
+        { workoutSchedule: nextList },
+        btnEl,
+        tUi('Workout slot removed.', 'Horario de entrenamiento eliminado.')
+    );
+}
+
+function openWorkoutTodayForm({ mode = 'edit', session = null } = {}) {
+    const form = document.getElementById('workoutTodayForm');
+    const idEl = document.getElementById('workoutTodayEditId');
+    const titleEl = document.getElementById('workoutTodayTitleInput');
+    const timeEl = document.getElementById('workoutTodayTimeInput');
+    const durEl = document.getElementById('workoutTodayDurationInput');
+    const notesEl = document.getElementById('workoutTodayNotesInput');
+    if (!form) return;
+
+    const target = mode === 'new' ? null : session;
+    const isNumericId = target && /^\d+$/.test(String(target.id || ''));
+    if (idEl) idEl.value = isNumericId ? String(target.id) : '';
+    if (titleEl) titleEl.value = target?.titulo || tUi('Workout', 'Entrenamiento');
+    if (timeEl) timeEl.value = String(target?.hora || target?.hora_programada || '18:00').slice(0, 5);
+    if (durEl) durEl.value = String(target?.duracion_programada_min || currentSettings?.workoutDefaultDurationMin || 60);
+    if (notesEl) notesEl.value = target?.notas || '';
+    form.hidden = false;
+    if (timeEl) timeEl.focus();
+}
+
+function initWorkoutHandlers() {
+    if (workoutHandlersInitialized || typeof document === 'undefined') return;
+    workoutHandlersInitialized = true;
+
+    const btnRefresh = document.getElementById('btnWorkoutRefresh');
+    if (btnRefresh) {
+        btnRefresh.addEventListener('click', () => cargarWorkoutVista());
+    }
+
+    const btnStart = document.getElementById('btnWorkoutStart');
+    if (btnStart) {
+        btnStart.addEventListener('click', () => {
+            const session = getSelectedTodayWorkout();
+            if (!session) return;
+            submitWorkoutMutation({
+                url: `/api/workout/${encodeURIComponent(session.id)}/start`,
+                body: {},
+                btnEl: btnStart,
+                successMsg: tUi('Workout started! Live timer running.', '¡Entrenamiento iniciado! Cronómetro en vivo activo.')
+            });
+        });
+    }
+
+    const btnPause = document.getElementById('btnWorkoutPause');
+    if (btnPause) {
+        btnPause.addEventListener('click', () => {
+            const session = getSelectedTodayWorkout();
+            if (!session) return;
+            submitWorkoutMutation({
+                url: `/api/workout/${encodeURIComponent(session.id)}/pause`,
+                body: {},
+                btnEl: btnPause,
+                successMsg: tUi('Workout paused.', 'Entrenamiento en pausa.')
+            });
+        });
+    }
+
+    const btnResume = document.getElementById('btnWorkoutResume');
+    if (btnResume) {
+        btnResume.addEventListener('click', () => {
+            const session = getSelectedTodayWorkout();
+            if (!session) return;
+            submitWorkoutMutation({
+                url: `/api/workout/${encodeURIComponent(session.id)}/resume`,
+                body: {},
+                btnEl: btnResume,
+                successMsg: tUi('Workout resumed!', '¡Entrenamiento reanudado!')
+            });
+        });
+    }
+
+    const handleFinishClick = (btnEl) => {
+        const session = getSelectedTodayWorkout();
+        if (!session) return;
+        submitWorkoutMutation({
+            url: `/api/workout/${encodeURIComponent(session.id)}/finish`,
+            body: {},
+            btnEl,
+            successMsg: tUi('Workout completed and real time saved!', '¡Entrenamiento completado y tiempo real guardado!')
+        });
+    };
+    const btnFinish = document.getElementById('btnWorkoutFinish');
+    const btnFinishPaused = document.getElementById('btnWorkoutFinishPaused');
+    if (btnFinish) btnFinish.addEventListener('click', () => handleFinishClick(btnFinish));
+    if (btnFinishPaused) btnFinishPaused.addEventListener('click', () => handleFinishClick(btnFinishPaused));
+
+    const handleSkipClick = (btnEl) => {
+        const session = getSelectedTodayWorkout();
+        const url = session ? `/api/workout/${encodeURIComponent(session.id)}/skip` : '/api/workout/skip';
+        const body = session ? {} : { fecha: workoutState.todayDate || formatLocalDate(new Date()) };
+        submitWorkoutMutation({
+            url,
+            body,
+            btnEl,
+            successMsg: tUi('Workout skipped for today.', 'Entrenamiento omitido por hoy.')
+        });
+    };
+    const btnSkipToday = document.getElementById('btnWorkoutSkipToday');
+    const btnCancelSkip = document.getElementById('btnWorkoutCancelSkip');
+    if (btnSkipToday) btnSkipToday.addEventListener('click', () => handleSkipClick(btnSkipToday));
+    if (btnCancelSkip) btnCancelSkip.addEventListener('click', () => handleSkipClick(btnCancelSkip));
+
+    const postponeBox = document.getElementById('workoutPostponeControls');
+    const btnOpenPostpone = document.getElementById('btnWorkoutOpenPostpone');
+    const btnClosePostpone = document.getElementById('btnWorkoutPostponeClose');
+    if (btnOpenPostpone && postponeBox) {
+        btnOpenPostpone.addEventListener('click', () => {
+            postponeBox.hidden = !postponeBox.hidden;
+        });
+    }
+    if (btnClosePostpone && postponeBox) {
+        btnClosePostpone.addEventListener('click', () => {
+            postponeBox.hidden = true;
+        });
+    }
+
+    const runPostponeMinutes = (minutes, btnEl = null) => {
+        const session = getSelectedTodayWorkout();
+        if (!session) return;
+        const safeMins = Number.parseInt(minutes, 10);
+        if (!Number.isInteger(safeMins) || safeMins < 1 || safeMins > 720) {
+            showToast('err', tUi('Postpone duration must be between 1 and 720 minutes.', 'El tiempo para posponer debe estar entre 1 y 720 minutos.'));
+            return;
+        }
+        submitWorkoutMutation({
+            url: `/api/workout/${encodeURIComponent(session.id)}/postpone`,
+            body: { offsetMinutes: safeMins },
+            btnEl,
+            successMsg: tUi(`Workout postponed by ${safeMins} min.`, `Entrenamiento pospuesto ${safeMins} min.`)
+        });
+    };
+
+    document.querySelectorAll('[data-workout-postpone]').forEach((btn) => {
+        btn.addEventListener('click', () => runPostponeMinutes(btn.dataset.workoutPostpone, btn));
+    });
+
+    const btnPostponeApply = document.getElementById('btnWorkoutPostponeApply');
+    if (btnPostponeApply) {
+        btnPostponeApply.addEventListener('click', () => {
+            const val = Number.parseInt(document.getElementById('workoutPostponeCustomVal')?.value || '0', 10);
+            const unit = document.getElementById('workoutPostponeCustomUnit')?.value || 'minutes';
+            const totalMins = unit === 'hours' ? val * 60 : val;
+            runPostponeMinutes(totalMins, btnPostponeApply);
+        });
+    }
+
+    const btnEditToday = document.getElementById('btnWorkoutEditToday');
+    const btnAddAnotherToday = document.getElementById('btnWorkoutAddAnotherToday');
+    const btnRescheduleToday = document.getElementById('btnWorkoutRescheduleToday');
+    const btnScheduleEmpty = document.getElementById('btnWorkoutScheduleTodayEmpty');
+    const btnCancelTodayForm = document.getElementById('btnCancelWorkoutTodayForm');
+    const todayForm = document.getElementById('workoutTodayForm');
+
+    if (btnEditToday) btnEditToday.addEventListener('click', () => openWorkoutTodayForm({ mode: 'edit', session: getSelectedTodayWorkout() }));
+    if (btnAddAnotherToday) btnAddAnotherToday.addEventListener('click', () => openWorkoutTodayForm({ mode: 'new' }));
+    if (btnRescheduleToday) btnRescheduleToday.addEventListener('click', () => openWorkoutTodayForm({ mode: 'edit', session: getSelectedTodayWorkout() }));
+    if (btnScheduleEmpty) btnScheduleEmpty.addEventListener('click', () => openWorkoutTodayForm({ mode: 'new' }));
+    if (btnCancelTodayForm && todayForm) {
+        btnCancelTodayForm.addEventListener('click', () => { todayForm.hidden = true; });
+    }
+
+    document.querySelectorAll('#workoutTodayDurationChips [data-workout-dur]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+            const durInput = document.getElementById('workoutTodayDurationInput');
+            if (durInput) durInput.value = chip.dataset.workoutDur;
+        });
+    });
+
+    if (todayForm) {
+        todayForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            const btnSave = document.getElementById('btnSaveWorkoutTodayForm');
+            const editId = document.getElementById('workoutTodayEditId')?.value || '';
+            const titulo = String(document.getElementById('workoutTodayTitleInput')?.value || '').trim() || 'Entrenamiento';
+            const horaProgramada = String(document.getElementById('workoutTodayTimeInput')?.value || '').trim();
+            const duracionMin = Number.parseInt(document.getElementById('workoutTodayDurationInput')?.value || '60', 10);
+            const notas = String(document.getElementById('workoutTodayNotesInput')?.value || '').trim();
+            const currentSession = getSelectedTodayWorkout();
+
+            const payload = {
+                fecha: workoutState.todayDate || formatLocalDate(new Date()),
+                titulo,
+                hora_programada: horaProgramada,
+                duracion_programada_min: duracionMin,
+                notas: notas || null,
+                ...(editId ? { id: Number(editId) } : {}),
+                ...(currentSession?.templateId && !editId ? { templateId: currentSession.templateId } : {})
+            };
+
+            submitWorkoutMutation({
+                url: '/api/workout/save-day',
+                body: payload,
+                btnEl: btnSave,
+                successMsg: tUi("Today's workout saved.", 'Sesión de hoy guardada.')
+            });
+        });
+    }
+
+    // Schedule card controls
+    const chkPaused = document.getElementById('chkWorkoutRemindersPaused');
+    if (chkPaused) {
+        chkPaused.addEventListener('change', () => {
+            persistWorkoutSettingsPatch(
+                { workoutRemindersPaused: Boolean(chkPaused.checked) },
+                null,
+                chkPaused.checked
+                    ? tUi('Workout reminders paused.', 'Recordatorios de entrenamiento pausados.')
+                    : tUi('Workout reminders resumed.', 'Recordatorios de entrenamiento activos.')
+            );
+        });
+    }
+
+    const chkEnabled = document.getElementById('chkWorkoutRemindersEnabled');
+    if (chkEnabled) {
+        chkEnabled.addEventListener('change', () => {
+            persistWorkoutSettingsPatch(
+                { workoutRemindersEnabled: Boolean(chkEnabled.checked) },
+                null,
+                chkEnabled.checked
+                    ? tUi('Workout reminders enabled.', 'Recordatorios de entrenamiento activados.')
+                    : tUi('Workout reminders disabled.', 'Recordatorios de entrenamiento desactivados.')
+            );
+        });
+    }
+
+    const btnOpenSlotForm = document.getElementById('btnOpenWorkoutSlotForm');
+    const btnCancelSlotForm = document.getElementById('btnCancelWorkoutSlot');
+    const slotForm = document.getElementById('workoutScheduleForm');
+    if (btnOpenSlotForm) btnOpenSlotForm.addEventListener('click', () => openWorkoutSlotFormForEdit(null));
+    if (btnCancelSlotForm && slotForm) {
+        btnCancelSlotForm.addEventListener('click', () => { slotForm.hidden = true; });
+    }
+
+    document.querySelectorAll('#workoutSlotTitleChips [data-workout-name]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+            const titleEl = document.getElementById('workoutSlotTitleInput');
+            if (titleEl) titleEl.value = chip.dataset.workoutName;
+        });
+    });
+
+    document.querySelectorAll('#workoutSlotDaysPills .workout-day-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const d = Number(btn.dataset.day);
+            if (workoutState.selectedSlotDays.has(d)) {
+                workoutState.selectedSlotDays.delete(d);
+            } else {
+                workoutState.selectedSlotDays.add(d);
+            }
+            syncWorkoutSlotDaysPillsUI();
+        });
+    });
+
+    if (slotForm) {
+        slotForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const btnSave = document.getElementById('btnSaveWorkoutSlot');
+            const days = Array.from(workoutState.selectedSlotDays).sort((a, b) => a - b);
+            if (days.length === 0) {
+                showToast('err', tUi('Select at least one day of the week.', 'Selecciona al menos un día de la semana.'));
+                return;
+            }
+            const slotId = document.getElementById('workoutSlotIdInput')?.value || `wk-${Date.now()}`;
+            const titulo = String(document.getElementById('workoutSlotTitleInput')?.value || '').trim() || 'Entrenamiento';
+            const hora = String(document.getElementById('workoutSlotHoraInput')?.value || '18:00').trim();
+            const duracionMin = Number.parseInt(document.getElementById('workoutSlotDuracionInput')?.value || '60', 10);
+
+            const currentList = Array.isArray(currentSettings?.workoutSchedule) ? [...currentSettings.workoutSchedule] : [];
+            const existingIdx = currentList.findIndex((s) => s.id === slotId);
+            const nextSlot = {
+                id: slotId,
+                titulo,
+                days,
+                hora,
+                duracionMin,
+                paused: existingIdx !== -1 ? Boolean(currentList[existingIdx].paused) : false
+            };
+
+            if (existingIdx !== -1) {
+                currentList[existingIdx] = nextSlot;
+            } else {
+                if (currentList.length >= 14) {
+                    showToast('err', tUi('Maximum 14 workout schedule sessions allowed.', 'Máximo 14 horarios de entrenamiento permitidos.'));
+                    return;
+                }
+                currentList.push(nextSlot);
+            }
+
+            const ok = await persistWorkoutSettingsPatch(
+                { workoutSchedule: currentList },
+                btnSave,
+                tUi('Workout schedule saved.', 'Horario de entrenamiento guardado.')
+            );
+            if (ok) slotForm.hidden = true;
+        });
+    }
+
+    // History range controls
+    const histSelect = document.getElementById('workoutHistoryRangeSelect');
+    const btnHistPrev = document.getElementById('btnWorkoutHistoryPrev');
+    const btnHistToday = document.getElementById('btnWorkoutHistoryToday');
+    const btnHistNext = document.getElementById('btnWorkoutHistoryNext');
+    if (histSelect) {
+        histSelect.addEventListener('change', () => {
+            workoutState.historyRangeMode = histSelect.value || '14d';
+            workoutState.historyWeekOffset = 0;
+            cargarWorkoutVista({ silent: true });
+        });
+    }
+    if (btnHistPrev) {
+        btnHistPrev.addEventListener('click', () => {
+            workoutState.historyWeekOffset -= 1;
+            cargarWorkoutVista({ silent: true });
+        });
+    }
+    if (btnHistToday) {
+        btnHistToday.addEventListener('click', () => {
+            workoutState.historyWeekOffset = 0;
+            cargarWorkoutVista({ silent: true });
+        });
+    }
+    if (btnHistNext) {
+        btnHistNext.addEventListener('click', () => {
+            workoutState.historyWeekOffset += 1;
+            cargarWorkoutVista({ silent: true });
+        });
+    }
+
+    // Conflict modal controls
+    const conflictModal = document.getElementById('workoutConflictModal');
+    const btnCloseConflict = document.getElementById('btnCloseWorkoutConflictModal');
+    const btnCancelConflict = document.getElementById('btnWorkoutConflictCancel');
+    const btnKeepAgenda = document.getElementById('btnWorkoutConflictKeepAgenda');
+    const btnShiftBlock = document.getElementById('btnWorkoutConflictShiftBlock');
+
+    if (btnCloseConflict) btnCloseConflict.addEventListener('click', closeWorkoutConflictModal);
+    if (btnCancelConflict) btnCancelConflict.addEventListener('click', closeWorkoutConflictModal);
+    if (conflictModal) {
+        conflictModal.addEventListener('click', (e) => {
+            if (e.target === conflictModal) closeWorkoutConflictModal();
+        });
+    }
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && conflictModal && !conflictModal.hidden) {
+            closeWorkoutConflictModal();
+        }
+    });
+
+    if (btnKeepAgenda) {
+        btnKeepAgenda.addEventListener('click', async () => {
+            const ctx = workoutState.pendingConflict;
+            if (!ctx) return;
+            const skipToday = Boolean(document.getElementById('chkConflictSkipWorkoutToday')?.checked);
+            closeWorkoutConflictModal();
+            await submitWorkoutMutation({
+                url: ctx.url,
+                method: ctx.method || 'POST',
+                body: {
+                    ...(ctx.body || {}),
+                    conflictResolution: 'keep_agenda',
+                    skipWorkoutOnKeepAgenda: skipToday
+                },
+                btnEl: btnKeepAgenda
+            });
+        });
+    }
+
+    if (btnShiftBlock) {
+        btnShiftBlock.addEventListener('click', async () => {
+            const ctx = workoutState.pendingConflict;
+            if (!ctx) return;
+            closeWorkoutConflictModal();
+            await submitWorkoutMutation({
+                url: ctx.url,
+                method: ctx.method || 'POST',
+                body: {
+                    ...(ctx.body || {}),
+                    conflictResolution: 'shift_agenda_block'
+                },
+                btnEl: btnShiftBlock
+            });
+        });
+    }
+}
+
 function initApp() {
     initTheme();
     actualizarCabecerasDeFecha();
@@ -25022,6 +26245,7 @@ function initApp() {
     initResponsiveTextareas();
     initVersionHistoryHandlers();
     initJournalDownloadHandlers();
+    initWorkoutHandlers();
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange((nextLang, meta) => {
             if (!meta || meta.source !== 'server') {
