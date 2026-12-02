@@ -13705,12 +13705,16 @@ function normalizeAgendaConflictStatusClient(rawEstado, rawCompletada) {
     return 'todo';
 }
 
+function isAgendaNonBlockingStatusClient(rawEstado, rawCompletada) {
+    const st = normalizeAgendaConflictStatusClient(rawEstado, rawCompletada);
+    return st === 'skipped' || st === 'done';
+}
+
 function findAgendaTimeConflict(candidate, existingItems = []) {
     if (!candidate || typeof candidate !== 'object') {
         return { conflict: false, conflictingItem: null };
     }
-    const candState = normalizeAgendaConflictStatusClient(candidate.estado, candidate.completada);
-    if (candState === 'skipped') {
+    if (isAgendaNonBlockingStatusClient(candidate.estado, candidate.completada)) {
         return { conflict: false, conflictingItem: null };
     }
     const candFecha = String(candidate.fecha || '').trim().slice(0, 10);
@@ -13744,8 +13748,7 @@ function findAgendaTimeConflict(candidate, existingItems = []) {
         if (item.id !== undefined && item.id !== null && excludeIds.has(String(item.id))) {
             continue;
         }
-        const itemState = normalizeAgendaConflictStatusClient(item.estado, item.completada);
-        if (itemState === 'skipped') continue;
+        if (isAgendaNonBlockingStatusClient(item.estado, item.completada)) continue;
 
         const itemFecha = String(item.fecha || '').trim().slice(0, 10);
         const itemHora = String(item.hora || '').trim().slice(0, 5);
@@ -13841,8 +13844,22 @@ function computeAgendaReorderTimeBounds({
         Math.min(cleanSiblings.length, Number.isFinite(parsedIdx) ? Math.trunc(parsedIdx) : 0)
     );
 
-    const prevTask = safeIndex > 0 ? cleanSiblings[safeIndex - 1] : null;
-    const nextTask = safeIndex < cleanSiblings.length ? cleanSiblings[safeIndex] : null;
+    let prevTask = null;
+    for (let i = safeIndex - 1; i >= 0; i -= 1) {
+        const cand = cleanSiblings[i];
+        if (cand && !isAgendaNonBlockingStatusClient(cand.estado, cand.completada)) {
+            prevTask = cand;
+            break;
+        }
+    }
+    let nextTask = null;
+    for (let i = safeIndex; i < cleanSiblings.length; i += 1) {
+        const cand = cleanSiblings[i];
+        if (cand && !isAgendaNonBlockingStatusClient(cand.estado, cand.completada)) {
+            nextTask = cand;
+            break;
+        }
+    }
 
     const normBloque = String(targetBloque || '').trim().toLowerCase();
     const personalBlockRanges = {
@@ -13977,7 +13994,10 @@ function computeAgendaReorderTimeBounds({
             }
         }
     } else {
-        suggestedMin = clampMin(suggestedMin, minMin, maxMin);
+        const rawNeighbor = (safeIndex > 0 ? cleanSiblings[safeIndex - 1] : null)
+            || (safeIndex < cleanSiblings.length ? cleanSiblings[safeIndex] : null);
+        const freedMin = rawNeighbor ? parseAgendaHhMmToMinutes(rawNeighbor.hora) : null;
+        suggestedMin = clampMin(freedMin !== null ? freedMin : suggestedMin, minMin, maxMin);
     }
 
     const minTime = formatAgendaMinutesToHhMm(minMin);
@@ -14008,6 +14028,7 @@ function computeAgendaReorderTimeBounds({
 if (typeof window !== 'undefined') {
     window.computeAgendaReorderTimeBounds = computeAgendaReorderTimeBounds;
     window.findAgendaTimeConflict = findAgendaTimeConflict;
+    window.isAgendaNonBlockingStatusClient = isAgendaNonBlockingStatusClient;
 }
 
 function toggleAgendaItem(item, ui = {}, targetEstado = null) {
@@ -14044,8 +14065,18 @@ function toggleAgendaItem(item, ui = {}, targetEstado = null) {
                             : tUi('To Do', 'Por hacer'));
             showToast('ok', tUi(`Activity moved to ${movedLabel}.`, `Actividad movida a ${movedLabel}.`));
         } catch (err) {
+            item.estado = prevEstado;
+            item.completada = prevEstado === 'done' ? 1 : 0;
             if (ui.statusSelect) ui.statusSelect.value = prevEstado;
-            showToast('err', `${tUi('Failed to update activity status', 'Error al actualizar el estado de la actividad')}: ${tServer(err.message)}`);
+            const scrollSnap = typeof captureAgendaScrollSnapshot === 'function' ? captureAgendaScrollSnapshot() : null;
+            if (typeof renderAgendaBoard === 'function') renderAgendaBoard();
+            if (scrollSnap && typeof restoreAgendaScrollSnapshot === 'function') restoreAgendaScrollSnapshot(scrollSnap);
+            const serverMsg = err?.payload?.error || err?.payload?.message;
+            if (err?.status === 409 && serverMsg) {
+                showToast('err', String(serverMsg));
+            } else {
+                showToast('err', `${tUi('Failed to update activity status', 'Error al actualizar el estado de la actividad')}: ${tServer(err.message)}`);
+            }
         }
     }, { extraDisable: [ui.row, ui.checkBtn, ui.statusSelect, ui.postponeBtn, ui.skipBtn, ui.editBtn, ui.delBtn] });
 }
