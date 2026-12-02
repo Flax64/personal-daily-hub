@@ -25168,6 +25168,20 @@ const workoutState = {
 let workoutLiveInterval = null;
 let workoutHandlersInitialized = false;
 
+function hhmmToMinutes(raw) {
+    if (typeof raw !== 'string' && typeof raw !== 'number') return NaN;
+    const m = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(String(raw).trim());
+    if (!m) return NaN;
+    return (Number(m[1]) * 60) + Number(m[2]);
+}
+
+function getMonday(dateObj = new Date()) {
+    const base = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? new Date(dateObj) : new Date();
+    const day = base.getDay();
+    const diffToMonday = day === 0 ? -6 : 1 - day;
+    return new Date(base.getFullYear(), base.getMonth(), base.getDate() + diffToMonday);
+}
+
 function parseWorkoutDateTimeLocalMs(val) {
     if (val === undefined || val === null || val === '') return NaN;
     if (val instanceof Date) return val.getTime();
@@ -25524,7 +25538,8 @@ function renderWorkoutScheduleCardUI() {
         meta.className = 'workout-slot-meta';
         const daysLabel = (Array.isArray(slot.days) ? slot.days : []).map(getWorkoutDayShortLabel).join(', ');
         const dur = Number(slot.duracionMin) || 60;
-        const startMin = hhmmToMinutes(slot.hora || '18:00');
+        const rawStartMin = hhmmToMinutes(slot.hora || '18:00');
+        const startMin = Number.isFinite(rawStartMin) ? rawStartMin : (18 * 60);
         const endHh = String(Math.floor(((startMin + dur) % 1440) / 60)).padStart(2, '0');
         const endMm = String(((startMin + dur) % 1440) % 60).padStart(2, '0');
         meta.textContent = `${daysLabel} · ${slot.hora} – ${endHh}:${endMm} (${dur} min)`;
