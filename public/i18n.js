@@ -924,6 +924,10 @@
         ['💾 Save All ITS Schedule, Residencias, Work & Locations', '💾 Guardar Todo: Horario ITS, Residencias, Trabajo y Ubicaciones'],
 
         // --- Weekly Summary & Psychiatrist ---
+        ['Weekly Summary sections', 'Secciones del Resumen Semanal'],
+        ['Mood States', 'Estados de Ánimo'],
+        ['Crises', 'Crisis'],
+        ['Late Nights & Sleep', 'Desvelos y Sueño'],
         ['Weekly Mood & Sleep Summary', 'Resumen Semanal de Ánimo y Sueño'],
         ['Review emotional patterns across all five daily time blocks alongside restorative sleep metrics.', 'Revisa patrones emocionales en los cinco bloques diarios junto con métricas de descanso, desvelos y crisis.'],
         ['Select a week:', 'Selecciona una semana:'],
