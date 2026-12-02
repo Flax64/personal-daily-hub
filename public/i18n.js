@@ -2160,7 +2160,73 @@
         ['✓ Mark done', '✓ Marcar hecha'],
         ['⏳ 1 hour in progress', '⏳ 1 hora en progreso'],
         ['Pending', 'Pendiente'],
-        ['No Gemini key saved yet (Instant built-in 0-RAM Korean Romanization & EN/KR analyzer active).', 'Aún no hay clave de Gemini guardada (romanizador coreano instantáneo 0-RAM y analizador EN/KR activos).']
+        ['No Gemini key saved yet (Instant built-in 0-RAM Korean Romanization & EN/KR analyzer active).', 'Aún no hay clave de Gemini guardada (romanizador coreano instantáneo 0-RAM y analizador EN/KR activos).'],
+
+        // --- Workout Tracker Module (#view-workout & #workoutConflictModal) ---
+        ['🏋️ Workout', '🏋️ Entrenamiento'],
+        ['Workout Tracker', 'Entrenamiento'],
+        ["Track today's workout with a persistent live timer, configure variable weekly training days, and resolve schedule overlaps with your Weekly Agenda.", 'Lleva tu entrenamiento de hoy con cronómetro en vivo persistente, configura horarios variables por día de la semana y resuelve empalmes con tu Agenda Semanal.'],
+        ['Open Weekly Agenda', 'Abrir Agenda Semanal'],
+        ['Reload workout sessions', 'Recargar sesiones de entrenamiento'],
+        ["Today's Workout Session", 'Sesión de Hoy'],
+        ['Scheduled', 'Programado'],
+        ['Paused', 'Pausado'],
+        ['Ready to start when you begin training.', 'Listo para iniciar cuando comiences a entrenar.'],
+        ['Day Skipped — Agenda slot is free today.', 'Día omitido — El horario queda libre en Agenda hoy.'],
+        ['Day Skipped', 'Día omitido'],
+        ['▶ Start (In Progress)', '▶ Iniciar (En progreso)'],
+        ['⏳ Postpone', '⏳ Posponer'],
+        ['⏭ Skip Today', '⏭ Skipear hoy'],
+        ['✏️ Edit Time / Duration Today', '✏️ Editar hora/duración hoy'],
+        ['⏸ Pause', '⏸ Pausar'],
+        ['✅ Finish Session', '✅ Terminar sesión'],
+        ['⏭ Cancel / Skip', '⏭ Cancelar / Skipear'],
+        ['▶ Resume', '▶ Reanudar'],
+        ['✅ Finish & Save Time', '✅ Terminar y guardar tiempo'],
+        ['+ Log Another Session Today', '+ Registrar otra sesión hoy'],
+        ['↩️ Reschedule Today', '↩️ Reprogramar hoy'],
+        ["+ Schedule Today's Workout", '+ Programar entrenamiento hoy'],
+        ["⏳ Postpone Today's Workout", '⏳ Posponer entrenamiento de hoy'],
+        ['Close postpone controls', 'Cerrar controles para posponer'],
+        ['Custom postpone amount', 'Cantidad personalizada para posponer'],
+        ['Custom postpone unit', 'Unidad personalizada para posponer'],
+        ['Session Title:', 'Título de la sesión:'],
+        ['e.g. Weights / Boxing / Heavy Bag / Cardio', 'ej. Pesas / Box / Saco / Cardio'],
+        ['Scheduled Time:', 'Hora programada:'],
+        ['Duration (10–300 min):', 'Duración (10–300 min):'],
+        ['Session Notes (optional):', 'Notas de la sesión (opcional):'],
+        ['e.g. Upper body + 20 min heavy bag', 'ej. Tren superior + 20 min de saco'],
+        ["Save Today's Session", 'Guardar sesión de hoy'],
+        ['Variable Weekly Workout Schedule', 'Horario Variable de Entrenamiento'],
+        ['+ Add Workout Schedule', '+ Agregar horario de entrenamiento'],
+        ['🔕 Pause workout reminders', '🔕 Pausar recordatorios de entrenamiento'],
+        ['🔔 Enable workout reminders', '🔔 Activar recordatorios de entrenamiento'],
+        ['Routine / Session Name:', 'Nombre de rutina / sesión:'],
+        ['Weights', 'Pesas'],
+        ['Boxing', 'Box'],
+        ['Heavy Bag', 'Saco'],
+        ['Cardio', 'Cardio'],
+        ['Functional', 'Funcional'],
+        ['Days of the Week:', 'Días de la semana:'],
+        ['Workout days of the week', 'Días de entrenamiento en la semana'],
+        ['Start Time:', 'Hora de inicio:'],
+        ['Save Workout Schedule', 'Guardar horario'],
+        ['No workout schedule configured yet. Add variable days and times above.', 'Aún no hay horarios de entrenamiento configurados. Agrega días y horas arriba.'],
+        ['Daily Workout History', 'Historial Diario de Entrenamientos'],
+        ['Workout history range', 'Rango del historial de entrenamiento'],
+        ['Last 14 days', 'Últimos 14 días'],
+        ['Selected week', 'Semana seleccionada'],
+        ['Last 30 days', 'Últimos 30 días'],
+        ['Current Week', 'Semana actual'],
+        ['Loading workout history...', 'Cargando historial de entrenamientos...'],
+        ['No workout sessions recorded in this period.', 'No hay sesiones de entrenamiento registradas en este periodo.'],
+        ['⚠️ Schedule Conflict with Agenda', '⚠️ Empalme de Entrenamiento con Agenda'],
+        ['The selected workout time overlaps with scheduled activities in your Weekly Agenda.', 'El horario elegido para entrenar choca con actividades programadas en tu Agenda Semanal.'],
+        ['Conflicting Agenda Activities:', 'Actividades de Agenda en conflicto:'],
+        ['Or pick a free time slot today:', 'O elige un horario libre hoy:'],
+        ["Also mark today's workout as Skipped", 'Marcar también el entrenamiento de hoy como Omitido'],
+        ['📅 Do Scheduled Agenda Activity', '📅 Hacer la actividad de la agenda'],
+        ['⏩ Shift Activities in This Block', '⏩ Recorrer actividades de este bloque']
     ];
 
     var EN_FROM_KEY = new Map();
@@ -2422,6 +2488,15 @@
         if (status === 'in_progress') return pick('In Progress', 'En progreso');
         if (status === 'skipped') return pick('Skipped', 'Omitida (Skip)');
         return pick('To Do', 'Por hacer');
+    }
+
+    function workoutStatusLabel(status) {
+        var clean = String(status || '').trim().toLowerCase();
+        if (clean === 'en_progreso') return pick('In Progress', 'En progreso');
+        if (clean === 'pausado') return pick('Paused', 'Pausado');
+        if (clean === 'completado') return pick('Completed', 'Completado');
+        if (clean === 'omitido' || clean === 'omitida' || clean === 'skipped') return pick('Skipped', 'Omitido');
+        return pick('Scheduled', 'Programado');
     }
 
     function agendaBlockLabel(blockKey) {
@@ -2891,7 +2966,12 @@
                 [/^Cleaned timestamps \((\d+) lines ready\)\.?$/i, 'Marcas de tiempo limpiadas ($1 líneas listas).'],
                 [/^Playback link mode set to:\s*(.+)$/i, 'Modo de enlace configurado a: $1'],
                 [/^Could not load music catalog:\s*(.+)$/i, 'No se pudo cargar el catálogo musical: $1'],
-                [/^Could not read file:\s*(.+)$/i, 'No se pudo leer el archivo: $1']
+                [/^Could not read file:\s*(.+)$/i, 'No se pudo leer el archivo: $1'],
+                [/^Workout postponement cannot cross midnight \(23:59\)\.?$/i, 'Posponer el entrenamiento no puede cruzar la medianoche (23:59).'],
+                [/^Completed workout cannot be (restarted|skipped|postponed)\.?$/i, 'Un entrenamiento completado no se puede modificar.'],
+                [/^The selected time overlaps another workout session\.?$/i, 'El horario seleccionado se empalma con otro entrenamiento.'],
+                [/^Conflicting agenda activities are already completed and cannot be shifted\.?$/i, 'Las actividades de Agenda en conflicto ya están completadas y no se pueden recorrer.'],
+                [/^No scheduled workout found for the specified date\.?$/i, 'No hay entrenamiento programado para esa fecha.']
             ];
             for (var i = 0; i < rulesEs.length; i++) {
                 if (rulesEs[i][0].test(str)) return str.replace(rulesEs[i][0], rulesEs[i][1]);
@@ -3275,6 +3355,7 @@
         moodLabel: moodLabel,
         sleepQualityLabel: sleepQualityLabel,
         agendaStatusLabel: agendaStatusLabel,
+        workoutStatusLabel: workoutStatusLabel,
         agendaBlockLabel: agendaBlockLabel,
         agendaDayName: agendaDayName,
         crisisTypeLabel: crisisTypeLabel,

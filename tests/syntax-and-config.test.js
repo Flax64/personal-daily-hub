@@ -3454,3 +3454,130 @@ describe('Resumen Semanal (#view-resumen): 3 Sub-Apartados (Estados de Ánimo, C
         assert.match(styleCss, /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?#resumenSubTabs,\s*\.resumen-subtabs\s*\{[\s\S]*?grid-template-columns:\s*1fr;/);
     });
 });
+
+describe('Módulo de Entrenamiento (#view-workout): Etapa 2 Frontend, Cronómetro, Horario Variable, #workoutConflictModal, SSE e i18n EN/ES', () => {
+    it('expone navegación admin-only-nav debajo de sueno, tarjetas #workoutTodayCard/#workoutScheduleCard/#workoutHistoryCard, #workoutConflictModal, estilos responsivos, SSE e i18n EN/ES', () => {
+        const indexHtml = readText('public/index.html');
+        const styleCss = readText('public/style.css');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+
+        // 1. Navegación en sidebar debajo de Sleep Tracker (sueno) y restringida a admin
+        const suenoNavIdx = indexHtml.indexOf('data-view="sueno"');
+        const workoutNavIdx = indexHtml.indexOf('data-view="workout"');
+        const journalNavIdx = indexHtml.indexOf('data-view="journal"');
+        assert.ok(suenoNavIdx > 0 && workoutNavIdx > suenoNavIdx && journalNavIdx > workoutNavIdx,
+            'El botón data-view="workout" debe ubicarse justo debajo de data-view="sueno"');
+        const workoutBtnMatch = indexHtml.match(/<button[^>]*data-view="workout"[^>]*>/);
+        assert.ok(workoutBtnMatch && workoutBtnMatch[0].includes('admin-only-nav'),
+            'El botón de navegación de Entrenamiento debe llevar la clase admin-only-nav para ocultarse al rol psiquiatra');
+
+        // 2. Elementos clave de #view-workout y #workoutConflictModal
+        for (const requiredId of [
+            'id="view-workout"',
+            'id="workoutTodayCard"',
+            'id="workoutLiveTimer"',
+            'id="workoutPostponeControls"',
+            'id="workoutTodayForm"',
+            'id="workoutScheduleCard"',
+            'id="chkWorkoutRemindersPaused"',
+            'id="workoutScheduleForm"',
+            'id="workoutHistoryCard"',
+            'id="workoutConflictModal"',
+            'id="btnWorkoutConflictKeepAgenda"',
+            'id="btnWorkoutConflictShiftBlock"',
+            'id="btnWorkoutConflictCancel"'
+        ]) {
+            assert.ok(indexHtml.includes(requiredId), `public/index.html debe incluir ${requiredId}`);
+        }
+        assert.equal(/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(indexHtml), false,
+            'public/index.html no debe contener scripts inline por CSP strict script-src self');
+
+        // 3. Estilos responsivos y tema unificado --brand-primary en public/style.css
+        for (const cssToken of [
+            '.workout-top-grid',
+            '.workout-live-timer',
+            '.workout-day-pill.active',
+            '.workout-postpone-presets',
+            '.workout-conflict-actions'
+        ]) {
+            assert.ok(styleCss.includes(cssToken), `public/style.css debe definir ${cssToken}`);
+        }
+        assert.match(styleCss, /\.workout-day-pill\.active\s*\{[\s\S]*?var\(--brand-primary\)/);
+        assert.match(styleCss, /@media\s*\(\s*max-width:\s*960px\s*\)\s*\{[\s\S]*?\.workout-top-grid\s*\{[\s\S]*?grid-template-columns:\s*1fr;/);
+
+        // 4. Paridad bilingüe EN <-> ES en public/i18n.js
+        const store = new Map();
+        const sandboxWin = {
+            localStorage: {
+                getItem: (k) => (store.has(k) ? store.get(k) : null),
+                setItem: (k, v) => store.set(k, String(v)),
+                removeItem: (k) => store.delete(k)
+            },
+            document: {
+                readyState: 'complete',
+                documentElement: { lang: 'en', style: {}, setAttribute: () => {}, classList: { add: () => {}, remove: () => {} } },
+                body: null,
+                getElementById: () => null,
+                querySelectorAll: () => [],
+                createTreeWalker: () => ({ nextNode: () => null }),
+                addEventListener: () => {}
+            },
+            addEventListener: () => {}
+        };
+        sandboxWin.window = sandboxWin;
+        const i18nCtx = vm.createContext({
+            window: sandboxWin,
+            document: sandboxWin.document,
+            localStorage: sandboxWin.localStorage,
+            NodeFilter: { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+            MutationObserver: class { observe() {} },
+            console
+        });
+        vm.runInContext(i18nJs, i18nCtx, { filename: 'public/i18n.js' });
+        const i18n = sandboxWin.DailyHubI18n;
+
+        i18n.setLang('es', { silent: true });
+        assert.strictEqual(i18n.translateText('🏋️ Workout'), '🏋️ Entrenamiento');
+        assert.strictEqual(i18n.translateText('▶ Start (In Progress)'), '▶ Iniciar (En progreso)');
+        assert.strictEqual(i18n.translateText('📅 Do Scheduled Agenda Activity'), '📅 Hacer la actividad de la agenda');
+        assert.strictEqual(i18n.translateText('⏩ Shift Activities in This Block'), '⏩ Recorrer actividades de este bloque');
+        assert.strictEqual(i18n.workoutStatusLabel('en_progreso'), 'En progreso');
+
+        i18n.setLang('en', { silent: true });
+        assert.strictEqual(i18n.translateText('🏋️ Entrenamiento'), '🏋️ Workout');
+        assert.strictEqual(i18n.translateText('⚠️ Empalme de Entrenamiento con Agenda'), '⚠️ Schedule Conflict with Agenda');
+        assert.strictEqual(i18n.workoutStatusLabel('completado'), 'Completed');
+
+        // 5. Integración en frontend.js (VALID_VIEWS, SSE, inferSyncScopeFromUrl, modal scroll lock) y cálculo en vivo en VM
+        assert.match(frontendJs, /VALID_VIEWS\s*=\s*new Set\(\[[^\]]*'workout'/);
+        assert.match(frontendJs, /REALTIME_SYNC_SCOPES\s*=\s*\[[^\]]*'workout'/);
+        assert.ok(frontendJs.includes('initWorkoutHandlers();'), 'initApp debe invocar initWorkoutHandlers()');
+        assert.ok(frontendJs.includes('openWorkoutConflictModal(') && frontendJs.includes('syncModalScrollLock();'));
+
+        const fnStart = frontendJs.indexOf('function parseWorkoutDateTimeLocalMs(');
+        const fnEnd = frontendJs.indexOf('function stopWorkoutLiveTicker(', fnStart);
+        assert.ok(fnStart > 0 && fnEnd > fnStart);
+        const timerSandbox = {};
+        vm.runInNewContext(frontendJs.slice(fnStart, fnEnd), timerSandbox);
+
+        const baseStart = new Date(2026, 11, 2, 18, 0, 0).getTime();
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const fmtSql = (ms) => {
+            const d = new Date(ms);
+            return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+        };
+
+        // 30 min transcurridos menos 5 min 45 seg pausados => 24:15 / 60:00
+        const nowSimulated = baseStart + (30 * 60 * 1000);
+        const runningState = timerSandbox.computeWorkoutLiveTimerState({
+            estado: 'en_progreso',
+            duracion_programada_min: 60,
+            hora_inicio_real: fmtSql(baseStart),
+            segundos_pausados: (5 * 60) + 45
+        }, nowSimulated);
+        assert.strictEqual(runningState.elapsedSeconds, (24 * 60) + 15);
+        assert.strictEqual(runningState.timerText, '24:15 / 60:00');
+        assert.strictEqual(runningState.remainingSeconds, (35 * 60) + 45);
+    });
+});
