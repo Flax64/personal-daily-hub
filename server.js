@@ -4519,12 +4519,16 @@ function normalizeAgendaConflictStatus(rawEstado, rawCompletada) {
     return 'todo';
 }
 
+function isAgendaNonBlockingStatus(rawEstado, rawCompletada) {
+    const st = normalizeAgendaConflictStatus(rawEstado, rawCompletada);
+    return st === 'skipped' || st === 'done';
+}
+
 function findAgendaTimeConflict(candidate, existingItems = []) {
     if (!candidate || typeof candidate !== 'object') {
         return { conflict: false, conflictingItem: null };
     }
-    const candState = normalizeAgendaConflictStatus(candidate.estado, candidate.completada);
-    if (candState === 'skipped') {
+    if (isAgendaNonBlockingStatus(candidate.estado, candidate.completada)) {
         return { conflict: false, conflictingItem: null };
     }
     const candFecha = String(candidate.fecha || '').trim().slice(0, 10);
@@ -4559,7 +4563,7 @@ function findAgendaTimeConflict(candidate, existingItems = []) {
             continue;
         }
         const itemState = normalizeAgendaConflictStatus(item.estado, item.completada);
-        if (itemState === 'skipped') continue;
+        if (isAgendaNonBlockingStatus(itemState)) continue;
 
         const itemFecha = item.fecha instanceof Date
             ? item.fecha.toISOString().slice(0, 10)
@@ -4654,6 +4658,7 @@ function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
 }
 
 const WORKOUT_SKIPPED_STATUSES = new Set(['omitido', 'omitida', 'skipped']);
+const WORKOUT_NON_BLOCKING_STATUSES = new Set(['omitido', 'omitida', 'skipped', 'completado', 'completada', 'done']);
 const WORKOUT_SELECT_COLUMNS = `
     id, usuario_id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, titulo,
     TIME_FORMAT(hora_programada, '%H:%i:%s') AS hora_programada,
@@ -4864,6 +4869,7 @@ const MEAL_BREAK_SELECT_COLUMNS = `
 const MEAL_BREAK_TIPOS_VALIDOS = new Set(['meal', 'break', 'nap']);
 const MEAL_BREAK_ESTADOS_VALIDOS = new Set(['programado', 'en_progreso', 'completado', 'omitido']);
 const MEAL_BREAK_SKIPPED_STATUSES = new Set(['omitido', 'omitida', 'skipped']);
+const MEAL_BREAK_NON_BLOCKING_STATUSES = new Set(['omitido', 'omitida', 'skipped', 'completado', 'completada', 'done']);
 
 function normalizeMealBreakDurationMin(rawVal, tipo = 'break', fallback = null) {
     const cleanTipo = MEAL_BREAK_TIPOS_VALIDOS.has(tipo) ? tipo : 'break';
@@ -5141,7 +5147,7 @@ function findWorkoutAndAgendaConflicts({
             continue;
         }
         const itemState = normalizeAgendaConflictStatus(item.estado, item.completada);
-        if (itemState === 'skipped') continue;
+        if (isAgendaNonBlockingStatus(itemState)) continue;
 
         const dayInfo = resolveDayOffset(item.fecha);
         if (!dayInfo.valid) continue;
@@ -5193,7 +5199,7 @@ function findWorkoutAndAgendaConflicts({
             continue;
         }
         const wState = String(w.estado || 'programado').trim().toLowerCase();
-        if (WORKOUT_SKIPPED_STATUSES.has(wState)) continue;
+        if (WORKOUT_NON_BLOCKING_STATUSES.has(wState)) continue;
 
         const dayInfo = resolveDayOffset(w.fecha);
         if (!dayInfo.valid) continue;
@@ -5248,7 +5254,7 @@ function findWorkoutAndAgendaConflicts({
             ? String(m.tipo).trim().toLowerCase()
             : 'break';
         const mState = String(m.estado || 'programado').trim().toLowerCase();
-        if (mTipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(mState)) continue;
+        if (MEAL_BREAK_NON_BLOCKING_STATUSES.has(mState)) continue;
 
         if (exclMealIdStr && m.id !== undefined && m.id !== null && String(m.id).trim() === exclMealIdStr) {
             continue;
@@ -5333,6 +5339,7 @@ function buildCascadeExternalOccupiedSlots(origFecha, nextDayIso, workouts = [],
             fecha,
             hora,
             duracion_min: duracionMin,
+            isFixedBlocker: true,
             estado: 'done',
             completada: 1,
             categoria: '__fixed__',
@@ -5342,12 +5349,12 @@ function buildCascadeExternalOccupiedSlots(origFecha, nextDayIso, workouts = [],
         else nextDay.push(slot);
     };
     for (const w of (Array.isArray(workouts) ? workouts : [])) {
-        if (!w || WORKOUT_SKIPPED_STATUSES.has(String(w.estado || '').toLowerCase()) || w.paused === true) continue;
+        if (!w || WORKOUT_NON_BLOCKING_STATUSES.has(String(w.estado || '').toLowerCase())) continue;
         pushIfDay(w.fecha, w.hora, w.duracion_programada_min, `__wk_occ_${w.id}__`);
     }
     for (const m of (Array.isArray(mealBreaks) ? mealBreaks : [])) {
         if (!m) continue;
-        if ((m.tipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(String(m.estado || '').toLowerCase())) || m.paused === true) continue;
+        if (MEAL_BREAK_NON_BLOCKING_STATUSES.has(String(m.estado || '').toLowerCase()) || m.paused === true) continue;
         pushIfDay(m.fecha, m.hora, m.duracion_min, `__mb_occ_${m.id}__`);
     }
     return { sameDay, nextDay };
@@ -5409,8 +5416,9 @@ function computeSameDayCascadePostpone({
         if (targetIdStr && row.id !== undefined && row.id !== null && String(row.id) === targetIdStr) {
             continue;
         }
+        const isFixed = row.isFixedBlocker === true;
         const st = normalizeAgendaConflictStatus(row.estado, row.completada);
-        if (st === 'skipped') continue;
+        if (!isFixed && isAgendaNonBlockingStatus(st)) continue;
 
         const mRow = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(row.hora || '').trim());
         if (!mRow) continue;
@@ -5419,6 +5427,10 @@ function computeSameDayCascadePostpone({
             ? Number(row.duracion_min)
             : null;
         const rEnd = rDur !== null ? (rStart + rDur) : (rStart + 1);
+        if (isFixed) {
+            occupied.push({ start: rStart, end: rEnd });
+            continue;
+        }
         const rowPeriod = resolveAgendaCascadePeriod(row);
 
         if ((st === 'todo' || st === 'in_progress') && rStart >= oldStartMin && rowPeriod === targetPeriod) {
@@ -5437,8 +5449,9 @@ function computeSameDayCascadePostpone({
         if (targetIdStr && nRow.id !== undefined && nRow.id !== null && String(nRow.id) === targetIdStr) {
             continue;
         }
+        const isFixed = nRow.isFixedBlocker === true;
         const st = normalizeAgendaConflictStatus(nRow.estado, nRow.completada);
-        if (st === 'skipped') continue;
+        if (!isFixed && isAgendaNonBlockingStatus(st)) continue;
         const mRow = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(nRow.hora || '').trim());
         if (!mRow) continue;
         const rStart = 1440 + Number(mRow[1]) * 60 + Number(mRow[2]);
@@ -5983,7 +5996,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 if (check.conflict) {
                     return { conflictItem: check.conflictingItem };
                 }
-                if (occEstado !== 'skipped') {
+                if (!isAgendaNonBlockingStatus(occEstado)) {
                     const workoutCheck = findWorkoutAndAgendaConflicts({
                         fecha: occFecha,
                         startMin: hhmmToMinutes(horaNormalizada),
@@ -6230,7 +6243,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 if (conflictRes.conflict) {
                     return { conflictItem: conflictRes.conflictingItem };
                 }
-                if (estado !== 'skipped') {
+                if (!isAgendaNonBlockingStatus(estado)) {
                     const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
                     const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
                     const workoutCheck = findWorkoutAndAgendaConflicts({
@@ -6425,7 +6438,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 if (check.conflict) {
                     return { conflictItem: check.conflictingItem };
                 }
-                if (plan.targetEstado !== 'skipped') {
+                if (!isAgendaNonBlockingStatus(plan.targetEstado)) {
                     const workoutCheck = findWorkoutAndAgendaConflicts({
                         fecha: plan.targetFecha,
                         startMin: hhmmToMinutes(horaNormalizada),
@@ -6562,7 +6575,8 @@ app.patch('/api/toggle-agenda/:id', apiWriteLimiter.middleware, requireAdmin, pr
 
     try {
         const prevRows = await dbQueryAsync(
-            `SELECT id, completada,
+            `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
+                    bloque, categoria, actividad, duracion_min, completada,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     en_progreso_desde
              FROM RegistrosAgenda
@@ -6585,17 +6599,74 @@ app.patch('/api/toggle-agenda/:id', apiWriteLimiter.middleware, requireAdmin, pr
             ? (prevEstado === 'in_progress' && prevSince ? prevSince : formatMySqlDateTime(new Date()))
             : null;
 
-        await dbQueryAsync(
-            'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
-            [nextEstado, nextCompletada, nextEnProgresoDesde, id]
-        );
+        const isReactivating = isAgendaNonBlockingStatus(prevEstado, prevCompletada) &&
+            !isAgendaNonBlockingStatus(nextEstado, nextCompletada);
 
-        if (nextEstado === 'done' || nextEstado === 'skipped') {
-            await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-        } else if (nextEstado === 'in_progress' && (prevEstado !== 'in_progress' || !prevSince)) {
-            await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-        } else if (nextEstado === 'todo' && prevEstado !== 'todo') {
-            await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+        if (isReactivating) {
+            const cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+            const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
+            const itemFecha = prevRow.fecha instanceof Date
+                ? prevRow.fecha.toISOString().slice(0, 10)
+                : String(prevRow.fecha || '').trim().slice(0, 10);
+            const itemHora = String(prevRow.hora || '').trim().slice(0, 5);
+
+            const reactivateOutcome = await withMySqlTransaction(db, async (queryTx) => {
+                if (/^\d{4}-\d{2}-\d{2}$/.test(itemFecha) && HHMM_REGEX.test(itemHora)) {
+                    const windowRows = await queryAgendaWindowRows(queryTx, itemFecha, itemFecha);
+                    const conflictCheck = findAgendaTimeConflict({
+                        id,
+                        fecha: itemFecha,
+                        hora: itemHora,
+                        duracion_min: prevRow.duracion_min,
+                        estado: nextEstado,
+                        completada: nextCompletada
+                    }, windowRows);
+                    if (conflictCheck.conflict) {
+                        return { conflictItem: conflictCheck.conflictingItem };
+                    }
+
+                    const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
+                    const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
+                    const crossCheck = findWorkoutAndAgendaConflicts({
+                        fecha: itemFecha,
+                        startMin: hhmmToMinutes(itemHora),
+                        durationMin: prevRow.duracion_min,
+                        agendaItems: [],
+                        workoutItems: effectiveWorkouts,
+                        mealBreakItems: effectiveMealBreaks
+                    });
+                    if (crossCheck.workoutConflicts.length > 0) {
+                        return { conflictItem: crossCheck.workoutConflicts[0] };
+                    }
+                    if (crossCheck.mealBreakConflicts.length > 0) {
+                        return { conflictItem: crossCheck.mealBreakConflicts[0] };
+                    }
+                }
+
+                await queryTx(
+                    'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                    [nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                );
+                await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                return { conflictItem: null };
+            });
+
+            if (reactivateOutcome.conflictItem) {
+                return res.status(409).json(buildAgendaConflictResponsePayload(reactivateOutcome.conflictItem, uiLang));
+            }
+        } else {
+            await dbQueryAsync(
+                'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                [nextEstado, nextCompletada, nextEnProgresoDesde, id]
+            );
+
+            if (nextEstado === 'done' || nextEstado === 'skipped') {
+                await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+            } else if (nextEstado === 'in_progress' && (prevEstado !== 'in_progress' || !prevSince)) {
+                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+            } else if (nextEstado === 'todo' && prevEstado !== 'todo') {
+                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+            }
         }
 
         bumpSyncRevision('agenda');
@@ -6734,7 +6805,7 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
 
                     const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, origFecha, finalFecha, settings);
                     const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, origFecha, finalFecha, settings);
-                    if (nextEstado !== 'skipped') {
+                    if (!isAgendaNonBlockingStatus(nextEstado)) {
                         const targetWorkoutCheck = findWorkoutAndAgendaConflicts({
                             fecha: finalFecha,
                             startMin: hhmmToMinutes(finalHora),
@@ -6829,7 +6900,7 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     if (conflictCheck.conflict) {
                         return { conflictItem: conflictCheck.conflictingItem };
                     }
-                    if (nextEstado !== 'skipped') {
+                    if (!isAgendaNonBlockingStatus(nextEstado)) {
                         const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
                         const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, newFecha, settings);
                         const workoutCheck = findWorkoutAndAgendaConflicts({
@@ -6894,7 +6965,7 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                 if (conflictCheck.conflict) {
                     return { conflictItem: conflictCheck.conflictingItem };
                 }
-                if (nextEstado !== 'skipped') {
+                if (!isAgendaNonBlockingStatus(nextEstado)) {
                     const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
                     const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, newFecha, settings);
                     const workoutCheck = findWorkoutAndAgendaConflicts({
@@ -7529,6 +7600,7 @@ async function executeWorkoutScheduleSaveOrPostpone({
                 fecha: targetFecha,
                 hora: targetHoraHhMm,
                 duracion_min: targetDurMin,
+                isFixedBlocker: true,
                 estado: 'done',
                 completada: 1,
                 categoria: '__workout__',
@@ -7538,12 +7610,13 @@ async function executeWorkoutScheduleSaveOrPostpone({
             for (const w of effectiveWorkouts) {
                 if (existingId && Number(w.id) === existingId) continue;
                 if (excludeTemplateId && w.templateId === excludeTemplateId) continue;
-                if (WORKOUT_SKIPPED_STATUSES.has(String(w.estado || '').toLowerCase())) continue;
+                if (WORKOUT_NON_BLOCKING_STATUSES.has(String(w.estado || '').toLowerCase())) continue;
                 const wSlot = {
                     id: `__workout_peer_${w.id}__`,
                     fecha: w.fecha,
                     hora: w.hora,
                     duracion_min: w.duracion_programada_min,
+                    isFixedBlocker: true,
                     estado: 'done',
                     completada: 1,
                     categoria: '__workout__',
@@ -7553,12 +7626,13 @@ async function executeWorkoutScheduleSaveOrPostpone({
                 else if (w.fecha === nextDayIso) currentNextDayRows.push(wSlot);
             }
             for (const m of effectiveMealBreaks) {
-                if ((m.tipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(String(m.estado || '').toLowerCase())) || m.paused === true) continue;
+                if (MEAL_BREAK_NON_BLOCKING_STATUSES.has(String(m.estado || '').toLowerCase()) || m.paused === true) continue;
                 const mSlot = {
                     id: `__meal_break_peer_${m.id}__`,
                     fecha: m.fecha,
                     hora: m.hora,
                     duracion_min: m.duracion_min,
+                    isFixedBlocker: true,
                     estado: 'done',
                     completada: 1,
                     categoria: '__meal_break__',
@@ -7572,7 +7646,7 @@ async function executeWorkoutScheduleSaveOrPostpone({
             for (const period of affectedPeriods) {
                 const overlappingPeriodItems = currentSameDayRows
                     .filter((r) => {
-                        if (String(r.id || '').startsWith('__workout_') || String(r.id || '').startsWith('__meal_break_')) return false;
+                        if (r.isFixedBlocker === true || String(r.id || '').startsWith('__workout_') || String(r.id || '').startsWith('__meal_break_')) return false;
                         const st = normalizeAgendaConflictStatus(r.estado, r.completada);
                         if (st !== 'todo' && st !== 'in_progress') return false;
                         if (resolveAgendaCascadePeriod(r) !== period) return false;
@@ -8651,6 +8725,7 @@ async function executeMealBreakSaveOrPostpone({
                 fecha: targetFecha,
                 hora: targetHoraHhMm,
                 duracion_min: targetDurMin,
+                isFixedBlocker: true,
                 estado: 'done',
                 completada: 1,
                 categoria: '__meal_break__',
@@ -8658,12 +8733,13 @@ async function executeMealBreakSaveOrPostpone({
             });
 
             for (const w of effectiveWorkouts) {
-                if (WORKOUT_SKIPPED_STATUSES.has(String(w.estado || '').toLowerCase()) || w.paused === true) continue;
+                if (WORKOUT_NON_BLOCKING_STATUSES.has(String(w.estado || '').toLowerCase())) continue;
                 const wSlot = {
                     id: `__workout_peer_${w.id}__`,
                     fecha: w.fecha,
                     hora: w.hora,
                     duracion_min: w.duracion_programada_min,
+                    isFixedBlocker: true,
                     estado: 'done',
                     completada: 1,
                     categoria: '__workout__',
@@ -8673,12 +8749,13 @@ async function executeMealBreakSaveOrPostpone({
                 else if (w.fecha === nextDayIso) currentNextDayRows.push(wSlot);
             }
             for (const m of filteredMealsBreaks) {
-                if ((m.tipo !== 'meal' && MEAL_BREAK_SKIPPED_STATUSES.has(String(m.estado || '').toLowerCase())) || m.paused === true) continue;
+                if (MEAL_BREAK_NON_BLOCKING_STATUSES.has(String(m.estado || '').toLowerCase()) || m.paused === true) continue;
                 const mSlot = {
                     id: `__meal_break_peer_${m.id}__`,
                     fecha: m.fecha,
                     hora: m.hora,
                     duracion_min: m.duracion_min,
+                    isFixedBlocker: true,
                     estado: 'done',
                     completada: 1,
                     categoria: '__meal_break__',
@@ -8692,7 +8769,7 @@ async function executeMealBreakSaveOrPostpone({
             for (const period of affectedPeriods) {
                 const overlappingPeriodItems = currentSameDayRows
                     .filter((r) => {
-                        if (String(r.id || '').startsWith('__workout_') || String(r.id || '').startsWith('__meal_break_')) return false;
+                        if (r.isFixedBlocker === true || String(r.id || '').startsWith('__workout_') || String(r.id || '').startsWith('__meal_break_')) return false;
                         const st = normalizeAgendaConflictStatus(r.estado, r.completada);
                         if (st !== 'todo' && st !== 'in_progress') return false;
                         if (resolveAgendaCascadePeriod(r) !== period) return false;
@@ -9007,8 +9084,8 @@ const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
 
         if (targetMode === 'start') {
-            if (prevEstado === 'completado') {
-                return res.status(400).send('Completed meal/break cannot be restarted.');
+            if (prevEstado === 'completado' || prevEstado === 'omitido') {
+                return res.status(400).send('Completed or skipped meal/break cannot be restarted.');
             }
             if (prevEstado === 'en_progreso') {
                 return res.status(400).send('Meal/break is already in progress.');
@@ -21293,6 +21370,7 @@ module.exports = {
     computeAgendaReminderTimeline,
     parseAgendaDurationMin,
     findAgendaTimeConflict,
+    isAgendaNonBlockingStatus,
     findWorkoutAndAgendaConflicts,
     findScheduleCrossConflicts,
     resolveAgendaCascadePeriod,

@@ -3151,15 +3151,22 @@ describe('Agenda V7: Duración opcional, findAgendaTimeConflict, aviso de fin de
         vm.runInNewContext(frontendJs.slice(fnStart, fnEnd), sb);
 
         assert.equal(typeof sb.findAgendaTimeConflict, 'function');
+        assert.equal(typeof sb.isAgendaNonBlockingStatusClient, 'function');
         const existingSample = [
             { id: 10, fecha: '2026-12-21', hora: '10:00', duracion_min: 60, actividad: 'Clase IA', categoria: 'universidad', estado: 'todo' },
             { id: 11, fecha: '2026-12-21', hora: '14:00', duracion_min: null, actividad: 'Llamada', categoria: 'personal', estado: 'todo' },
-            { id: 12, fecha: '2026-12-21', hora: '16:00', duracion_min: 45, actividad: 'Omitida', categoria: 'personal', estado: 'skipped' }
+            { id: 12, fecha: '2026-12-21', hora: '16:00', duracion_min: 45, actividad: 'Omitida', categoria: 'personal', estado: 'skipped' },
+            { id: 13, fecha: '2026-12-21', hora: '17:00', duracion_min: 60, actividad: 'Completada', categoria: 'personal', estado: 'done', completada: 1 },
+            { id: 14, fecha: '2026-12-21', hora: '19:00', duracion_min: 30, actividad: 'En Progreso', categoria: 'personal', estado: 'in_progress' }
         ];
         assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '10:30', estado: 'todo' }, existingSample).conflict, true);
         assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '11:00', duracion_min: 30, estado: 'todo' }, existingSample).conflict, false);
         assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '14:00', estado: 'todo' }, existingSample).conflict, true);
         assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '16:15', estado: 'todo' }, existingSample).conflict, false);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '17:30', estado: 'todo' }, existingSample).conflict, false);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '19:10', estado: 'todo' }, existingSample).conflict, true);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '10:30', estado: 'done', completada: 1 }, existingSample).conflict, false);
+        assert.equal(sb.findAgendaTimeConflict({ fecha: '2026-12-21', hora: '10:30', estado: 'skipped' }, existingSample).conflict, false);
 
         const boundsAfterWithDur = sb.computeAgendaReorderTimeBounds({
             siblings: [{ hora: '13:00', duracion_min: 60, titulo: 'Corregir RFP' }],
@@ -3168,6 +3175,18 @@ describe('Agenda V7: Duración opcional, findAgendaTimeConflict, aviso de fin de
         });
         assert.equal(boundsAfterWithDur.minTime, '14:00');
         assert.equal(boundsAfterWithDur.suggestedTime, '14:00');
+
+        const boundsAfterDoneSibling = sb.computeAgendaReorderTimeBounds({
+            siblings: [
+                { hora: '10:00', duracion_min: 60, titulo: 'Hecha', estado: 'done', completada: 1 },
+                { hora: '11:30', duracion_min: 30, titulo: 'Omitida', estado: 'skipped' }
+            ],
+            insertIndex: 1,
+            targetBloque: 'manana',
+            isPersonal: true
+        });
+        assert.equal(boundsAfterDoneSibling.minTime, '00:00');
+        assert.equal(boundsAfterDoneSibling.maxTime, '11:59');
     });
 });
 

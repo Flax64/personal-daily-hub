@@ -10963,6 +10963,393 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         }
     });
 
+    it('libera horarios de tareas completadas y skipeadas en Agenda/Entrenamiento, bloquea reactivación en conflicto (409) y respeta isFixedBlocker en cascada', async () => {
+        const backupAgenda = [...agendaInserts];
+        const backupWorkout = [...workoutInserts];
+        const backupMealBreak = [...mealBreakInserts];
+        const backupStates = new Map(reminderStatesMap);
+
+        try {
+            agendaInserts.length = 0;
+            workoutInserts.length = 0;
+            mealBreakInserts.length = 0;
+            reminderStatesMap.clear();
+
+            const testDate = '2027-06-14';
+            const cascadeDate = '2027-06-15';
+
+            // 1. Agenda: tarea completada (done) y skipeada (skipped) liberan su horario; reactivar en conflicto -> 409 AGENDA_TIME_CONFLICT
+            const createA = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-A' },
+                body: {
+                    fecha: testDate,
+                    bloque: 'manana',
+                    hora: '10:00',
+                    titulo: 'Tarea A Personal',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 60
+                }
+            });
+            assert.strictEqual(createA.status, 201);
+            const idA = JSON.parse(createA.body).item.id;
+
+            const markADone = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', completada: 1 }
+            });
+            assert.strictEqual(markADone.status, 200);
+            assert.strictEqual(JSON.parse(markADone.body).estado, 'done');
+
+            // Crear actividad B (10:30, 30m, Universidad) sobre A ya completada -> HTTP 201
+            const createB = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-B' },
+                body: {
+                    fecha: testDate,
+                    bloque: 'escuela',
+                    hora: '10:30',
+                    titulo: 'Actividad B Universidad',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createB.status, 201, 'Horario de actividad done debe quedar libre');
+            const idB = JSON.parse(createB.body).item.id;
+            assert.ok(idB > 0);
+
+            // Crear actividad C (15:00, 30m), marcarla skipped y crear D (15:00, 30m) -> HTTP 201
+            const createC = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-C' },
+                body: {
+                    fecha: testDate,
+                    bloque: 'tarde',
+                    hora: '15:00',
+                    titulo: 'Tarea C Omitible',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createC.status, 201);
+            const idC = JSON.parse(createC.body).item.id;
+
+            const markCSkipped = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idC}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'skipped' }
+            });
+            assert.strictEqual(markCSkipped.status, 200);
+
+            const createD = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-D' },
+                body: {
+                    fecha: testDate,
+                    bloque: 'tarde',
+                    hora: '15:00',
+                    titulo: 'Actividad D Tarde',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createD.status, 201, 'Horario de actividad skipped debe quedar libre');
+            const idD = JSON.parse(createD.body).item.id;
+
+            // Crear E activa (10:30, todo) sobre B activa -> HTTP 409 AGENDA_TIME_CONFLICT
+            const clashE = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-E' },
+                body: {
+                    fecha: testDate,
+                    bloque: 'manana',
+                    hora: '10:30',
+                    titulo: 'Actividad E Choque',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 20
+                }
+            });
+            assert.strictEqual(clashE.status, 409);
+            assert.strictEqual(JSON.parse(clashE.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // Reactivar A (done -> todo) mientras B (10:30-11:00) ocupa su horario -> HTTP 409 AGENDA_TIME_CONFLICT
+            const reactivateAToggle = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'todo', completada: 0 }
+            });
+            assert.strictEqual(reactivateAToggle.status, 409);
+            assert.strictEqual(JSON.parse(reactivateAToggle.body).code, 'AGENDA_TIME_CONFLICT');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idA).estado, 'done', 'Estado de A no debe mutar tras 409');
+
+            const reactivateAPut = await request({
+                port,
+                method: 'PUT',
+                reqPath: `/api/update-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: testDate,
+                    bloque: 'manana',
+                    hora: '10:00',
+                    titulo: 'Tarea A Personal',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'todo',
+                    duracion_min: 60
+                }
+            });
+            assert.strictEqual(reactivateAPut.status, 409);
+            assert.strictEqual(JSON.parse(reactivateAPut.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // Reactivar C (skipped -> in_progress) mientras D (15:00) ocupa ese horario -> HTTP 409 AGENDA_TIME_CONFLICT
+            const reactivateCToggle = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idC}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress' }
+            });
+            assert.strictEqual(reactivateCToggle.status, 409);
+            assert.strictEqual(JSON.parse(reactivateCToggle.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // 2. Cruces con Entrenamiento: workout sobre Agenda done/skipped -> 201; Agenda sobre workout completado/omitido -> 201
+            assert.strictEqual((await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idD}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', completada: 1 }
+            })).status, 200);
+
+            const wkOverDoneAndSkipped = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: testDate,
+                    titulo: 'Fuerza 15h',
+                    hora_programada: '15:00',
+                    duracion_programada_min: 60
+                }
+            });
+            assert.strictEqual(wkOverDoneAndSkipped.status, 201, 'Workout no debe chocar con tareas done/skipped');
+            const wkId1 = JSON.parse(wkOverDoneAndSkipped.body).item.id;
+
+            assert.strictEqual((await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId1}/start`,
+                headers: { Cookie: adminCookie },
+                body: {}
+            })).status, 200);
+            assert.strictEqual((await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId1}/finish`,
+                headers: { Cookie: adminCookie },
+                body: {}
+            })).status, 200);
+
+            const agOverCompletedWk = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-ag-over-done-wk' },
+                body: {
+                    fecha: testDate,
+                    bloque: 'tarde',
+                    hora: '15:15',
+                    titulo: 'Lectura tras workout completado',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(agOverCompletedWk.status, 201, 'Entrenamiento completado debe liberar su horario');
+
+            const skipWkDate = '2027-06-16';
+            const wkToSkipRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: skipWkDate,
+                    titulo: 'Cardio 18h',
+                    hora_programada: '18:00',
+                    duracion_programada_min: 45
+                }
+            });
+            assert.strictEqual(wkToSkipRes.status, 201);
+            const wkId2 = JSON.parse(wkToSkipRes.body).item.id;
+
+            assert.strictEqual((await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId2}/skip`,
+                headers: { Cookie: adminCookie },
+                body: {}
+            })).status, 200);
+
+            const agOverSkippedWk = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-ag-over-skip-wk' },
+                body: {
+                    fecha: skipWkDate,
+                    bloque: 'tarde',
+                    hora: '18:00',
+                    titulo: 'Revisión tras workout omitido',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(agOverSkippedWk.status, 201, 'Entrenamiento omitido debe liberar su horario');
+
+            // 3. Cascada al posponer: tarea done conserva su hora intacta pero no bloquea que otra tarea pospuesta ocupe esa hora;
+            //    y bloque fijo sintético isFixedBlocker: true de Entrenamiento sí bloquea durante shift_agenda_block.
+            const createDoneFixed = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-casc-done' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '09:15',
+                    titulo: 'Histórico Completado',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'done',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createDoneFixed.status, 201);
+            const doneFixedId = JSON.parse(createDoneFixed.body).item.id;
+
+            const createMovable = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-casc-move' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'manana',
+                    hora: '09:00',
+                    titulo: 'Tarea Pospuesta',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 15
+                }
+            });
+            assert.strictEqual(createMovable.status, 201);
+            const movableId = JSON.parse(createMovable.body).item.id;
+
+            const postponeIntoDone = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/postpone-agenda/${movableId}`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 15 }
+            });
+            assert.strictEqual(postponeIntoDone.status, 200);
+            assert.strictEqual(JSON.parse(postponeIntoDone.body).hora, '09:15', 'Tarea pospuesta debe poder ocupar las 09:15 liberadas por la tarea done');
+            assert.strictEqual(agendaInserts.find((a) => a.id === doneFixedId).hora, '09:15', 'Tarea done histórica debe mantener intacta su hora original');
+
+            // shift_agenda_block con isFixedBlocker: true empuja actividad activa fuera de 16:00-17:00 hacia hueco libre de tarea done en 17:00
+            const createDone1700 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-shift-done17' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'tarde',
+                    hora: '17:00',
+                    titulo: 'Done a las 17:00',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'done',
+                    duracion_min: 45
+                }
+            });
+            assert.strictEqual(createDone1700.status, 201);
+            const done1700Id = JSON.parse(createDone1700.body).item.id;
+
+            const createTodo1615 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'nonblock-shift-todo1615' },
+                body: {
+                    fecha: cascadeDate,
+                    bloque: 'tarde',
+                    hora: '16:15',
+                    titulo: 'Activa tarde',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(createTodo1615.status, 201);
+            const todo1615Id = JSON.parse(createTodo1615.body).item.id;
+
+            const wkShiftRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: cascadeDate,
+                    titulo: 'Entrenamiento 16h',
+                    hora_programada: '16:00',
+                    duracion_programada_min: 60,
+                    conflictResolution: 'shift_agenda_block'
+                }
+            });
+            assert.strictEqual(wkShiftRes.status, 201);
+            assert.strictEqual(JSON.parse(wkShiftRes.body).action, 'shifted_agenda_block');
+            assert.strictEqual(agendaInserts.find((a) => a.id === todo1615Id).hora, '17:00', 'isFixedBlocker de workout debe empujar la tarea activa fuera de 16:00-17:00 hacia 17:00 libre');
+            assert.strictEqual(agendaInserts.find((a) => a.id === done1700Id).hora, '17:00', 'Tarea done en 17:00 debe conservar su hora histórica');
+        } finally {
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+        }
+    });
+
     it('aplica rate limit contra fuerza bruta en login y saturación DoS en endpoints API', async () => {
         // 1. Fuerza bruta en login (10 intentos fallidos -> el 11° devuelve 429 con Retry-After)
         let blockedLoginRes = null;
