@@ -3248,3 +3248,209 @@ describe('Bitácora de Crisis: Etiquetas Bilingües (EN <-> ES) y Edición Respo
         assert.match(styleCss, /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?\.crisis-type-manage-row\.is-editing\s+\.crisis-type-row-actions\s+button\s*\{[\s\S]*?flex:\s*1\s+1\s+0;[\s\S]*?height:\s*auto;/);
     });
 });
+
+describe('Resumen Semanal (#view-resumen): 3 Sub-Apartados (Estados de Ánimo, Crisis, Desvelos y Sueño) para Admin y Psiquiatra', () => {
+    it('separa #view-resumen en 3 pestañas ordenadas (mood, crisis, sleep), preserva todos los IDs, soporta psiquiatra/admin sin restricción, contadores en vivo, i18n EN/ES y CSS responsivo', () => {
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const styleCss = readText('public/style.css');
+        const i18nJs = readText('public/i18n.js');
+
+        // 1. Extraer sección completa #view-resumen y verificar ausencia de IDs duplicados y preservación de selectores previos
+        const viewStart = indexHtml.indexOf('id="view-resumen"');
+        const viewEnd = indexHtml.indexOf('id="view-medico"', viewStart);
+        assert.ok(viewStart > 0 && viewEnd > viewStart, 'Debe existir #view-resumen antes de #view-medico');
+        const resumenHtml = indexHtml.slice(viewStart, viewEnd);
+
+        const allIdsInIndex = [...indexHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+        const idCounts = new Map();
+        for (const id of allIdsInIndex) {
+            idCounts.set(id, (idCounts.get(id) || 0) + 1);
+        }
+        const duplicatedIds = [...idCounts.entries()].filter(([, cnt]) => cnt > 1).map(([id]) => id);
+        assert.deepEqual(duplicatedIds, [], `IDs duplicados detectados en public/index.html: ${duplicatedIds.join(', ')}`);
+
+        for (const preservedToken of [
+            'id="medicoReadonlyBanner"',
+            'id="resumenCalendarioDia"',
+            'id="btnResumenPrevWeek"',
+            'id="btnResumenTodayWeek"',
+            'id="btnResumenNextWeek"',
+            'id="resumenRangoVisualBadge"',
+            'id="resumenVisualWeekDays"',
+            'id="btnResumenWeekAllDays"',
+            'id="resumenLoadingBanner"',
+            'class="mood-table"',
+            'class="mood-cell"',
+            'class="mood-legend"',
+            'id="resumenSleepSection"',
+            'id="sleepGrid"',
+            'id="resumenSleepDetailsContainer"',
+            'id="resumenSleepCount"',
+            'id="resumenSleepDetailsList"',
+            'id="resumenCrisisSection"',
+            'id="resumenCrisisCount"',
+            'id="resumenCrisisList"'
+        ]) {
+            assert.ok(resumenHtml.includes(preservedToken), `#view-resumen debe conservar intacto ${preservedToken}`);
+        }
+
+        // 2. Verificar barra #resumenSubTabs y los 3 paneles en orden exacto (mood, crisis, sleep)
+        for (const requiredTabToken of [
+            'id="resumenSubTabs"',
+            'role="tablist"',
+            'id="btnResumenTabMood"',
+            'data-resumen-tab="mood"',
+            'id="resumenTabCountMood"',
+            'id="btnResumenTabCrisis"',
+            'data-resumen-tab="crisis"',
+            'id="resumenTabCountCrisis"',
+            'id="btnResumenTabSleep"',
+            'data-resumen-tab="sleep"',
+            'id="resumenTabCountSleep"',
+            'id="resumenPanelMood"',
+            'data-resumen-panel="mood"',
+            'id="resumenPanelCrisis"',
+            'data-resumen-panel="crisis"',
+            'id="resumenPanelSleep"',
+            'data-resumen-panel="sleep"'
+        ]) {
+            assert.ok(resumenHtml.includes(requiredTabToken), `#view-resumen debe incluir ${requiredTabToken}`);
+        }
+
+        const idxFilterCard = resumenHtml.indexOf('resumen-filter-card');
+        const idxSubTabs = resumenHtml.indexOf('id="resumenSubTabs"');
+        const idxTrackerLayout = resumenHtml.indexOf('class="tracker-layout"');
+        const idxBtnMood = resumenHtml.indexOf('id="btnResumenTabMood"');
+        const idxBtnCrisis = resumenHtml.indexOf('id="btnResumenTabCrisis"');
+        const idxBtnSleep = resumenHtml.indexOf('id="btnResumenTabSleep"');
+        const idxPanelMood = resumenHtml.indexOf('id="resumenPanelMood"');
+        const idxPanelCrisis = resumenHtml.indexOf('id="resumenPanelCrisis"');
+        const idxPanelSleep = resumenHtml.indexOf('id="resumenPanelSleep"');
+
+        assert.ok(idxFilterCard < idxSubTabs && idxSubTabs < idxTrackerLayout,
+            '#resumenSubTabs debe ubicarse debajo de .resumen-filter-card y encima de .tracker-layout');
+        assert.ok(idxBtnMood < idxBtnCrisis && idxBtnCrisis < idxBtnSleep,
+            'Los botones de #resumenSubTabs deben seguir el orden mood -> crisis -> sleep');
+        assert.ok(idxPanelMood < idxPanelCrisis && idxPanelCrisis < idxPanelSleep,
+            'Los paneles de .tracker-layout deben seguir el orden mood -> crisis -> sleep');
+        assert.match(resumenHtml, /id="resumenPanelCrisis"[^>]*\bhidden\b/);
+        assert.match(resumenHtml, /id="resumenPanelSleep"[^>]*\bhidden\b/);
+
+        // 3. Verificar setActiveResumenTab sin restricción a admin y actualización de contadores en cargarResumenSemanalActual
+        assert.ok(frontendJs.includes('function setActiveResumenTab('), 'public/frontend.js debe definir setActiveResumenTab()');
+        assert.ok(frontendJs.includes('window.setActiveResumenTab = setActiveResumenTab;'), 'setActiveResumenTab debe exponerse en window');
+
+        const setTabStart = frontendJs.indexOf('function normalizeResumenTabKey(');
+        const setTabEnd = frontendJs.indexOf('function getResumenWeekWindow(', setTabStart);
+        assert.ok(setTabStart > 0 && setTabEnd > setTabStart);
+        const setTabSlice = frontendJs.slice(setTabStart, setTabEnd);
+        assert.equal(/rol\s*[!=]==?\s*['"](?:admin|psiquiatra)['"]/.test(setTabSlice), false,
+            'setActiveResumenTab no debe restringirse por rol (disponible para admin y psiquiatra)');
+
+        const loadStart = frontendJs.indexOf('function cargarResumenSemanalActual(');
+        const loadEnd = frontendJs.indexOf('(function initResumenVisualCalendar(', loadStart);
+        assert.ok(loadStart > 0 && loadEnd > loadStart);
+        const loadBody = frontendJs.slice(loadStart, loadEnd);
+        assert.ok(loadBody.includes('updateResumenTabBadgeCounts({ mood:'), 'cargarResumenSemanalActual debe actualizar contador mood');
+        assert.ok(loadBody.includes('updateResumenTabBadgeCounts({ crisis:'), 'cargarResumenSemanalActual debe actualizar contador crisis');
+        assert.ok(loadBody.includes('sleepSessions:') && loadBody.includes('sleepDesvelos:'), 'cargarResumenSemanalActual debe actualizar contador sleep/desvelos');
+
+        // Prueba funcional aislada en VM de setActiveResumenTab y updateResumenTabBadgeCounts
+        const mkClassList = (initial = []) => {
+            const set = new Set(initial);
+            return {
+                toggle(cls, force) {
+                    const next = force !== undefined ? Boolean(force) : !set.has(cls);
+                    if (next) set.add(cls);
+                    else set.delete(cls);
+                    return next;
+                },
+                add(cls) { set.add(cls); },
+                remove(cls) { set.delete(cls); },
+                contains(cls) { return set.has(cls); }
+            };
+        };
+        const mkTabBtn = (key, active = false) => {
+            const attrs = { 'data-resumen-tab': key, 'aria-selected': active ? 'true' : 'false' };
+            return {
+                tabIndex: active ? 0 : -1,
+                classList: mkClassList(active ? ['active'] : []),
+                getAttribute: (k) => attrs[k] ?? null,
+                setAttribute: (k, v) => { attrs[k] = String(v); }
+            };
+        };
+        const mkBadge = () => {
+            const attrs = {};
+            return {
+                textContent: '0',
+                title: '',
+                classList: mkClassList(),
+                setAttribute: (k, v) => { attrs[k] = String(v); },
+                removeAttribute: (k) => { delete attrs[k]; }
+            };
+        };
+
+        const btnMood = mkTabBtn('mood', true);
+        const btnCrisis = mkTabBtn('crisis', false);
+        const btnSleep = mkTabBtn('sleep', false);
+        const panelMood = { hidden: false };
+        const panelCrisis = { hidden: true };
+        const panelSleep = { hidden: true };
+        const badgeMood = mkBadge();
+        const badgeCrisis = mkBadge();
+        const badgeSleep = mkBadge();
+
+        const domMap = {
+            resumenSubTabs: { querySelectorAll: () => [btnMood, btnCrisis, btnSleep] },
+            resumenPanelMood: panelMood,
+            resumenPanelCrisis: panelCrisis,
+            resumenPanelSleep: panelSleep,
+            resumenTabCountMood: badgeMood,
+            resumenTabCountCrisis: badgeCrisis,
+            resumenTabCountSleep: badgeSleep
+        };
+
+        const vmSandbox = {
+            window: {},
+            document: { getElementById: (id) => domMap[id] || null },
+            protectUserNode: (el) => el,
+            tUi: (en) => en
+        };
+        vmSandbox.window = vmSandbox;
+        const stateStart = frontendJs.indexOf('const VALID_RESUMEN_TABS =');
+        vm.runInNewContext(frontendJs.slice(stateStart, setTabEnd), vmSandbox);
+
+        assert.strictEqual(vmSandbox.setActiveResumenTab('crisis'), 'crisis');
+        assert.strictEqual(panelMood.hidden, true);
+        assert.strictEqual(panelCrisis.hidden, false);
+        assert.strictEqual(panelSleep.hidden, true);
+        assert.strictEqual(btnCrisis.classList.contains('active'), true);
+        assert.strictEqual(btnCrisis.getAttribute('aria-selected'), 'true');
+        assert.strictEqual(btnMood.getAttribute('aria-selected'), 'false');
+
+        assert.strictEqual(vmSandbox.setActiveResumenTab('sleep'), 'sleep');
+        assert.strictEqual(panelSleep.hidden, false);
+        assert.strictEqual(panelCrisis.hidden, true);
+
+        vmSandbox.updateResumenTabBadgeCounts({ mood: 14, crisis: 2, sleepSessions: 5, sleepDesvelos: 2 });
+        assert.strictEqual(badgeMood.textContent, '14');
+        assert.strictEqual(badgeCrisis.textContent, '2');
+        assert.strictEqual(badgeCrisis.classList.contains('is-alert'), true);
+        assert.strictEqual(badgeSleep.textContent, '🦉 2 / 5');
+        assert.strictEqual(badgeSleep.classList.contains('is-desvelo-alert'), true);
+
+        // 4. Traducciones bilingües EN/ES y CSS responsivo de #resumenSubTabs y .resumen-tab-panel
+        for (const pairStr of [
+            "['Mood States', 'Estados de Ánimo']",
+            "['Crises', 'Crisis']",
+            "['Late Nights & Sleep', 'Desvelos y Sueño']"
+        ]) {
+            assert.ok(i18nJs.includes(pairStr), `public/i18n.js debe incluir ${pairStr}`);
+        }
+        assert.match(styleCss, /#resumenSubTabs,\s*\.resumen-subtabs\s*\{[\s\S]*?grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+        assert.match(styleCss, /\.resumen-tab-panel\s*\{[\s\S]*?width:\s*100%/);
+        assert.match(styleCss, /\.resumen-tab-panel\[hidden\]\s*\{[\s\S]*?display:\s*none\s*!important/);
+        assert.match(styleCss, /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?#resumenSubTabs,\s*\.resumen-subtabs\s*\{[\s\S]*?grid-template-columns:\s*1fr;/);
+    });
+});

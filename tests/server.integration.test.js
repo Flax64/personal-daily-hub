@@ -2338,10 +2338,18 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         assert.strictEqual(remSnoozeJson.action, 'snoozed');
         assert.strictEqual(remSnoozeJson.rescheduled, true);
 
-        const sExp1 = formatTzParts(new Date(beforeSnooze + 15 * 60 * 1000), testTz);
-        const sExp2 = formatTzParts(new Date(afterSnooze + 15 * 60 * 1000), testTz);
-        assert.ok(remSnoozeJson.newHora === sExp1.hora || remSnoozeJson.newHora === sExp2.hora);
-        assert.ok(remSnoozeJson.newFecha === sExp1.fecha || remSnoozeJson.newFecha === sExp2.fecha);
+        if (p30Json.fecha > nowLocal.fecha) {
+            const [ph, pm] = p30Json.hora.split(':').map(Number);
+            const totalM = ph * 60 + pm + 15;
+            const expFutureHora = `${String(Math.floor(totalM / 60) % 24).padStart(2, '0')}:${String(totalM % 60).padStart(2, '0')}`;
+            assert.strictEqual(remSnoozeJson.newHora, expFutureHora);
+            assert.strictEqual(remSnoozeJson.newFecha, p30Json.fecha);
+        } else {
+            const sExp1 = formatTzParts(new Date(beforeSnooze + 15 * 60 * 1000), testTz);
+            const sExp2 = formatTzParts(new Date(afterSnooze + 15 * 60 * 1000), testTz);
+            assert.ok(remSnoozeJson.newHora === sExp1.hora || remSnoozeJson.newHora === sExp2.hora);
+            assert.ok(remSnoozeJson.newFecha === sExp1.fecha || remSnoozeJson.newFecha === sExp2.fecha);
+        }
 
         const persistedPersonal = agendaInserts.find((a) => a.id === personalTaskId);
         assert.strictEqual(persistedPersonal.hora, remSnoozeJson.newHora);

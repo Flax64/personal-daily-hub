@@ -2040,6 +2040,11 @@ function showView(viewName, updateHash = true, options = {}) {
             cargarCatalogoMusical();
         }
     } else if (targetView === 'resumen') {
+        if (options.resumenTab && typeof setActiveResumenTab === 'function') {
+            setActiveResumenTab(options.resumenTab);
+        } else if (typeof setActiveResumenTab === 'function') {
+            setActiveResumenTab(resumenCalendarState.activeTab || 'mood');
+        }
         if (typeof cargarResumenSemanalActual === 'function') cargarResumenSemanalActual();
     } else if (targetView === 'agenda') {
         cargarAgendaSemana();
@@ -2192,6 +2197,21 @@ function openReminderTarget(reminder = {}) {
         return;
     }
 
+    if (targetView === 'resumen') {
+        if (reminder.targetDate && /^\d{4}-\d{2}-\d{2}$/.test(reminder.targetDate)) {
+            const [yy, mm, dd] = reminder.targetDate.split('-').map(Number);
+            const parsed = new Date(yy, mm - 1, dd);
+            if (!Number.isNaN(parsed.getTime())) {
+                resumenCalendarState.anchorDate = parsed;
+            }
+        }
+        if (reminder.targetTab && typeof setActiveResumenTab === 'function') {
+            setActiveResumenTab(reminder.targetTab);
+        }
+        showView('resumen', true, { preserveTarget: true, resumenTab: reminder.targetTab || '' });
+        return;
+    }
+
     showView(targetView, true);
 }
 
@@ -2262,7 +2282,11 @@ if (appShell) {
     // In-view shortcut buttons
     document.querySelectorAll('[data-go-view]').forEach(btn => {
         btn.addEventListener('click', () => {
-            showView(btn.getAttribute('data-go-view'));
+            const targetResumenTab = btn.getAttribute('data-go-resumen-tab') || '';
+            if (targetResumenTab && typeof setActiveResumenTab === 'function') {
+                setActiveResumenTab(targetResumenTab);
+            }
+            showView(btn.getAttribute('data-go-view'), true, targetResumenTab ? { resumenTab: targetResumenTab } : {});
         });
     });
 
@@ -2698,13 +2722,118 @@ if (formRegistro) {
 }
 
 // ==========================================
-// WEEKLY SUMMARY LOGIC (INTERACTIVE VISUAL CALENDAR PICKER)
+// WEEKLY SUMMARY LOGIC (INTERACTIVE VISUAL CALENDAR PICKER + 3 SUB-TABS)
 // ==========================================
+const VALID_RESUMEN_TABS = ['mood', 'crisis', 'sleep'];
+
 const resumenCalendarState = {
     anchorDate: new Date(),
     weekStartDay: 1, // 1 = Lunes a Domingo siempre
-    exactDayIso: '' // Si el doctor pulsa un día exacto, filtra ese día; '' = semana completa
+    exactDayIso: '', // Si el doctor pulsa un día exacto, filtra ese día; '' = semana completa
+    activeTab: 'mood',
+    counts: {
+        mood: 0,
+        crisis: 0,
+        sleepSessions: 0,
+        sleepDesvelos: 0
+    }
 };
+
+function normalizeResumenTabKey(rawKey) {
+    const clean = String(rawKey || '').trim().toLowerCase();
+    if (clean === 'crisis' || clean === 'crises') return 'crisis';
+    if (clean === 'sleep' || clean === 'sueno' || clean === 'sueño' || clean === 'desvelos') return 'sleep';
+    return 'mood';
+}
+
+function setActiveResumenTab(tabKey) {
+    const resolvedTab = normalizeResumenTabKey(tabKey);
+    resumenCalendarState.activeTab = resolvedTab;
+
+    const tabsContainer = document.getElementById('resumenSubTabs');
+    if (tabsContainer) {
+        tabsContainer.querySelectorAll('[data-resumen-tab]').forEach((btn) => {
+            const isActive = btn.getAttribute('data-resumen-tab') === resolvedTab;
+            btn.classList.toggle('active', isActive);
+            btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+            btn.tabIndex = isActive ? 0 : -1;
+        });
+    }
+
+    const panelIds = {
+        mood: 'resumenPanelMood',
+        crisis: 'resumenPanelCrisis',
+        sleep: 'resumenPanelSleep'
+    };
+    Object.entries(panelIds).forEach(([key, id]) => {
+        const panelEl = document.getElementById(id);
+        if (panelEl) {
+            panelEl.hidden = key !== resolvedTab;
+        }
+    });
+
+    return resolvedTab;
+}
+
+if (typeof window !== 'undefined') {
+    window.setActiveResumenTab = setActiveResumenTab;
+}
+
+function updateResumenTabBadgeCounts(partial = {}) {
+    if (typeof partial.mood === 'number') {
+        resumenCalendarState.counts.mood = Math.max(0, partial.mood);
+    }
+    if (typeof partial.crisis === 'number') {
+        resumenCalendarState.counts.crisis = Math.max(0, partial.crisis);
+    }
+    if (typeof partial.sleepSessions === 'number') {
+        resumenCalendarState.counts.sleepSessions = Math.max(0, partial.sleepSessions);
+    }
+    if (typeof partial.sleepDesvelos === 'number') {
+        resumenCalendarState.counts.sleepDesvelos = Math.max(0, partial.sleepDesvelos);
+    }
+
+    const { mood, crisis, sleepSessions, sleepDesvelos } = resumenCalendarState.counts;
+
+    const moodBadge = document.getElementById('resumenTabCountMood');
+    if (moodBadge) {
+        protectUserNode(moodBadge);
+        moodBadge.textContent = String(mood);
+        moodBadge.classList.toggle('has-items', mood > 0);
+        moodBadge.title = mood === 1
+            ? tUi('1 mood entry', '1 registro de ánimo')
+            : tUi(`${mood} mood entries`, `${mood} registros de ánimo`);
+    }
+
+    const crisisBadge = document.getElementById('resumenTabCountCrisis');
+    if (crisisBadge) {
+        protectUserNode(crisisBadge);
+        crisisBadge.textContent = String(crisis);
+        crisisBadge.classList.toggle('is-alert', crisis >= 1);
+        crisisBadge.title = crisis === 1
+            ? tUi('1 crisis episode recorded', '1 episodio de crisis registrado')
+            : tUi(`${crisis} crisis episodes recorded`, `${crisis} episodios de crisis registrados`);
+    }
+
+    const sleepBadge = document.getElementById('resumenTabCountSleep');
+    if (sleepBadge) {
+        protectUserNode(sleepBadge);
+        sleepBadge.classList.toggle('is-desvelo-alert', sleepDesvelos >= 1);
+        sleepBadge.classList.toggle('has-items', sleepSessions > 0);
+        if (sleepDesvelos > 0) {
+            sleepBadge.textContent = `🦉 ${sleepDesvelos} / ${sleepSessions}`;
+            sleepBadge.title = tUi(
+                `${sleepDesvelos} late night(s) / ${sleepSessions} sleep session(s)`,
+                `${sleepDesvelos} desvelo(s) / ${sleepSessions} sesión(es) de sueño`
+            );
+        } else {
+            sleepBadge.textContent = String(sleepSessions);
+            sleepBadge.title = sleepSessions === 1
+                ? tUi('1 sleep session (0 late nights)', '1 sesión de sueño (0 desvelos)')
+                : tUi(`${sleepSessions} sleep sessions (0 late nights)`, `${sleepSessions} sesiones de sueño (0 desvelos)`);
+        }
+    }
+}
 
 function getResumenWeekWindow(dateObj, weekStartDay = 1) {
     const base = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? new Date(dateObj) : new Date();
@@ -2826,6 +2955,7 @@ function cargarResumenSemanalActual() {
     const sleepGrid = document.getElementById('sleepGrid');
     if (!stripEl && !sleepGrid) return;
 
+    setActiveResumenTab(resumenCalendarState.activeTab || 'mood');
     renderResumenVisualWeekStrip();
     const win = getResumenWeekWindow(resumenCalendarState.anchorDate, resumenCalendarState.weekStartDay);
     const begin = resumenCalendarState.exactDayIso || win.beginIso;
@@ -2859,8 +2989,10 @@ function cargarResumenSemanalActual() {
         .then(response => response.ok ? response.json() : Promise.reject(new Error('Failed to load moods')))
         .then(registros => {
             if (!resumenTracker.isCurrent(reqToken.seq)) return;
+            const moodList = Array.isArray(registros) ? registros : [];
+            updateResumenTabBadgeCounts({ mood: moodList.length });
             document.querySelectorAll('.mood-cell').forEach(celda => { celda.innerHTML = ''; });
-            registros.forEach(registro => {
+            moodList.forEach(registro => {
                 const fechaObj = new Date(registro.fecha);
                 const nombreDia = diasSemanaEn[fechaObj.getUTCDay()];
                 const celda = document.querySelector(`.mood-cell[data-day="${nombreDia}"][data-time="${registro.momento_dia}"]`);
@@ -2887,7 +3019,12 @@ function cargarResumenSemanalActual() {
             });
         })
         .catch(error => {
-            if (!isAbortError(error)) console.error('Error loading moods:', error);
+            if (!isAbortError(error)) {
+                console.error('Error loading moods:', error);
+                if (resumenTracker.isCurrent(reqToken.seq)) {
+                    updateResumenTabBadgeCounts({ mood: 0 });
+                }
+            }
         })
         .finally(markOneSettled);
 
@@ -3030,8 +3167,12 @@ function cargarResumenSemanalActual() {
                 });
             }
 
+            const totalDesvelos = list.filter(r => r.tipo_registro !== 'siesta' && (Number(r.es_desvelo) === 1 || (r.tipo_registro && r.tipo_registro !== 'normal'))).length;
+            updateResumenTabBadgeCounts({
+                sleepSessions: list.length,
+                sleepDesvelos: totalDesvelos
+            });
             if (sleepResumenCount) {
-                const totalDesvelos = list.filter(r => r.tipo_registro !== 'siesta' && (Number(r.es_desvelo) === 1 || (r.tipo_registro && r.tipo_registro !== 'normal'))).length;
                 const sessLbl = list.length === 1 ? tUi('session', 'sesión') : tUi('sessions', 'sesiones');
                 const desvLbl = totalDesvelos === 1 ? tUi('late night', 'desvelo') : tUi('late nights', 'desvelos');
                 sleepResumenCount.textContent = list.length === 0
@@ -3045,6 +3186,7 @@ function cargarResumenSemanalActual() {
         .catch(error => {
             if (!isAbortError(error) && resumenTracker.isCurrent(reqToken.seq)) {
                 console.error('Error loading sleep logs:', error);
+                updateResumenTabBadgeCounts({ sleepSessions: 0, sleepDesvelos: 0 });
                 if (sleepGrid) sleepGrid.innerHTML = `<p class="muted-text">${tUi('Could not load sleep logs.', 'No se pudieron cargar los registros de sueño.')}</p>`;
                 if (sleepDetailsList) {
                     sleepDetailsList.innerHTML = `<p class="muted-text">${tUi('Could not load sleep & desvelo details.', 'No se pudieron cargar los detalles de sueño y desvelos.')}</p>`;
@@ -3062,8 +3204,9 @@ function cargarResumenSemanalActual() {
         .then(response => response.ok ? response.json() : Promise.reject(new Error('Failed to load crisis logs')))
         .then(registros => {
             if (!resumenTracker.isCurrent(reqToken.seq)) return;
+            const len = Array.isArray(registros) ? registros.length : 0;
+            updateResumenTabBadgeCounts({ crisis: len });
             if (crisisResumenCount) {
-                const len = Array.isArray(registros) ? registros.length : 0;
                 crisisResumenCount.textContent = len === 0
                     ? tUi('No crises recorded in this range', 'Sin episodios registrados en este rango')
                     : `${len} ${len === 1 ? tUi('episode', 'episodio') : tUi('episodes', 'episodios')}`;
@@ -3071,9 +3214,12 @@ function cargarResumenSemanalActual() {
             renderCrisisCards(crisisResumenList, registros, { allowDelete: false });
         })
         .catch(error => {
-            if (!isAbortError(error) && resumenTracker.isCurrent(reqToken.seq) && crisisResumenList) {
+            if (!isAbortError(error) && resumenTracker.isCurrent(reqToken.seq)) {
                 console.error('Error loading crisis logs:', error);
-                crisisResumenList.innerHTML = `<p class="muted-text">${tUi('Could not load crisis logs for this range.', 'No se pudieron cargar los registros de crisis.')}</p>`;
+                updateResumenTabBadgeCounts({ crisis: 0 });
+                if (crisisResumenList) {
+                    crisisResumenList.innerHTML = `<p class="muted-text">${tUi('Could not load crisis logs for this range.', 'No se pudieron cargar los registros de crisis.')}</p>`;
+                }
             }
         })
         .finally(markOneSettled);
@@ -3085,6 +3231,45 @@ function cargarResumenSemanalActual() {
     const btnTodayWk = document.getElementById('btnResumenTodayWeek');
     const btnNextWk = document.getElementById('btnResumenNextWeek');
     const btnAllDays = document.getElementById('btnResumenWeekAllDays');
+    const subTabsBar = document.getElementById('resumenSubTabs');
+
+    if (subTabsBar) {
+        subTabsBar.addEventListener('click', (e) => {
+            const tabBtn = e.target?.closest?.('[data-resumen-tab]');
+            if (!tabBtn) return;
+            setActiveResumenTab(tabBtn.getAttribute('data-resumen-tab'));
+        });
+        subTabsBar.addEventListener('keydown', (e) => {
+            const currentBtn = e.target?.closest?.('[data-resumen-tab]');
+            if (!currentBtn) return;
+            const buttons = Array.from(subTabsBar.querySelectorAll('[data-resumen-tab]'));
+            const curIdx = buttons.indexOf(currentBtn);
+            if (curIdx === -1) return;
+            let nextIdx = -1;
+            if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % buttons.length;
+            else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + buttons.length) % buttons.length;
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = buttons.length - 1;
+            if (nextIdx >= 0) {
+                e.preventDefault();
+                const targetBtn = buttons[nextIdx];
+                setActiveResumenTab(targetBtn.getAttribute('data-resumen-tab'));
+                targetBtn.focus();
+            }
+        });
+    }
+
+    try {
+        const initParams = new URLSearchParams(window.location.search);
+        const initialRTab = initParams.get('rTab');
+        if (initialRTab && (!initParams.get('rView') || initParams.get('rView') === 'resumen')) {
+            setActiveResumenTab(initialRTab);
+        } else {
+            setActiveResumenTab('mood');
+        }
+    } catch (_) {
+        setActiveResumenTab('mood');
+    }
 
     if (!calDiaInput && !document.getElementById('resumenVisualWeekDays')) return;
 
@@ -3189,8 +3374,7 @@ function renderSleepDetailCards(container, rows = []) {
         return Number(b.id || 0) - Number(a.id || 0);
     });
 
-    const fragment = document.createDocumentFragment();
-    list.forEach(item => {
+    const buildSleepDetailCard = (item) => {
         const tipo = item.tipo_registro || 'normal';
         const isTotal = tipo === 'desvelo_total';
         const isNap = tipo === 'siesta';
@@ -3238,8 +3422,68 @@ function renderSleepDetailCards(container, rows = []) {
             card.appendChild(noteP);
         }
 
-        fragment.appendChild(card);
+        return card;
+    };
+
+    const desveloItems = [];
+    const regularItems = [];
+    let totalHoursSum = 0;
+    let totalAllNightersCount = 0;
+
+    list.forEach((item) => {
+        const tipo = item.tipo_registro || 'normal';
+        const isNap = tipo === 'siesta';
+        const isDesvelo = !isNap && (Number(item.es_desvelo) === 1 || tipo !== 'normal');
+        totalHoursSum += parseFloat(item.horas) || 0;
+        if (tipo === 'desvelo_total') totalAllNightersCount += 1;
+        if (isDesvelo) desveloItems.push(item);
+        else regularItems.push(item);
     });
+
+    const fragment = document.createDocumentFragment();
+
+    const kpiStrip = document.createElement('div');
+    kpiStrip.className = 'sleep-summary-kpi-bar';
+    const kpiTotalHours = document.createElement('span');
+    kpiTotalHours.className = 'sleep-kpi-pill';
+    kpiTotalHours.textContent = tUi(
+        `🌙 Total slept: ${formatHoursMinutes(totalHoursSum)}`,
+        `🌙 Total dormido: ${formatHoursMinutes(totalHoursSum)}`
+    );
+    const kpiDesvelos = document.createElement('span');
+    kpiDesvelos.className = `sleep-kpi-pill${desveloItems.length > 0 ? ' is-desvelo' : ''}`;
+    const allNighterSuffix = totalAllNightersCount > 0
+        ? tUi(` (${totalAllNightersCount} all-nighter)`, ` (${totalAllNightersCount} sin dormir)`)
+        : '';
+    kpiDesvelos.textContent = tUi(
+        `🦉 Late nights / Desvelos: ${desveloItems.length}${allNighterSuffix}`,
+        `🦉 Desvelos registrados: ${desveloItems.length}${allNighterSuffix}`
+    );
+    const kpiRegular = document.createElement('span');
+    kpiRegular.className = 'sleep-kpi-pill';
+    kpiRegular.textContent = tUi(
+        `🛌 Regular sleep & naps: ${regularItems.length}`,
+        `🛌 Sueño normal y siestas: ${regularItems.length}`
+    );
+    kpiStrip.append(kpiDesvelos, kpiTotalHours, kpiRegular);
+    fragment.appendChild(kpiStrip);
+
+    const appendGroup = (groupItems, groupClass, titleEn, titleEs) => {
+        if (!groupItems.length) return;
+        const groupBox = document.createElement('div');
+        groupBox.className = `sleep-detail-group ${groupClass}`;
+        const groupHeading = document.createElement('h5');
+        groupHeading.className = 'sleep-detail-group-title';
+        groupHeading.textContent = `${tUi(titleEn, titleEs)} (${groupItems.length})`;
+        groupBox.appendChild(groupHeading);
+        groupItems.forEach((entry) => {
+            groupBox.appendChild(buildSleepDetailCard(entry));
+        });
+        fragment.appendChild(groupBox);
+    };
+
+    appendGroup(desveloItems, 'is-desvelos-group', '🦉 Late Nights & All-Nighters', '🦉 Desvelos y Madrugadas');
+    appendGroup(regularItems, 'is-regular-group', '🌙 Regular Sleep & Naps', '🌙 Sueño Normal y Siestas');
 
     container.replaceChildren(fragment);
 }
@@ -16810,6 +17054,11 @@ function enterAppSession(user) {
         }
 
         if (isPsiquiatra) {
+            const medicoParams = new URLSearchParams(window.location.search);
+            const medicoTab = medicoParams.get('rTab');
+            if (medicoTab && typeof setActiveResumenTab === 'function') {
+                setActiveResumenTab(medicoTab);
+            }
             if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
                 history.replaceState({ view: 'resumen' }, '', `${window.location.pathname}#resumen`);
             }
@@ -23900,6 +24149,9 @@ function refreshDynamicLanguageViews(forcedLang = '') {
 
     if (typeof renderResumenVisualWeekStrip === 'function') {
         renderResumenVisualWeekStrip();
+    }
+    if (typeof updateResumenTabBadgeCounts === 'function') {
+        updateResumenTabBadgeCounts();
     }
     if (typeof renderCrisisTypePills === 'function') {
         renderCrisisTypePills();
