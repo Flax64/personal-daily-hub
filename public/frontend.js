@@ -18013,6 +18013,12 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (typeof renderCrisisTypePills === 'function') {
         renderCrisisTypePills();
     }
+    if (typeof refreshCrisisTypesModalUI === 'function') {
+        refreshCrisisTypesModalUI();
+    }
+    if (fromRemoteSync && document.querySelector('.app-view.active')?.id === 'view-crisis' && typeof cargarCrisisRecientes === 'function') {
+        cargarCrisisRecientes();
+    }
     if (typeof updateJournalDownloadPasswordStatusUI === 'function') {
         updateJournalDownloadPasswordStatusUI();
     }
@@ -22695,6 +22701,266 @@ function formatCrisisDateLabel(rawFecha) {
         : d.toLocaleDateString(tLocale(), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
 }
 
+let lastLoadedCrisisRecentRows = null;
+let refreshCrisisTypesModalUI = () => {};
+
+const DEFAULT_CRISIS_EPISODE_TYPES_UI = [
+    { id: 'estres', label: 'Estrés', labelEs: 'Estrés', labelEn: 'Stress', icon: '😣' },
+    { id: 'ira_rabia', label: 'Ira / Rabia', labelEs: 'Ira / Rabia', labelEn: 'Anger / Rage', icon: '😠' },
+    { id: 'ansiedad', label: 'Ansiedad', labelEs: 'Ansiedad', labelEn: 'Anxiety', icon: '😰' },
+    { id: 'panico', label: 'Pánico', labelEs: 'Pánico', labelEn: 'Panic', icon: '🫨' },
+    { id: 'llanto_sobrecarga', label: 'Llanto / Sobrecarga', labelEs: 'Llanto / Sobrecarga', labelEn: 'Crying / Overload', icon: '😢' },
+    { id: 'bloqueo_saturacion', label: 'Bloqueo / Saturación', labelEs: 'Bloqueo / Saturación', labelEn: 'Shutdown / Overwhelmed', icon: '🧱' },
+    { id: 'insomnio_agitacion', label: 'Insomnio / Agitación', labelEs: 'Insomnio / Agitación', labelEn: 'Insomnia / Restlessness', icon: '🌘' },
+    { id: 'tristeza_desanimo', label: 'Tristeza / Desánimo', labelEs: 'Tristeza / Desánimo', labelEn: 'Sadness / Low Mood', icon: '😔' },
+    { id: 'frustracion_impotencia', label: 'Frustración / Impotencia', labelEs: 'Frustración / Impotencia', labelEn: 'Frustration / Helplessness', icon: '😤' },
+    { id: 'agotamiento_mental', label: 'Agotamiento Mental', labelEs: 'Agotamiento Mental', labelEn: 'Mental Exhaustion', icon: '🪫' }
+];
+
+const CRISIS_UI_LEXICON_PAIRS = [
+    ['Stress', 'Estrés'],
+    ['Anger / Rage', 'Ira / Rabia'],
+    ['Anxiety', 'Ansiedad'],
+    ['Panic', 'Pánico'],
+    ['Crying / Overload', 'Llanto / Sobrecarga'],
+    ['Shutdown / Overwhelmed', 'Bloqueo / Saturación'],
+    ['Insomnia / Restlessness', 'Insomnio / Agitación'],
+    ['Sadness / Low Mood', 'Tristeza / Desánimo'],
+    ['Frustration / Helplessness', 'Frustración / Impotencia'],
+    ['Mental Exhaustion', 'Agotamiento Mental'],
+    ['Panic Attack', 'Ataque de Pánico'],
+    ['Anxiety Attack', 'Ataque de Ansiedad'],
+    ['Social Anxiety', 'Ansiedad Social'],
+    ['Acute Stress', 'Estrés Agudo'],
+    ['Academic Stress', 'Estrés Académico'],
+    ['Work Stress', 'Estrés Laboral'],
+    ['Chronic Stress', 'Estrés Crónico'],
+    ['Severe Stress', 'Estrés Severo'],
+    ['Severe Anxiety', 'Ansiedad Severa'],
+    ['Burnout', 'Agotamiento'],
+    ['Exhaustion', 'Agotamiento'],
+    ['Sensory Overload', 'Sobrecarga Sensorial'],
+    ['Emotional Overload', 'Sobrecarga Emocional'],
+    ['Overload', 'Sobrecarga'],
+    ['Overwhelmed', 'Saturación'],
+    ['Mental Block', 'Bloqueo Mental'],
+    ['Shutdown', 'Bloqueo'],
+    ['Anger', 'Ira'],
+    ['Rage', 'Rabia'],
+    ['Irritability', 'Irritabilidad'],
+    ['Frustration', 'Frustración'],
+    ['Helplessness', 'Impotencia'],
+    ['Hopelessness', 'Desesperanza'],
+    ['Despair', 'Desesperación'],
+    ['Insomnia', 'Insomnio'],
+    ['Restlessness', 'Agitación'],
+    ['Sadness', 'Tristeza'],
+    ['Low Mood', 'Desánimo'],
+    ['Crying', 'Llanto'],
+    ['Headache', 'Dolor de cabeza'],
+    ['Migraine', 'Migraña'],
+    ['Overthinking', 'Sobrepensamiento'],
+    ['Overthinking', 'Sobrepesamiento'],
+    ['Intrusive Thoughts', 'Pensamientos intrusivos'],
+    ['Fatigue', 'Fatiga'],
+    ['Mental Fatigue', 'Fatiga Mental'],
+    ['Dissociation', 'Disociación'],
+    ['Fear', 'Miedo'],
+    ['Guilt', 'Culpa'],
+    ['Confusion', 'Confusión'],
+    ['Nervousness', 'Nerviosismo'],
+    ['Tension', 'Tensión'],
+    ['Anguish', 'Angustia']
+];
+
+function foldCrisisTextKey(str) {
+    return String(str || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+const CRISIS_UI_EN_TO_ES = new Map();
+const CRISIS_UI_ES_TO_EN = new Map();
+CRISIS_UI_LEXICON_PAIRS.forEach(([enTerm, esTerm]) => {
+    const enKey = foldCrisisTextKey(enTerm);
+    const esKey = foldCrisisTextKey(esTerm);
+    if (!CRISIS_UI_EN_TO_ES.has(enKey)) CRISIS_UI_EN_TO_ES.set(enKey, esTerm);
+    if (!CRISIS_UI_ES_TO_EN.has(esKey)) CRISIS_UI_ES_TO_EN.set(esKey, enTerm);
+});
+
+const DEFAULT_CRISIS_UI_BY_ID = new Map(DEFAULT_CRISIS_EPISODE_TYPES_UI.map((item) => [item.id, item]));
+const DEFAULT_CRISIS_UI_BY_LABEL = new Map();
+DEFAULT_CRISIS_EPISODE_TYPES_UI.forEach((item) => {
+    [item.label, item.labelEs, item.labelEn].forEach((lbl) => {
+        if (lbl) DEFAULT_CRISIS_UI_BY_LABEL.set(foldCrisisTextKey(lbl), item);
+    });
+});
+
+function translateCrisisLabelClientFallback(rawText, targetLang) {
+    const clean = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    const lang = targetLang === 'es' ? 'es' : 'en';
+    const map = lang === 'es' ? CRISIS_UI_EN_TO_ES : CRISIS_UI_ES_TO_EN;
+    const direct = map.get(foldCrisisTextKey(clean));
+    if (direct) return direct;
+
+    const splitter = lang === 'es'
+        ? /(\s*\/\s*|\s*,\s*|\s+&\s+|\s+and\s+|\s+or\s+)/i
+        : /(\s*\/\s*|\s*,\s*|\s+&\s+|\s+y\s+|\s+e\s+|\s+o\s+|\s+u\s+)/i;
+    const parts = clean.split(splitter);
+    if (parts.length <= 1) return clean;
+
+    let anyMatched = false;
+    const joined = parts.map((tok, idx) => {
+        if (idx % 2 === 1) {
+            const sep = tok.trim().toLowerCase();
+            if (sep === '/') return tok.includes(' ') ? ' / ' : '/';
+            if (sep === ',') return ', ';
+            if (lang === 'es') return sep === 'or' ? ' o ' : ' y ';
+            return (sep === 'o' || sep === 'u') ? ' or ' : ' and ';
+        }
+        const seg = tok.trim();
+        if (!seg) return '';
+        const hit = map.get(foldCrisisTextKey(seg));
+        if (hit) {
+            anyMatched = true;
+            return hit;
+        }
+        return seg;
+    }).join('').replace(/\s+/g, ' ').trim();
+
+    return anyMatched && joined ? joined : clean;
+}
+
+function getActiveCrisisEpisodeTypes() {
+    const raw = (currentSettings && Array.isArray(currentSettings.crisisEpisodeTypes) && currentSettings.crisisEpisodeTypes.length > 0)
+        ? currentSettings.crisisEpisodeTypes
+        : (window.userSettings && Array.isArray(window.userSettings.crisisEpisodeTypes) && window.userSettings.crisisEpisodeTypes.length > 0
+            ? window.userSettings.crisisEpisodeTypes
+            : DEFAULT_CRISIS_EPISODE_TYPES_UI);
+
+    const out = [];
+    const seen = new Set();
+    raw.forEach((item, idx) => {
+        const isObj = typeof item === 'object' && item !== null;
+        const rawLabel = String(typeof item === 'string' ? item : (item?.label || item?.labelEs || item?.labelEn || '')).trim();
+        if (!rawLabel || /^(otro|other)$/i.test(rawLabel)) return;
+
+        const cleanId = String(isObj ? (item.id || '') : '').trim() || `tipo_${idx + 1}`;
+        let labelEs = isObj ? String(item.labelEs || '').trim() : '';
+        let labelEn = isObj ? String(item.labelEn || '').trim() : '';
+
+        if (!labelEs || !labelEn) {
+            const defById = DEFAULT_CRISIS_UI_BY_ID.get(cleanId);
+            const defMatches = defById && [defById.label, defById.labelEs, defById.labelEn]
+                .some((cand) => foldCrisisTextKey(cand) === foldCrisisTextKey(rawLabel));
+            const matchedDef = defMatches ? defById : DEFAULT_CRISIS_UI_BY_LABEL.get(foldCrisisTextKey(rawLabel));
+            if (matchedDef) {
+                if (!labelEs) labelEs = matchedDef.labelEs;
+                if (!labelEn) labelEn = matchedDef.labelEn;
+            } else {
+                if (!labelEs) labelEs = translateCrisisLabelClientFallback(labelEn || rawLabel, 'es') || rawLabel;
+                if (!labelEn) labelEn = translateCrisisLabelClientFallback(labelEs || rawLabel, 'en') || rawLabel;
+            }
+        } else if (labelEs.toLowerCase() === labelEn.toLowerCase()) {
+            const tryEs = translateCrisisLabelClientFallback(rawLabel, 'es');
+            const tryEn = translateCrisisLabelClientFallback(rawLabel, 'en');
+            if (tryEs && tryEs.toLowerCase() !== rawLabel.toLowerCase()) labelEs = tryEs;
+            if (tryEn && tryEn.toLowerCase() !== rawLabel.toLowerCase()) labelEn = tryEn;
+        }
+
+        const dedupeKey = rawLabel.toLowerCase();
+        if (seen.has(dedupeKey)) return;
+        seen.add(dedupeKey);
+        if (labelEs) seen.add(labelEs.toLowerCase());
+        if (labelEn) seen.add(labelEn.toLowerCase());
+
+        out.push({
+            id: cleanId,
+            label: rawLabel,
+            labelEs: labelEs || rawLabel,
+            labelEn: labelEn || rawLabel,
+            icon: String(isObj ? (item.icon ?? '') : '').trim().slice(0, 12)
+        });
+    });
+    return out.length > 0 ? out : DEFAULT_CRISIS_EPISODE_TYPES_UI.map((item) => ({ ...item }));
+}
+
+function resolveCrisisTypeDisplay(itemOrRawText, lang) {
+    const targetLang = (lang === 'es' || lang === 'en') ? lang : (i18nGetLang() === 'es' ? 'es' : 'en');
+    if (itemOrRawText && typeof itemOrRawText === 'object') {
+        const baseLabel = String(itemOrRawText.label || '').trim();
+        const explicitEn = String(itemOrRawText.labelEn || '').trim();
+        const explicitEs = String(itemOrRawText.labelEs || '').trim();
+        const defEntry = DEFAULT_CRISIS_UI_BY_LABEL.get(foldCrisisTextKey(baseLabel));
+        const fallbackI18nEn = defEntry
+            ? defEntry.labelEn
+            : translateCrisisLabelClientFallback(baseLabel, 'en');
+        const fallbackI18nEs = defEntry
+            ? defEntry.labelEs
+            : translateCrisisLabelClientFallback(baseLabel, 'es');
+
+        if (targetLang === 'en') {
+            if (explicitEn && (!explicitEs || explicitEn.toLowerCase() !== explicitEs.toLowerCase())) {
+                return explicitEn;
+            }
+            return (fallbackI18nEn && fallbackI18nEn.toLowerCase() !== baseLabel.toLowerCase())
+                ? fallbackI18nEn
+                : (explicitEn || fallbackI18nEn || baseLabel);
+        }
+        if (explicitEs && (!explicitEn || explicitEs.toLowerCase() !== explicitEn.toLowerCase())) {
+            return explicitEs;
+        }
+        return (fallbackI18nEs && fallbackI18nEs.toLowerCase() !== baseLabel.toLowerCase())
+            ? fallbackI18nEs
+            : (explicitEs || fallbackI18nEs || baseLabel);
+    }
+
+    const raw = String(itemOrRawText || '').trim();
+    if (!raw) return '';
+    if (/^(otro|other)$/i.test(raw)) {
+        return targetLang === 'es' ? 'Otro' : 'Other';
+    }
+    if (/^crisis$/i.test(raw)) {
+        return 'Crisis';
+    }
+
+    const rawLow = raw.toLowerCase();
+    const rawFold = foldCrisisTextKey(raw);
+    const activeTypes = getActiveCrisisEpisodeTypes();
+    const activeHit = activeTypes.find((entry) =>
+        [entry.id, entry.label, entry.labelEs, entry.labelEn].some((cand) => {
+            if (!cand) return false;
+            const c = String(cand).trim();
+            return c.toLowerCase() === rawLow || foldCrisisTextKey(c) === rawFold;
+        })
+    );
+    if (activeHit) {
+        return resolveCrisisTypeDisplay(activeHit, targetLang);
+    }
+
+    if (typeof window !== 'undefined' && window.DailyHubI18n && typeof window.DailyHubI18n.crisisTypeLabel === 'function') {
+        const viaI18n = window.DailyHubI18n.crisisTypeLabel(raw, true, targetLang);
+        if (viaI18n && viaI18n !== raw) {
+            return viaI18n;
+        }
+    }
+
+    const defHit = DEFAULT_CRISIS_UI_BY_LABEL.get(rawFold);
+    if (defHit) {
+        return targetLang === 'es' ? defHit.labelEs : defHit.labelEn;
+    }
+
+    return translateCrisisLabelClientFallback(raw, targetLang) || raw;
+}
+
+if (typeof window !== 'undefined') {
+    window.resolveCrisisTypeDisplay = resolveCrisisTypeDisplay;
+}
+
 function renderCrisisCards(container, rows, { allowDelete = false } = {}) {
     if (!container) return;
     const list = Array.isArray(rows) ? rows : [];
@@ -22711,6 +22977,7 @@ function renderCrisisCards(container, rows, { allowDelete = false } = {}) {
         return;
     }
 
+    const activeLang = i18nGetLang();
     const fragment = document.createDocumentFragment();
     list.forEach(item => {
         const card = document.createElement('div');
@@ -22738,26 +23005,8 @@ function renderCrisisCards(container, rows, { allowDelete = false } = {}) {
             }
             displayMotivo = extractedRemainder || extractedLabel;
         }
-        const STANDARD_CRISIS_LABELS = new Set([
-            'Estrés',
-            'Ira / Rabia',
-            'Ansiedad',
-            'Pánico',
-            'Llanto / Sobrecarga',
-            'Bloqueo / Saturación',
-            'Insomnio / Agitación',
-            'Tristeza / Desánimo',
-            'Frustración / Impotencia',
-            'Agotamiento Mental',
-            'Otro',
-            'Crisis'
-        ]);
-        if (STANDARD_CRISIS_LABELS.has(displayType) && window.DailyHubI18n && typeof window.DailyHubI18n.crisisTypeLabel === 'function') {
-            typeBadge.textContent = window.DailyHubI18n.crisisTypeLabel(displayType, true);
-        } else {
-            protectUserNode(typeBadge);
-            typeBadge.textContent = displayType;
-        }
+        protectUserNode(typeBadge);
+        typeBadge.textContent = resolveCrisisTypeDisplay(displayType, activeLang) || displayType;
 
         const intBadge = document.createElement('span');
         intBadge.className = 'crisis-intensity-badge';
@@ -22811,53 +23060,42 @@ function cargarCrisisRecientes() {
     const countEl = document.getElementById('crisisRecentCount');
     if (!container) return;
 
+    if (Array.isArray(lastLoadedCrisisRecentRows)) {
+        if (countEl) {
+            countEl.textContent = lastLoadedCrisisRecentRows.length === 1
+                ? tUi('1 record', '1 registro')
+                : tUi(`${lastLoadedCrisisRecentRows.length} records`, `${lastLoadedCrisisRecentRows.length} registros`);
+        }
+        renderCrisisCards(container, lastLoadedCrisisRecentRows, { allowDelete: true });
+    }
+
     fetch('/api/get-crisis', { cache: 'no-store' })
         .then(r => (r.ok ? r.json() : []))
         .then(rows => {
             const list = Array.isArray(rows) ? rows : [];
+            lastLoadedCrisisRecentRows = list;
             if (countEl) countEl.textContent = list.length === 1 ? tUi('1 record', '1 registro') : tUi(`${list.length} records`, `${list.length} registros`);
             renderCrisisCards(container, list, { allowDelete: true });
         })
-        .catch(() => renderCrisisCards(container, [], { allowDelete: true }));
+        .catch(() => {
+            if (!Array.isArray(lastLoadedCrisisRecentRows)) {
+                renderCrisisCards(container, [], { allowDelete: true });
+            }
+        });
 }
 
-const DEFAULT_CRISIS_EPISODE_TYPES_UI = [
-    { id: 'estres', label: 'Estrés', icon: '😣' },
-    { id: 'ira_rabia', label: 'Ira / Rabia', icon: '😠' },
-    { id: 'ansiedad', label: 'Ansiedad', icon: '😰' },
-    { id: 'panico', label: 'Pánico', icon: '🫨' },
-    { id: 'llanto_sobrecarga', label: 'Llanto / Sobrecarga', icon: '😢' },
-    { id: 'bloqueo_saturacion', label: 'Bloqueo / Saturación', icon: '🧱' },
-    { id: 'insomnio_agitacion', label: 'Insomnio / Agitación', icon: '🌘' },
-    { id: 'tristeza_desanimo', label: 'Tristeza / Desánimo', icon: '😔' },
-    { id: 'frustracion_impotencia', label: 'Frustración / Impotencia', icon: '😤' },
-    { id: 'agotamiento_mental', label: 'Agotamiento Mental', icon: '🪫' }
-];
-
-const DEFAULT_CRISIS_TYPE_ICON_MAP = new Map(
-    DEFAULT_CRISIS_EPISODE_TYPES_UI.map((item) => [item.label, item.icon])
-);
-
-function getActiveCrisisEpisodeTypes() {
-    const raw = (currentSettings && Array.isArray(currentSettings.crisisEpisodeTypes) && currentSettings.crisisEpisodeTypes.length > 0)
-        ? currentSettings.crisisEpisodeTypes
-        : (window.userSettings && Array.isArray(window.userSettings.crisisEpisodeTypes) && window.userSettings.crisisEpisodeTypes.length > 0
-            ? window.userSettings.crisisEpisodeTypes
-            : DEFAULT_CRISIS_EPISODE_TYPES_UI);
-
-    const out = [];
-    const seen = new Set();
-    raw.forEach((item, idx) => {
-        const label = String(typeof item === 'string' ? item : (item?.label || '')).trim();
-        if (!label || /^(otro|other)$/i.test(label) || seen.has(label.toLowerCase())) return;
-        seen.add(label.toLowerCase());
-        out.push({
-            id: String(item?.id || `tipo_${idx + 1}`).trim() || `tipo_${idx + 1}`,
-            label,
-            icon: String(item?.icon ?? '').trim().slice(0, 12)
-        });
-    });
-    return out.length > 0 ? out : DEFAULT_CRISIS_EPISODE_TYPES_UI.map((item) => ({ ...item }));
+function findCrisisEpisodeTypeMatch(rawVal, typesList = getActiveCrisisEpisodeTypes()) {
+    const clean = String(rawVal || '').trim();
+    if (!clean || /^(otro|other)$/i.test(clean)) return null;
+    const low = clean.toLowerCase();
+    const fold = foldCrisisTextKey(clean);
+    return typesList.find((t) =>
+        [t.id, t.label, t.labelEs, t.labelEn].some((cand) => {
+            if (!cand) return false;
+            const c = String(cand).trim();
+            return c.toLowerCase() === low || foldCrisisTextKey(c) === fold;
+        })
+    ) || null;
 }
 
 function selectCrisisEpisodeType(val) {
@@ -22865,7 +23103,13 @@ function selectCrisisEpisodeType(val) {
     const pillsContainer = document.getElementById('crisisTipoPills');
     const otroGroup = document.getElementById('crisisOtroSpecGroup');
     const otroInput = document.getElementById('crisisOtroTexto');
-    const normalized = String(val || '').trim() || 'Otro';
+    const raw = String(val || '').trim() || 'Otro';
+    const activeLang = i18nGetLang();
+    let normalized = 'Otro';
+    if (!/^(otro|other)$/i.test(raw)) {
+        const matched = findCrisisEpisodeTypeMatch(raw);
+        normalized = matched ? resolveCrisisTypeDisplay(matched, activeLang) : raw;
+    }
     if (tipoHidden) tipoHidden.value = normalized;
     if (pillsContainer) {
         pillsContainer.querySelectorAll('[data-crisis-type]').forEach((btn) => {
@@ -22886,27 +23130,27 @@ function renderCrisisTypePills() {
     const otroGroup = document.getElementById('crisisOtroSpecGroup');
     if (!pillsContainer) return;
 
+    const activeLang = i18nGetLang();
     const types = getActiveCrisisEpisodeTypes();
     const currentVal = String(tipoHidden?.value || '').trim();
-    const validLabels = new Set(types.map((t) => t.label));
-    validLabels.add('Otro');
-    const nextSelected = validLabels.has(currentVal) ? currentVal : (types[0]?.label || 'Otro');
+    const isCurrentOtro = /^(otro|other)$/i.test(currentVal);
+    const matchedCurrent = isCurrentOtro ? null : (findCrisisEpisodeTypeMatch(currentVal, types) || types[0] || null);
+    const nextSelected = isCurrentOtro
+        ? 'Otro'
+        : (matchedCurrent ? resolveCrisisTypeDisplay(matchedCurrent, activeLang) : 'Otro');
 
     const frag = document.createDocumentFragment();
     types.forEach((item) => {
+        const displayLabel = resolveCrisisTypeDisplay(item, activeLang);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'crisis-pill';
-        btn.setAttribute('data-crisis-type', item.label);
-        if (item.label === nextSelected) btn.classList.add('active');
+        btn.setAttribute('data-crisis-type', displayLabel);
+        btn.setAttribute('data-crisis-type-id', item.id);
+        if (matchedCurrent && matchedCurrent.id === item.id) btn.classList.add('active');
 
-        const isDefaultIntact = DEFAULT_CRISIS_TYPE_ICON_MAP.get(item.label) === item.icon;
-        if (isDefaultIntact && window.DailyHubI18n && typeof window.DailyHubI18n.crisisTypeLabel === 'function') {
-            btn.textContent = window.DailyHubI18n.crisisTypeLabel(item.label, false);
-        } else {
-            protectUserNode(btn);
-            btn.textContent = item.icon ? `${item.icon} ${item.label}` : item.label;
-        }
+        protectUserNode(btn);
+        btn.textContent = item.icon ? `${item.icon} ${displayLabel}` : displayLabel;
         frag.appendChild(btn);
     });
 
@@ -22914,9 +23158,8 @@ function renderCrisisTypePills() {
     otroBtn.type = 'button';
     otroBtn.className = `crisis-pill${nextSelected === 'Otro' ? ' active' : ''}`;
     otroBtn.setAttribute('data-crisis-type', 'Otro');
-    otroBtn.textContent = (window.DailyHubI18n && typeof window.DailyHubI18n.crisisTypeLabel === 'function')
-        ? window.DailyHubI18n.crisisTypeLabel('Otro', false)
-        : '📝 Otro';
+    protectUserNode(otroBtn);
+    otroBtn.textContent = `📝 ${resolveCrisisTypeDisplay('Otro', activeLang)}`;
     frag.appendChild(otroBtn);
 
     pillsContainer.replaceChildren(frag);
@@ -22932,12 +23175,15 @@ function initCrisisTypesModal() {
     const addForm = document.getElementById('crisisTypeAddForm');
     const iconInput = document.getElementById('crisisNewTypeIcon');
     const labelInput = document.getElementById('crisisNewTypeLabel');
+    const btnAdd = document.getElementById('btnAddCrisisType');
     const listContainer = document.getElementById('crisisTypesList');
     const banner = document.getElementById('crisisTypesModalBanner');
     if (!modal || !listContainer) return;
 
-    let editingIndex = -1;
+    let editingId = null;
+    let shouldFocusEditInput = false;
     let isSaving = false;
+    let savingAction = '';
 
     const setBanner = (type, msg) => {
         if (!banner) return;
@@ -22952,17 +23198,68 @@ function initCrisisTypesModal() {
         banner.hidden = false;
     };
 
-    const persistCrisisEpisodeTypes = async (nextTypes, successEn, successEs) => {
+    const syncModalControlsState = () => {
+        if (iconInput) {
+            iconInput.disabled = isSaving;
+            iconInput.setAttribute('aria-label', tUi('Emoji or icon (optional)', 'Emoji o ícono (opcional)'));
+        }
+        if (labelInput) {
+            labelInput.disabled = isSaving;
+            labelInput.placeholder = tUi('New episode type (e.g. Sensory Overload)', 'Nuevo tipo de episodio (ej. Sobrecarga sensorial)');
+            labelInput.setAttribute('aria-label', tUi('Episode type name', 'Nombre del tipo de episodio'));
+        }
+        if (btnAdd) {
+            btnAdd.disabled = isSaving;
+            btnAdd.textContent = (isSaving && savingAction === 'add')
+                ? tUi('Saving...', 'Guardando...')
+                : tUi('+ Add', '+ Agregar');
+        }
+        if (btnClose) btnClose.disabled = isSaving;
+        if (btnDone) {
+            btnDone.disabled = isSaving;
+            btnDone.textContent = tUi('Done', 'Hecho');
+        }
+    };
+
+    const hasDuplicateAcrossTypes = (types, candidateText, excludeIdx = -1) => {
+        const cleanFold = foldCrisisTextKey(candidateText);
+        const cleanLow = String(candidateText || '').trim().toLowerCase();
+        if (!cleanLow) return false;
+        return types.some((other, oIdx) => {
+            if (oIdx === excludeIdx) return false;
+            return [other.label, other.labelEs, other.labelEn].some((cand) => {
+                if (!cand) return false;
+                const c = String(cand).trim();
+                return c.toLowerCase() === cleanLow || foldCrisisTextKey(c) === cleanFold;
+            });
+        });
+    };
+
+    const persistCrisisEpisodeTypes = async (nextTypes, {
+        lang = i18nGetLang(),
+        action = 'edit',
+        preserveSelectionId = null,
+        selectTypeIdAfterSave = null,
+        successEn = 'Crisis episode types updated.',
+        successEs = 'Tipos de episodio de crisis actualizados.'
+    } = {}) => {
         if (isSaving) return false;
+        const activeLang = lang === 'es' ? 'es' : 'en';
         isSaving = true;
+        savingAction = action;
         setBanner('', '');
+        syncModalControlsState();
+        renderManageList();
         try {
             const resData = await submitMutationRequest({
                 url: '/api/settings',
                 method: 'PUT',
                 scopeKey: 'crisis-types-settings',
-                signature: JSON.stringify(nextTypes),
-                buildBody: () => ({ crisisEpisodeTypes: nextTypes }),
+                signature: `${activeLang}:${JSON.stringify(nextTypes)}`,
+                buildBody: () => ({
+                    crisisEpisodeTypes: nextTypes,
+                    crisisTypesLang: activeLang
+                }),
                 parseJson: true
             });
             if (resData && resData.settings) {
@@ -22970,48 +23267,116 @@ function initCrisisTypesModal() {
             } else if (currentSettings) {
                 aplicarSettingsEnEstado({ ...currentSettings, crisisEpisodeTypes: nextTypes });
             }
-            editingIndex = -1;
+
+            const targetIdToSelect = selectTypeIdAfterSave || preserveSelectionId;
+            if (targetIdToSelect) {
+                const updatedTypes = getActiveCrisisEpisodeTypes();
+                const matchedSaved = updatedTypes.find((t) => t.id === targetIdToSelect);
+                if (matchedSaved) {
+                    const tipoHidden = document.getElementById('crisisTipo');
+                    const nextSelectedVal = resolveCrisisTypeDisplay(matchedSaved, i18nGetLang());
+                    if (tipoHidden) tipoHidden.value = nextSelectedVal;
+                }
+            }
+
+            editingId = null;
+            shouldFocusEditInput = false;
+            isSaving = false;
+            savingAction = '';
+            syncModalControlsState();
             renderManageList();
             renderCrisisTypePills();
-            const okText = tUi(successEn || 'Crisis episode types updated.', successEs || 'Tipos de episodio de crisis actualizados.');
+            cargarCrisisRecientes();
+
+            const okText = tUi(successEn, successEs);
             setBanner('ok', okText);
             showToast('ok', okText);
             return true;
         } catch (err) {
+            isSaving = false;
+            savingAction = '';
+            syncModalControlsState();
+            renderManageList();
             const errMsg = tServer(err.message || 'Could not update crisis episode types.');
             setBanner('err', errMsg);
             showToast('err', errMsg);
             return false;
-        } finally {
-            isSaving = false;
         }
     };
 
     const renderManageList = () => {
+        const prevScrollTop = listContainer.scrollTop;
+        const activeLang = i18nGetLang() === 'es' ? 'es' : 'en';
+        const otherLang = activeLang === 'en' ? 'es' : 'en';
         const types = getActiveCrisisEpisodeTypes();
         const frag = document.createDocumentFragment();
+        let pendingFocusInput = null;
 
         types.forEach((item, idx) => {
             const row = document.createElement('div');
             row.className = 'crisis-type-manage-row';
+            row.setAttribute('data-crisis-manage-id', item.id);
 
-            if (editingIndex === idx) {
+            const activeText = resolveCrisisTypeDisplay(item, activeLang);
+            const enText = resolveCrisisTypeDisplay(item, 'en');
+            const esText = resolveCrisisTypeDisplay(item, 'es');
+            const otherText = activeLang === 'en' ? esText : enText;
+
+            if (editingId === item.id) {
                 row.classList.add('is-editing');
+
+                const editFields = document.createElement('div');
+                editFields.className = 'crisis-type-edit-fields';
+
+                const primaryRow = document.createElement('div');
+                primaryRow.className = 'crisis-type-edit-primary-row';
+
                 const editIcon = document.createElement('input');
                 editIcon.type = 'text';
                 editIcon.className = 'crisis-type-icon-input';
                 editIcon.maxLength = 12;
                 editIcon.value = item.icon || '';
                 editIcon.placeholder = '😵';
+                editIcon.disabled = isSaving;
                 editIcon.setAttribute('aria-label', tUi('Emoji or icon (optional)', 'Emoji o ícono (opcional)'));
+                protectUserNode(editIcon);
 
                 const editLabel = document.createElement('input');
                 editLabel.type = 'text';
                 editLabel.className = 'crisis-type-label-input';
                 editLabel.minLength = 2;
                 editLabel.maxLength = 60;
-                editLabel.value = item.label;
+                editLabel.value = activeText;
+                editLabel.disabled = isSaving;
                 editLabel.setAttribute('aria-label', tUi('Episode type name', 'Nombre del tipo de episodio'));
+                protectUserNode(editLabel);
+
+                primaryRow.append(editIcon, editLabel);
+
+                const secondaryRow = document.createElement('div');
+                secondaryRow.className = 'crisis-type-edit-secondary-row';
+
+                const langBadge = document.createElement('span');
+                langBadge.className = 'crisis-type-lang-tag';
+                protectUserNode(langBadge);
+                langBadge.textContent = otherLang.toUpperCase();
+                langBadge.title = otherText ? `${otherLang.toUpperCase()}: ${otherText}` : otherLang.toUpperCase();
+
+                const editSecondary = document.createElement('input');
+                editSecondary.type = 'text';
+                editSecondary.className = 'crisis-type-translation-input';
+                editSecondary.maxLength = 60;
+                editSecondary.value = '';
+                editSecondary.disabled = isSaving;
+                editSecondary.placeholder = tUi('Auto-translated on save', 'Traducción automática al guardar');
+                editSecondary.setAttribute('aria-label', tUi('Optional translation in the other language', 'Traducción opcional en el otro idioma'));
+                if (otherText) {
+                    editSecondary.title = `${otherLang.toUpperCase()}: ${otherText}`;
+                }
+                protectUserNode(editSecondary);
+
+                secondaryRow.append(langBadge, editSecondary);
+                editFields.append(primaryRow, secondaryRow);
 
                 const actions = document.createElement('div');
                 actions.className = 'crisis-type-row-actions';
@@ -23019,46 +23384,108 @@ function initCrisisTypesModal() {
                 const btnSaveRow = document.createElement('button');
                 btnSaveRow.type = 'button';
                 btnSaveRow.className = 'btn-primary btn-small';
-                btnSaveRow.textContent = tUi('Save', 'Guardar');
+                btnSaveRow.disabled = isSaving;
+                btnSaveRow.textContent = (isSaving && savingAction === 'edit')
+                    ? tUi('Saving...', 'Guardando...')
+                    : tUi('Save', 'Guardar');
 
                 const btnCancelRow = document.createElement('button');
                 btnCancelRow.type = 'button';
                 btnCancelRow.className = 'btn-secondary btn-small';
+                btnCancelRow.disabled = isSaving;
                 btnCancelRow.textContent = tUi('Cancel', 'Cancelar');
 
                 const commitEdit = async () => {
+                    if (isSaving) return;
                     const nextLabel = String(editLabel.value || '').replace(/\s+/g, ' ').trim();
                     const nextIcon = String(editIcon.value || '').trim().slice(0, 12);
+                    const manualOther = String(editSecondary.value || '').replace(/\s+/g, ' ').trim();
+
                     if (nextLabel.length < 2 || nextLabel.length > 60) {
                         setBanner('err', tUi('Episode type name must be 2 to 60 characters.', 'El nombre del tipo de episodio debe tener entre 2 y 60 caracteres.'));
-                        editLabel.focus();
+                        try { editLabel.focus({ preventScroll: true }); } catch (_) { editLabel.focus(); }
                         return;
                     }
                     if (/^(otro|other)$/i.test(nextLabel)) {
                         setBanner('err', tUi('"Other" is already reserved at the end of the list.', '"Otro" ya está reservado al final de la lista.'));
-                        editLabel.focus();
+                        try { editLabel.focus({ preventScroll: true }); } catch (_) { editLabel.focus(); }
                         return;
                     }
-                    const duplicate = types.some((other, oIdx) => oIdx !== idx && other.label.toLowerCase() === nextLabel.toLowerCase());
-                    if (duplicate) {
+                    if (manualOther) {
+                        if (manualOther.length < 2 || manualOther.length > 60) {
+                            setBanner('err', tUi('Episode type name must be 2 to 60 characters.', 'El nombre del tipo de episodio debe tener entre 2 y 60 caracteres.'));
+                            try { editSecondary.focus({ preventScroll: true }); } catch (_) { editSecondary.focus(); }
+                            return;
+                        }
+                        if (/^(otro|other)$/i.test(manualOther)) {
+                            setBanner('err', tUi('"Other" is already reserved at the end of the list.', '"Otro" ya está reservado al final de la lista.'));
+                            try { editSecondary.focus({ preventScroll: true }); } catch (_) { editSecondary.focus(); }
+                            return;
+                        }
+                    }
+
+                    if (hasDuplicateAcrossTypes(types, nextLabel, idx) || (manualOther && hasDuplicateAcrossTypes(types, manualOther, idx))) {
                         setBanner('err', tUi('An episode type with that name already exists.', 'Ya existe un tipo de episodio con ese nombre.'));
-                        editLabel.focus();
+                        try { editLabel.focus({ preventScroll: true }); } catch (_) { editLabel.focus(); }
                         return;
                     }
-                    const updated = types.map((entry, eIdx) => (eIdx === idx
-                        ? { ...entry, label: nextLabel, icon: nextIcon }
-                        : { ...entry }
-                    ));
-                    await persistCrisisEpisodeTypes(updated, 'Crisis episode types updated.', 'Tipos de episodio de crisis actualizados.');
+
+                    const currentSelectedVal = String(document.getElementById('crisisTipo')?.value || '').trim();
+                    const wasSelectedInForm = Boolean(currentSelectedVal) && [item.id, item.label, item.labelEs, item.labelEn]
+                        .some((cand) => cand && (
+                            String(cand).trim().toLowerCase() === currentSelectedVal.toLowerCase()
+                            || foldCrisisTextKey(cand) === foldCrisisTextKey(currentSelectedVal)
+                        ));
+
+                    const primaryChanged = nextLabel !== activeText;
+                    const hasManual = Boolean(manualOther);
+
+                    const updated = types.map((entry, eIdx) => {
+                        if (eIdx !== idx) return { ...entry };
+                        if (!primaryChanged && !hasManual) {
+                            return { ...entry, icon: nextIcon };
+                        }
+                        if (activeLang === 'en') {
+                            return {
+                                ...entry,
+                                id: entry.id,
+                                icon: nextIcon,
+                                label: nextLabel,
+                                labelEn: nextLabel,
+                                labelEs: hasManual ? manualOther : '',
+                                labelUpdated: true,
+                                ...(hasManual ? { manualCounterpart: true } : {})
+                            };
+                        }
+                        return {
+                            ...entry,
+                            id: entry.id,
+                            icon: nextIcon,
+                            label: nextLabel,
+                            labelEs: nextLabel,
+                            labelEn: hasManual ? manualOther : '',
+                            labelUpdated: true,
+                            ...(hasManual ? { manualCounterpart: true } : {})
+                        };
+                    });
+
+                    await persistCrisisEpisodeTypes(updated, {
+                        lang: activeLang,
+                        action: 'edit',
+                        preserveSelectionId: wasSelectedInForm ? item.id : null
+                    });
                 };
 
                 btnSaveRow.addEventListener('click', commitEdit);
                 btnCancelRow.addEventListener('click', () => {
-                    editingIndex = -1;
+                    if (isSaving) return;
+                    editingId = null;
+                    shouldFocusEditInput = false;
                     setBanner('', '');
                     renderManageList();
                 });
-                [editIcon, editLabel].forEach((inp) => {
+
+                [editIcon, editLabel, editSecondary].forEach((inp) => {
                     inp.addEventListener('keydown', (ev) => {
                         if (ev.key === 'Enter') {
                             ev.preventDefault();
@@ -23066,16 +23493,21 @@ function initCrisisTypesModal() {
                         } else if (ev.key === 'Escape') {
                             ev.preventDefault();
                             ev.stopPropagation();
-                            editingIndex = -1;
+                            if (isSaving) return;
+                            editingId = null;
+                            shouldFocusEditInput = false;
+                            setBanner('', '');
                             renderManageList();
                         }
                     });
                 });
 
                 actions.append(btnSaveRow, btnCancelRow);
-                row.append(editIcon, editLabel, actions);
+                row.append(editFields, actions);
                 frag.appendChild(row);
-                setTimeout(() => editLabel.focus(), 0);
+                if (shouldFocusEditInput) {
+                    pendingFocusInput = editLabel;
+                }
                 return;
             }
 
@@ -23087,12 +23519,21 @@ function initCrisisTypesModal() {
             protectUserNode(iconSpan);
             iconSpan.textContent = item.icon || '🏷️';
 
+            const textWrap = document.createElement('div');
+            textWrap.className = 'crisis-type-manage-text';
+
             const labelSpan = document.createElement('span');
             labelSpan.className = 'crisis-type-manage-label';
             protectUserNode(labelSpan);
-            labelSpan.textContent = item.label;
+            labelSpan.textContent = activeText;
 
-            info.append(iconSpan, labelSpan);
+            const sublabelSpan = document.createElement('span');
+            sublabelSpan.className = 'crisis-type-manage-sublabel';
+            protectUserNode(sublabelSpan);
+            sublabelSpan.textContent = `EN: ${enText} · ES: ${esText}`;
+
+            textWrap.append(labelSpan, sublabelSpan);
+            info.append(iconSpan, textWrap);
 
             const actions = document.createElement('div');
             actions.className = 'crisis-type-row-actions';
@@ -23101,10 +23542,13 @@ function initCrisisTypesModal() {
             btnEdit.type = 'button';
             btnEdit.className = 'btn-secondary btn-small';
             btnEdit.textContent = '✏️';
+            btnEdit.disabled = isSaving;
             btnEdit.title = tUi('Edit', 'Editar');
-            btnEdit.setAttribute('aria-label', tUi(`Edit ${item.label}`, `Editar ${item.label}`));
+            btnEdit.setAttribute('aria-label', tUi(`Edit ${activeText}`, `Editar ${activeText}`));
             btnEdit.addEventListener('click', () => {
-                editingIndex = idx;
+                if (isSaving) return;
+                editingId = item.id;
+                shouldFocusEditInput = true;
                 setBanner('', '');
                 renderManageList();
             });
@@ -23114,15 +23558,19 @@ function initCrisisTypesModal() {
             btnDelete.className = 'btn-danger-ghost btn-small';
             btnDelete.textContent = '🗑️';
             btnDelete.title = tUi('Delete', 'Eliminar');
-            btnDelete.setAttribute('aria-label', tUi(`Delete ${item.label}`, `Eliminar ${item.label}`));
-            btnDelete.disabled = types.length <= 1;
+            btnDelete.setAttribute('aria-label', tUi(`Delete ${activeText}`, `Eliminar ${activeText}`));
+            btnDelete.disabled = isSaving || types.length <= 1;
             btnDelete.addEventListener('click', async () => {
+                if (isSaving) return;
                 if (types.length <= 1) {
                     setBanner('err', tUi('At least 1 crisis episode type is required.', 'Se requiere al menos 1 tipo de episodio de crisis.'));
                     return;
                 }
                 const updated = types.filter((_, fIdx) => fIdx !== idx);
-                await persistCrisisEpisodeTypes(updated, 'Crisis episode types updated.', 'Tipos de episodio de crisis actualizados.');
+                await persistCrisisEpisodeTypes(updated, {
+                    lang: activeLang,
+                    action: 'delete'
+                });
             });
 
             actions.append(btnEdit, btnDelete);
@@ -23131,20 +23579,50 @@ function initCrisisTypesModal() {
         });
 
         listContainer.replaceChildren(frag);
+        listContainer.scrollTop = prevScrollTop;
+
+        if (shouldFocusEditInput && pendingFocusInput) {
+            shouldFocusEditInput = false;
+            try {
+                pendingFocusInput.focus({ preventScroll: true });
+            } catch (_) {
+                pendingFocusInput.focus();
+            }
+            const endIdx = pendingFocusInput.value.length;
+            try {
+                pendingFocusInput.setSelectionRange(endIdx, endIdx);
+            } catch (_) {}
+            listContainer.scrollTop = prevScrollTop;
+        }
+    };
+
+    refreshCrisisTypesModalUI = () => {
+        syncModalControlsState();
+        if (!modal.hidden) {
+            renderManageList();
+        }
     };
 
     const openModal = () => {
         if (currentUser?.rol === 'psiquiatra') return;
-        editingIndex = -1;
+        editingId = null;
+        shouldFocusEditInput = false;
         setBanner('', '');
+        syncModalControlsState();
         renderManageList();
         modal.hidden = false;
         syncModalScrollLock();
-        labelInput?.focus();
+        try {
+            labelInput?.focus({ preventScroll: true });
+        } catch (_) {
+            labelInput?.focus();
+        }
     };
 
     const closeModal = () => {
-        editingIndex = -1;
+        if (isSaving) return;
+        editingId = null;
+        shouldFocusEditInput = false;
         modal.hidden = true;
         syncModalScrollLock();
     };
@@ -23156,12 +23634,23 @@ function initCrisisTypesModal() {
         if (e.target === modal) closeModal();
     });
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && !modal.hidden) closeModal();
+        if (e.key !== 'Escape' || modal.hidden || isSaving) return;
+        if (editingId !== null) {
+            e.preventDefault();
+            editingId = null;
+            shouldFocusEditInput = false;
+            setBanner('', '');
+            renderManageList();
+            return;
+        }
+        closeModal();
     });
 
     if (addForm) {
         addForm.addEventListener('submit', async (e) => {
             e.preventDefault();
+            if (isSaving) return;
+            const activeLang = i18nGetLang() === 'es' ? 'es' : 'en';
             const current = getActiveCrisisEpisodeTypes();
             if (current.length >= 25) {
                 setBanner('err', tUi('Maximum 25 crisis episode types allowed.', 'Se permiten máximo 25 tipos de episodio de crisis.'));
@@ -23179,7 +23668,7 @@ function initCrisisTypesModal() {
                 labelInput?.focus();
                 return;
             }
-            if (current.some((entry) => entry.label.toLowerCase() === nextLabel.toLowerCase())) {
+            if (hasDuplicateAcrossTypes(current, nextLabel, -1)) {
                 setBanner('err', tUi('An episode type with that name already exists.', 'Ya existe un tipo de episodio con ese nombre.'));
                 labelInput?.focus();
                 return;
@@ -23191,12 +23680,21 @@ function initCrisisTypesModal() {
                 .replace(/[^a-z0-9]+/g, '_')
                 .replace(/^_+|_+$/g, '')
                 .slice(0, 36) || `tipo_${Date.now()}`;
-            const updated = [...current, { id: `${slug}_${Date.now().toString(36).slice(-4)}`, label: nextLabel, icon: nextIcon }];
-            const ok = await persistCrisisEpisodeTypes(updated, 'Crisis episode types updated.', 'Tipos de episodio de crisis actualizados.');
+            const newId = `${slug}_${Date.now().toString(36).slice(-4)}`;
+            const newEntry = activeLang === 'en'
+                ? { id: newId, label: nextLabel, labelEn: nextLabel, icon: nextIcon, labelUpdated: true }
+                : { id: newId, label: nextLabel, labelEs: nextLabel, icon: nextIcon, labelUpdated: true };
+            const updated = [...current, newEntry];
+            const ok = await persistCrisisEpisodeTypes(updated, {
+                lang: activeLang,
+                action: 'add',
+                selectTypeIdAfterSave: newId
+            });
             if (ok) {
                 if (labelInput) labelInput.value = '';
                 if (iconInput) iconInput.value = '';
-                selectCrisisEpisodeType(nextLabel);
+                const savedItem = getActiveCrisisEpisodeTypes().find((t) => t.id === newId);
+                selectCrisisEpisodeType(savedItem ? resolveCrisisTypeDisplay(savedItem, i18nGetLang()) : nextLabel);
             }
         });
     }
@@ -23405,6 +23903,9 @@ function refreshDynamicLanguageViews(forcedLang = '') {
     }
     if (typeof renderCrisisTypePills === 'function') {
         renderCrisisTypePills();
+    }
+    if (typeof refreshCrisisTypesModalUI === 'function') {
+        refreshCrisisTypesModalUI();
     }
     if (typeof updateJournalDownloadPasswordStatusUI === 'function') {
         updateJournalDownloadPasswordStatusUI();

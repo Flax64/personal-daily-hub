@@ -12101,26 +12101,88 @@ input[type="password"] {
 }
 
 .crisis-type-manage-row.is-editing {
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 11px 12px;
+    border-color: var(--brand-primary, #3b82f6);
+    background: var(--bg-surface, #ffffff);
+}
+
+.crisis-type-edit-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+}
+
+.crisis-type-edit-primary-row,
+.crisis-type-edit-secondary-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+}
+
+.crisis-type-lang-tag {
+    width: 68px;
+    min-width: 68px;
+    flex: 0 0 68px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 4px;
+    border-radius: 8px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    background: rgba(59, 130, 246, 0.12);
+    color: var(--brand-primary, #3b82f6);
+    border: 1px solid rgba(59, 130, 246, 0.25);
+    box-sizing: border-box;
+    user-select: none;
+}
+
+.crisis-type-translation-input {
+    flex: 1 1 200px;
+    min-width: 0;
+    font-size: 0.88rem;
 }
 
 .crisis-type-manage-info {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     min-width: 0;
     flex: 1 1 auto;
 }
 
 .crisis-type-manage-icon {
-    font-size: 1.1rem;
+    font-size: 1.15rem;
     flex-shrink: 0;
+}
+
+.crisis-type-manage-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 auto;
 }
 
 .crisis-type-manage-label {
     font-weight: 600;
     color: var(--text-main);
     overflow-wrap: anywhere;
+}
+
+.crisis-type-manage-sublabel {
+    font-size: 0.76rem;
+    color: var(--text-muted, #64748b);
+    overflow-wrap: anywhere;
+    line-height: 1.3;
 }
 
 .crisis-type-row-actions {
@@ -12130,9 +12192,26 @@ input[type="password"] {
     flex-shrink: 0;
 }
 
+.crisis-type-manage-row.is-editing .crisis-type-row-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
 :root[data-theme="dark"] .crisis-type-manage-row {
     background: #0f172a;
     border-color: #334155;
+}
+
+:root[data-theme="dark"] .crisis-type-manage-row.is-editing {
+    background: #1e293b;
+    border-color: var(--brand-primary, #60a5fa);
+}
+
+:root[data-theme="dark"] .crisis-type-lang-tag {
+    background: rgba(96, 165, 250, 0.16);
+    border-color: rgba(96, 165, 250, 0.32);
+    color: #93c5fd;
 }
 
 /* Responsividad de Vista Rejilla & Vista Dia de Agenda en Tablet y Celular */
@@ -12183,13 +12262,48 @@ input[type="password"] {
         align-items: stretch;
     }
 
+    .crisis-types-add-form > button {
+        flex: 1 1 100%;
+        height: auto;
+        min-height: 40px;
+    }
+
     .crisis-type-icon-input {
-        width: 72px;
-        flex: 0 0 72px;
+        width: 58px;
+        min-width: 58px;
+        flex: 0 0 58px;
+    }
+
+    .crisis-type-lang-tag {
+        width: 58px;
+        min-width: 58px;
+        flex: 0 0 58px;
+    }
+
+    .crisis-type-manage-row.is-editing {
+        padding: 10px;
+        gap: 8px;
+    }
+
+    .crisis-type-edit-primary-row,
+    .crisis-type-edit-secondary-row {
+        gap: 6px;
     }
 
     .crisis-type-row-actions {
         margin-left: auto;
+    }
+
+    .crisis-type-manage-row.is-editing .crisis-type-row-actions {
+        margin-left: 0;
+        width: 100%;
+    }
+
+    .crisis-type-manage-row.is-editing .crisis-type-row-actions button {
+        flex: 1 1 0;
+        height: auto;
+        min-height: 38px;
+        justify-content: center;
     }
 }
 

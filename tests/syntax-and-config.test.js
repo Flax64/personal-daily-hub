@@ -3170,3 +3170,81 @@ describe('Agenda V7: Duración opcional, findAgendaTimeConflict, aviso de fin de
         assert.equal(boundsAfterWithDur.suggestedTime, '14:00');
     });
 });
+
+describe('Bitácora de Crisis: Etiquetas Bilingües (EN <-> ES) y Edición Responsiva en #crisisTypesModal', () => {
+    it('incluye resolveCrisisTypeDisplay unificado, re-render en vivo EN/ES (#crisisTypesModal, #crisisTipoPills, renderCrisisCards) y CSS responsivo para .crisis-type-manage-row.is-editing', () => {
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const styleCss = readText('public/style.css');
+        const indexHtml = readText('public/index.html');
+
+        // 1. Helpers bilingües y re-render en vivo en public/frontend.js
+        assert.ok(frontendJs.includes('function resolveCrisisTypeDisplay('), 'public/frontend.js debe definir resolveCrisisTypeDisplay()');
+        assert.ok(frontendJs.includes('window.resolveCrisisTypeDisplay = resolveCrisisTypeDisplay;'), 'resolveCrisisTypeDisplay debe exponerse en window');
+        assert.ok(frontendJs.includes('refreshCrisisTypesModalUI'), 'public/frontend.js debe re-renderizar #crisisTypesModal al cambiar idioma');
+
+        const cardsStart = frontendJs.indexOf('function renderCrisisCards(');
+        const cardsEnd = frontendJs.indexOf('function cargarCrisisRecientes(', cardsStart);
+        assert.ok(cardsStart > 0 && cardsEnd > cardsStart);
+        const cardsBody = frontendJs.slice(cardsStart, cardsEnd);
+        assert.ok(cardsBody.includes('resolveCrisisTypeDisplay(') && cardsBody.includes('protectUserNode(typeBadge)'),
+            'renderCrisisCards debe resolver la etiqueta con resolveCrisisTypeDisplay y proteger el nodo');
+
+        const pillsStart = frontendJs.indexOf('function renderCrisisTypePills(');
+        const modalStart = frontendJs.indexOf('function initCrisisTypesModal(', pillsStart);
+        const handlersStart = frontendJs.indexOf('function initCrisisHandlers(', modalStart);
+        assert.ok(pillsStart > 0 && modalStart > pillsStart && handlersStart > modalStart);
+        const pillsBody = frontendJs.slice(pillsStart, modalStart);
+        const modalBody = frontendJs.slice(modalStart, handlersStart);
+
+        assert.ok(pillsBody.includes('resolveCrisisTypeDisplay(') && pillsBody.includes('protectUserNode(btn)'),
+            'renderCrisisTypePills debe usar resolveCrisisTypeDisplay en el idioma activo');
+        for (const requiredToken of [
+            'resolveCrisisTypeDisplay(item, activeLang)',
+            'crisisTypesLang: activeLang',
+            'setSelectionRange(',
+            'preventScroll: true',
+            'crisis-type-translation-input',
+            'Auto-translated on save',
+            'Traducción automática al guardar',
+            'cargarCrisisRecientes()'
+        ]) {
+            assert.ok(modalBody.includes(requiredToken), `initCrisisTypesModal debe incluir ${requiredToken}`);
+        }
+
+        // Consistencia entre HTML inicial, i18n.js y catálogo predeterminado
+        assert.ok(indexHtml.includes('😤 Frustración / Impotencia') && indexHtml.includes('🪫 Agotamiento Mental'));
+        assert.ok(i18nJs.includes('Frustration / Helplessness') && i18nJs.includes('Mental Exhaustion'));
+
+        // 2. Ejecución aislada en VM de resolveCrisisTypeDisplay en EN y ES
+        const helperStart = frontendJs.indexOf('let lastLoadedCrisisRecentRows = null;');
+        const helperEnd = frontendJs.indexOf('function renderCrisisCards(', helperStart);
+        assert.ok(helperStart > 0 && helperEnd > helperStart);
+
+        let activeTestLang = 'en';
+        const sandbox = {
+            currentSettings: {
+                crisisEpisodeTypes: [
+                    { id: 'frustracion_impotencia', label: 'Frustración / Impotencia', labelEs: 'Frustración / Impotencia', labelEn: 'Frustration / Helplessness', icon: '😤' },
+                    { id: 'agotamiento_mental', label: 'Agotamiento Mental', labelEs: 'Agotamiento Mental', labelEn: 'Mental Exhaustion', icon: '🪫' },
+                    { id: 'legacy_anxiety_stress', label: 'Anxiety and Stress', icon: '😰' }
+                ]
+            },
+            window: {},
+            i18nGetLang: () => activeTestLang
+        };
+        sandbox.window = sandbox;
+        vm.runInNewContext(frontendJs.slice(helperStart, helperEnd), sandbox);
+
+        assert.strictEqual(sandbox.resolveCrisisTypeDisplay('Frustración / Impotencia', 'en'), 'Frustration / Helplessness');
+        assert.strictEqual(sandbox.resolveCrisisTypeDisplay('Frustration / Helplessness', 'es'), 'Frustración / Impotencia');
+        assert.strictEqual(sandbox.resolveCrisisTypeDisplay('Anxiety and Stress', 'es'), 'Ansiedad y Estrés');
+        assert.strictEqual(sandbox.resolveCrisisTypeDisplay('Ansiedad y Estrés', 'en'), 'Anxiety and Stress');
+        assert.strictEqual(sandbox.resolveCrisisTypeDisplay('Sobrecarga Sensorial', 'en'), 'Sensory Overload');
+
+        // 3. CSS responsivo para .crisis-type-manage-row.is-editing en escritorio, tablet y móvil (<= 640px)
+        assert.match(styleCss, /\.crisis-type-manage-row\.is-editing\s*\{[\s\S]*?flex-direction:\s*column;[\s\S]*?align-items:\s*stretch;/);
+        assert.ok(styleCss.includes('.crisis-type-edit-fields') && styleCss.includes('.crisis-type-translation-input') && styleCss.includes('.crisis-type-lang-tag'));
+        assert.match(styleCss, /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?\.crisis-type-manage-row\.is-editing\s+\.crisis-type-row-actions\s+button\s*\{[\s\S]*?flex:\s*1\s+1\s+0;[\s\S]*?height:\s*auto;/);
+    });
+});

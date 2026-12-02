@@ -2551,17 +2551,348 @@ app.get('/api/get-sleep', apiReadLimiter.middleware, requireAuth, (req, res) => 
 // REGISTRO DE CRISIS (SOLO ADMIN ESCRIBE; PSIQUIATRA SOLO LECTURA)
 // =======================================================
 const DEFAULT_CRISIS_EPISODE_TYPES = [
-    { id: 'estres', label: 'Estrés', icon: '😣' },
-    { id: 'ira_rabia', label: 'Ira / Rabia', icon: '😠' },
-    { id: 'ansiedad', label: 'Ansiedad', icon: '😰' },
-    { id: 'panico', label: 'Pánico', icon: '🫨' },
-    { id: 'llanto_sobrecarga', label: 'Llanto / Sobrecarga', icon: '😢' },
-    { id: 'bloqueo_saturacion', label: 'Bloqueo / Saturación', icon: '🧱' },
-    { id: 'insomnio_agitacion', label: 'Insomnio / Agitación', icon: '🌘' },
-    { id: 'tristeza_desanimo', label: 'Tristeza / Desánimo', icon: '😔' },
-    { id: 'frustracion_impotencia', label: 'Frustración / Impotencia', icon: '😤' },
-    { id: 'agotamiento_mental', label: 'Agotamiento Mental', icon: '🪫' }
+    { id: 'estres', label: 'Estrés', labelEs: 'Estrés', labelEn: 'Stress', icon: '😣' },
+    { id: 'ira_rabia', label: 'Ira / Rabia', labelEs: 'Ira / Rabia', labelEn: 'Anger / Rage', icon: '😠' },
+    { id: 'ansiedad', label: 'Ansiedad', labelEs: 'Ansiedad', labelEn: 'Anxiety', icon: '😰' },
+    { id: 'panico', label: 'Pánico', labelEs: 'Pánico', labelEn: 'Panic', icon: '🫨' },
+    { id: 'llanto_sobrecarga', label: 'Llanto / Sobrecarga', labelEs: 'Llanto / Sobrecarga', labelEn: 'Crying / Overload', icon: '😢' },
+    { id: 'bloqueo_saturacion', label: 'Bloqueo / Saturación', labelEs: 'Bloqueo / Saturación', labelEn: 'Shutdown / Overwhelmed', icon: '🧱' },
+    { id: 'insomnio_agitacion', label: 'Insomnio / Agitación', labelEs: 'Insomnio / Agitación', labelEn: 'Insomnia / Restlessness', icon: '🌘' },
+    { id: 'tristeza_desanimo', label: 'Tristeza / Desánimo', labelEs: 'Tristeza / Desánimo', labelEn: 'Sadness / Low Mood', icon: '😔' },
+    { id: 'frustracion_impotencia', label: 'Frustración / Impotencia', labelEs: 'Frustración / Impotencia', labelEn: 'Frustration / Helplessness', icon: '😤' },
+    { id: 'agotamiento_mental', label: 'Agotamiento Mental', labelEs: 'Agotamiento Mental', labelEn: 'Mental Exhaustion', icon: '🪫' }
 ];
+
+const CRISIS_BILINGUAL_LEXICON_PAIRS = [
+    // Catálogo predeterminado exacto
+    ['Stress', 'Estrés'],
+    ['Anger / Rage', 'Ira / Rabia'],
+    ['Anxiety', 'Ansiedad'],
+    ['Panic', 'Pánico'],
+    ['Crying / Overload', 'Llanto / Sobrecarga'],
+    ['Shutdown / Overwhelmed', 'Bloqueo / Saturación'],
+    ['Insomnia / Restlessness', 'Insomnio / Agitación'],
+    ['Sadness / Low Mood', 'Tristeza / Desánimo'],
+    ['Frustration / Helplessness', 'Frustración / Impotencia'],
+    ['Mental Exhaustion', 'Agotamiento Mental'],
+    // Términos clínicos y emocionales frecuentes
+    ['Panic Attack', 'Ataque de Pánico'],
+    ['Anxiety Attack', 'Ataque de Ansiedad'],
+    ['Social Anxiety', 'Ansiedad Social'],
+    ['Acute Stress', 'Estrés Agudo'],
+    ['Academic Stress', 'Estrés Académico'],
+    ['Work Stress', 'Estrés Laboral'],
+    ['Chronic Stress', 'Estrés Crónico'],
+    ['Severe Stress', 'Estrés Severo'],
+    ['Severe Anxiety', 'Ansiedad Severa'],
+    ['Extreme Exhaustion', 'Agotamiento Extremo'],
+    ['Emotional Exhaustion', 'Agotamiento Emocional'],
+    ['Physical Exhaustion', 'Agotamiento Físico'],
+    ['Burnout', 'Agotamiento'],
+    ['Exhaustion', 'Agotamiento'],
+    ['Sensory Overload', 'Sobrecarga Sensorial'],
+    ['Emotional Overload', 'Sobrecarga Emocional'],
+    ['Cognitive Overload', 'Sobrecarga Cognitiva'],
+    ['Information Overload', 'Sobrecarga de Información'],
+    ['Overload', 'Sobrecarga'],
+    ['Overwhelmed', 'Saturación'],
+    ['Emotional Saturation', 'Saturación Emocional'],
+    ['Mental Block', 'Bloqueo Mental'],
+    ['Emotional Shutdown', 'Bloqueo Emocional'],
+    ['Shutdown', 'Bloqueo'],
+    ['Meltdown', 'Crisis Sensorial'],
+    ['Anger', 'Ira'],
+    ['Rage', 'Rabia'],
+    ['Irritability', 'Irritabilidad'],
+    ['Frustration', 'Frustración'],
+    ['Helplessness', 'Impotencia'],
+    ['Hopelessness', 'Desesperanza'],
+    ['Despair', 'Desesperación'],
+    ['Insomnia', 'Insomnio'],
+    ['Restlessness', 'Agitación'],
+    ['Agitation', 'Agitación'],
+    ['Sadness', 'Tristeza'],
+    ['Deep Sadness', 'Tristeza Profunda'],
+    ['Low Mood', 'Desánimo'],
+    ['Depression', 'Depresión'],
+    ['Grief', 'Duelo'],
+    ['Loneliness', 'Soledad'],
+    ['Isolation', 'Aislamiento'],
+    ['Crying Spell', 'Episodio de Llanto'],
+    ['Crying', 'Llanto'],
+    ['Headache', 'Dolor de cabeza'],
+    ['Migraine', 'Migraña'],
+    ['Chest Tightness', 'Opresión en el pecho'],
+    ['Shortness of Breath', 'Falta de aire'],
+    ['Hyperventilation', 'Hiperventilación'],
+    ['Tachycardia', 'Taquicardia'],
+    ['Dizziness', 'Mareo'],
+    ['Nausea', 'Náuseas'],
+    ['Tremors', 'Temblores'],
+    ['Overthinking', 'Sobrepensamiento'],
+    ['Overthinking', 'Sobrepesamiento'],
+    ['Intrusive Thoughts', 'Pensamientos intrusivos'],
+    ['Rumination', 'Rumiación'],
+    ['Cognitive Fatigue', 'Fatiga Cognitiva'],
+    ['Mental Fatigue', 'Fatiga Mental'],
+    ['Fatigue', 'Fatiga'],
+    ['Dissociation', 'Disociación'],
+    ['Depersonalization', 'Despersonalización'],
+    ['Derealization', 'Desrealización'],
+    ['Fear', 'Miedo'],
+    ['Guilt', 'Culpa'],
+    ['Shame', 'Vergüenza'],
+    ['Confusion', 'Confusión'],
+    ['Nervousness', 'Nerviosismo'],
+    ['Tension', 'Tensión'],
+    ['Anguish', 'Angustia'],
+    ['Distress', 'Malestar'],
+    ['Paranoia', 'Paranoia'],
+    ['Nightmares', 'Pesadillas'],
+    ['Nightmare', 'Pesadilla'],
+    ['Social Discomfort', 'Incomodidad Social'],
+    ['Flashback', 'Flashback']
+];
+
+function stripDiacriticsLower(str) {
+    return String(str || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+const CRISIS_EN_TO_ES_EXACT = new Map();
+const CRISIS_EN_TO_ES_FOLD = new Map();
+const CRISIS_ES_TO_EN_EXACT = new Map();
+const CRISIS_ES_TO_EN_FOLD = new Map();
+
+for (const [enTerm, esTerm] of CRISIS_BILINGUAL_LEXICON_PAIRS) {
+    const enLow = enTerm.toLowerCase();
+    const enFold = stripDiacriticsLower(enTerm);
+    const esLow = esTerm.toLowerCase();
+    const esFold = stripDiacriticsLower(esTerm);
+    if (!CRISIS_EN_TO_ES_EXACT.has(enLow)) CRISIS_EN_TO_ES_EXACT.set(enLow, esTerm);
+    if (!CRISIS_EN_TO_ES_FOLD.has(enFold)) CRISIS_EN_TO_ES_FOLD.set(enFold, esTerm);
+    if (!CRISIS_ES_TO_EN_EXACT.has(esLow)) CRISIS_ES_TO_EN_EXACT.set(esLow, enTerm);
+    if (!CRISIS_ES_TO_EN_FOLD.has(esFold)) CRISIS_ES_TO_EN_FOLD.set(esFold, enTerm);
+}
+
+const DEFAULT_CRISIS_BY_ID = new Map(DEFAULT_CRISIS_EPISODE_TYPES.map((item) => [item.id, item]));
+const DEFAULT_CRISIS_BY_ANY_LABEL = new Map();
+for (const item of DEFAULT_CRISIS_EPISODE_TYPES) {
+    for (const candidate of [item.label, item.labelEs, item.labelEn]) {
+        if (candidate) {
+            DEFAULT_CRISIS_BY_ANY_LABEL.set(candidate.toLowerCase(), item);
+            DEFAULT_CRISIS_BY_ANY_LABEL.set(stripDiacriticsLower(candidate), item);
+        }
+    }
+}
+
+function cleanCrisisEpisodeLabelText(raw) {
+    const cleaned = String(raw ?? '')
+        .replace(/[\x00-\x1F\x7F<>]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (cleaned.length < 2 || cleaned.length > 60) return '';
+    if (/^(otro|other)$/i.test(cleaned)) return '';
+    return cleaned;
+}
+
+function translateSingleCrisisSegmentOffline(segment, srcLang) {
+    const trimmed = String(segment || '').replace(/\s+/g, ' ').trim();
+    if (!trimmed) return { text: '', matched: false };
+    const low = trimmed.toLowerCase();
+    const fold = stripDiacriticsLower(trimmed);
+
+    if (srcLang === 'en') {
+        const direct = CRISIS_EN_TO_ES_EXACT.get(low) || CRISIS_EN_TO_ES_FOLD.get(fold);
+        if (direct) return { text: direct, matched: true };
+
+        const modMatch = trimmed.match(/^(severe|acute|mild|extreme|chronic|intense|sudden|nighttime)\s+(.+)$/i);
+        if (modMatch) {
+            const adjKey = modMatch[1].toLowerCase();
+            const restRes = translateSingleCrisisSegmentOffline(modMatch[2], 'en');
+            if (restRes.matched) {
+                const isFem = /(?:a|ión|ad|ez|is|umbre)$/i.test(restRes.text.split(/\s+/)[0]);
+                const adjEsMap = {
+                    severe: isFem ? 'Severa' : 'Severo',
+                    acute: isFem ? 'Aguda' : 'Agudo',
+                    mild: 'Leve',
+                    extreme: isFem ? 'Extrema' : 'Extremo',
+                    chronic: isFem ? 'Crónica' : 'Crónico',
+                    intense: isFem ? 'Intensa' : 'Intenso',
+                    sudden: isFem ? 'Súbita' : 'Súbito',
+                    nighttime: isFem ? 'Nocturna' : 'Nocturno'
+                };
+                return { text: `${restRes.text} ${adjEsMap[adjKey] || modMatch[1]}`, matched: true };
+            }
+        }
+        return { text: trimmed, matched: false };
+    }
+
+    const directEs = CRISIS_ES_TO_EN_EXACT.get(low) || CRISIS_ES_TO_EN_FOLD.get(fold);
+    if (directEs) return { text: directEs, matched: true };
+
+    const esModMatch = trimmed.match(/^(.+?)\s+(sever[ao]|agud[ao]|leve|extrem[ao]|cr[oó]nic[ao]|intens[ao]|s[uú]bit[ao]|nocturn[ao])$/i);
+    if (esModMatch) {
+        const baseRes = translateSingleCrisisSegmentOffline(esModMatch[1], 'es');
+        if (baseRes.matched) {
+            const adjFold = stripDiacriticsLower(esModMatch[2]);
+            let adjEn = 'Severe';
+            if (adjFold.startsWith('agud')) adjEn = 'Acute';
+            else if (adjFold === 'leve') adjEn = 'Mild';
+            else if (adjFold.startsWith('extrem')) adjEn = 'Extreme';
+            else if (adjFold.startsWith('cronic')) adjEn = 'Chronic';
+            else if (adjFold.startsWith('intens')) adjEn = 'Intense';
+            else if (adjFold.startsWith('subit')) adjEn = 'Sudden';
+            else if (adjFold.startsWith('nocturn')) adjEn = 'Nighttime';
+            return { text: `${adjEn} ${baseRes.text}`, matched: true };
+        }
+    }
+    return { text: trimmed, matched: false };
+}
+
+function translateCrisisEpisodeTypeOffline(text, sourceLang = 'es') {
+    const clean = cleanCrisisEpisodeLabelText(text);
+    if (!clean) {
+        return { translated: '', fullyTranslated: false, partiallyTranslated: false };
+    }
+    const srcLang = normalizeUiLang(sourceLang, 'es');
+    const whole = translateSingleCrisisSegmentOffline(clean, srcLang);
+    if (whole.matched) {
+        const bounded = cleanCrisisEpisodeLabelText(whole.text) || clean;
+        return { translated: bounded, fullyTranslated: true, partiallyTranslated: true };
+    }
+
+    const splitter = srcLang === 'en'
+        ? /(\s*\/\s*|\s*,\s*|\s+&\s+|\s+and\s+|\s+or\s+)/i
+        : /(\s*\/\s*|\s*,\s*|\s+&\s+|\s+y\s+|\s+e\s+|\s+o\s+|\s+u\s+)/i;
+
+    const parts = clean.split(splitter);
+    if (parts.length <= 1) {
+        return { translated: clean, fullyTranslated: false, partiallyTranslated: false };
+    }
+
+    let matchedSegments = 0;
+    let totalSegments = 0;
+    const rebuilt = parts.map((token, idx) => {
+        if (idx % 2 === 1) {
+            const rawSep = token.trim().toLowerCase();
+            if (rawSep === '/') return token.includes(' ') ? ' / ' : '/';
+            if (rawSep === ',') return ', ';
+            if (srcLang === 'en') {
+                if (rawSep === 'or') return ' o ';
+                return ' y ';
+            }
+            if (rawSep === 'o' || rawSep === 'u') return ' or ';
+            return ' and ';
+        }
+        const seg = token.trim();
+        if (!seg) return '';
+        totalSegments += 1;
+        const segRes = translateSingleCrisisSegmentOffline(seg, srcLang);
+        if (segRes.matched) matchedSegments += 1;
+        return segRes.text;
+    }).join('').replace(/\s+/g, ' ').trim();
+
+    const safeTranslated = cleanCrisisEpisodeLabelText(rebuilt) || clean;
+    return {
+        translated: safeTranslated,
+        fullyTranslated: totalSegments > 0 && matchedSegments === totalSegments,
+        partiallyTranslated: matchedSegments > 0
+    };
+}
+
+function detectCrisisLabelSourceLang(text, fallbackLang = 'es') {
+    const clean = cleanCrisisEpisodeLabelText(text);
+    if (!clean) return normalizeUiLang(fallbackLang, 'es');
+    const enProbe = translateCrisisEpisodeTypeOffline(clean, 'en');
+    const esProbe = translateCrisisEpisodeTypeOffline(clean, 'es');
+    if (enProbe.fullyTranslated && !esProbe.fullyTranslated) return 'en';
+    if (esProbe.fullyTranslated && !enProbe.fullyTranslated) return 'es';
+    if (/[áéíóúñ¿¡]/i.test(clean) || /\b(de|del|la|el|por|con|sin|y|estr[eé]s|ansiedad|p[aá]nico|sobrecarga|agotamiento)\b/i.test(clean)) {
+        return 'es';
+    }
+    if (/\b(and|with|overload|anxiety|stress|panic|exhaustion|burnout|restlessness|helplessness|crying|sadness)\b/i.test(clean)) {
+        return 'en';
+    }
+    return normalizeUiLang(fallbackLang, 'es');
+}
+
+async function translateCrisisEpisodeTypeLabel(text, sourceLang = 'es', { settings = null, fetchImpl = global.fetch, allowGeminiInTest = false } = {}) {
+    const clean = cleanCrisisEpisodeLabelText(text);
+    if (!clean) return '';
+    const srcLang = normalizeUiLang(sourceLang, 'es');
+    const targetLang = srcLang === 'en' ? 'es' : 'en';
+
+    // Capa 1: Diccionario offline determinista + frases compuestas (and / y / /)
+    const offline = translateCrisisEpisodeTypeOffline(clean, srcLang);
+    if (offline.fullyTranslated && offline.translated) {
+        return offline.translated;
+    }
+
+    // Capa 2: Google Gemini (<= 4s con AbortController) si hay API key y no es entorno de test sin mock
+    const effectiveKey = String(settings?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+    const canUseGemini = Boolean(effectiveKey)
+        && typeof fetchImpl === 'function'
+        && (!isAutomatedTestEnv() || allowGeminiInTest === true);
+
+    if (canUseGemini) {
+        const model = validateGeminiModelId(settings?.geminiModel || 'gemini-2.5-flash');
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const fromName = srcLang === 'en' ? 'English' : 'Spanish';
+        const toName = targetLang === 'en' ? 'English' : 'Spanish';
+        const prompt = `Translate this short emotional/clinical crisis episode tag from ${fromName} to natural ${toName}. Return ONLY the translated tag text (2 to 60 characters), with no quotes, no period, and no explanation.\nTag: ${clean}`;
+
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 3800) : null;
+        if (timer && typeof timer.unref === 'function') timer.unref();
+        try {
+            const resp = await fetchImpl(endpoint, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': effectiveKey
+                },
+                body: JSON.stringify({
+                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                    generationConfig: {
+                        temperature: 0.1,
+                        maxOutputTokens: 60
+                    }
+                }),
+                signal: controller ? controller.signal : undefined
+            });
+            if (resp && resp.ok) {
+                const data = await resp.json().catch(() => null);
+                const rawCandidate = data?.candidates?.[0]?.content?.parts
+                    ?.map((p) => String(p?.text || ''))
+                    .join(' ')
+                    .trim() || '';
+                const stripped = rawCandidate
+                    .split(/\r?\n/)[0]
+                    .replace(/^["'`«»“”‘’]+|["'`«»“”‘’.;:!]+$/g, '')
+                    .trim();
+                const cleanedAi = cleanCrisisEpisodeLabelText(stripped);
+                if (cleanedAi) {
+                    return cleanedAi;
+                }
+            }
+        } catch (_) {
+            // Fallback seguro sin bloquear guardado
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
+    // Capa 3: Fallback seguro (traducción parcial si existe o texto original intacto)
+    if (offline.partiallyTranslated && offline.translated) {
+        return offline.translated;
+    }
+    return clean;
+}
 
 function getDefaultCrisisEpisodeTypes() {
     return DEFAULT_CRISIS_EPISODE_TYPES.map((item) => ({ ...item }));
@@ -2577,24 +2908,71 @@ function sanitizeCrisisEpisodeTypes(rawList, fallbackList = getDefaultCrisisEpis
     for (let idx = 0; idx < rawList.length; idx += 1) {
         if (out.length >= 25) break;
         const entry = rawList[idx];
-        const rawLabel = typeof entry === 'string' ? entry : entry?.label;
-        const cleanLabel = String(rawLabel || '')
-            .replace(/[\x00-\x1F\x7F<>]/g, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-        if (cleanLabel.length < 2 || cleanLabel.length > 60) continue;
-        if (/^(otro|other)$/i.test(cleanLabel)) continue;
-        const dedupeKey = cleanLabel.toLowerCase();
-        if (seenLabels.has(dedupeKey)) continue;
-        seenLabels.add(dedupeKey);
+        const isObj = typeof entry === 'object' && entry !== null;
+        const explicitLabel = cleanCrisisEpisodeLabelText(typeof entry === 'string' ? entry : entry?.label);
+        let explicitEs = isObj ? cleanCrisisEpisodeLabelText(entry.labelEs) : '';
+        let explicitEn = isObj ? cleanCrisisEpisodeLabelText(entry.labelEn) : '';
 
-        const cleanIcon = typeof entry === 'object' && entry !== null
+        const cleanLabel = explicitLabel || explicitEs || explicitEn;
+        if (!cleanLabel) continue;
+
+        if (seenLabels.has(cleanLabel.toLowerCase())) continue;
+        if (explicitEs && seenLabels.has(explicitEs.toLowerCase())) continue;
+        if (explicitEn && seenLabels.has(explicitEn.toLowerCase())) continue;
+
+        const cleanIcon = isObj
             ? String(entry.icon ?? '').replace(/[\x00-\x1F\x7F<>]/g, '').trim().slice(0, 12)
             : '';
 
-        let cleanId = typeof entry === 'object' && entry !== null
+        let cleanId = isObj
             ? String(entry.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
             : '';
+
+        let labelEs = explicitEs;
+        let labelEn = explicitEn;
+
+        if (!labelEs || !labelEn) {
+            const defById = cleanId ? DEFAULT_CRISIS_BY_ID.get(cleanId) : null;
+            const defMatchesCurrentLabel = defById && [defById.label, defById.labelEs, defById.labelEn]
+                .some((cand) => cand && stripDiacriticsLower(cand) === stripDiacriticsLower(cleanLabel));
+            const matchedDef = defMatchesCurrentLabel
+                ? defById
+                : (DEFAULT_CRISIS_BY_ANY_LABEL.get(cleanLabel.toLowerCase())
+                    || DEFAULT_CRISIS_BY_ANY_LABEL.get(stripDiacriticsLower(cleanLabel))
+                    || null);
+
+            if (matchedDef) {
+                if (!labelEs) labelEs = matchedDef.labelEs;
+                if (!labelEn) labelEn = matchedDef.labelEn;
+            } else {
+                const detectedLang = labelEn && !labelEs
+                    ? 'en'
+                    : (labelEs && !labelEn ? 'es' : detectCrisisLabelSourceLang(cleanLabel, 'es'));
+                if (detectedLang === 'en') {
+                    if (!labelEn) labelEn = cleanLabel;
+                    if (!labelEs) {
+                        const off = translateCrisisEpisodeTypeOffline(labelEn, 'en');
+                        labelEs = off.translated || labelEn;
+                    }
+                } else {
+                    if (!labelEs) labelEs = cleanLabel;
+                    if (!labelEn) {
+                        const off = translateCrisisEpisodeTypeOffline(labelEs, 'es');
+                        labelEn = off.translated || labelEs;
+                    }
+                }
+            }
+        }
+
+        labelEs = cleanCrisisEpisodeLabelText(labelEs) || cleanLabel;
+        labelEn = cleanCrisisEpisodeLabelText(labelEn) || cleanLabel;
+        if (!explicitEs && seenLabels.has(labelEs.toLowerCase())) labelEs = cleanLabel;
+        if (!explicitEn && seenLabels.has(labelEn.toLowerCase())) labelEn = cleanLabel;
+
+        seenLabels.add(cleanLabel.toLowerCase());
+        seenLabels.add(labelEs.toLowerCase());
+        seenLabels.add(labelEn.toLowerCase());
+
         if (!cleanId) {
             cleanId = cleanLabel
                 .toLowerCase()
@@ -2610,7 +2988,13 @@ function sanitizeCrisisEpisodeTypes(rawList, fallbackList = getDefaultCrisisEpis
             finalId = `${cleanId.slice(0, 42)}_${suffix++}`;
         }
         seenIds.add(finalId);
-        out.push({ id: finalId, label: cleanLabel, icon: cleanIcon });
+        out.push({
+            id: finalId,
+            label: cleanLabel,
+            labelEs,
+            labelEn,
+            icon: cleanIcon
+        });
     }
     if (out.length === 0) {
         return Array.isArray(fallbackList) ? fallbackList.map((item) => ({ ...item })) : [];
@@ -2618,9 +3002,185 @@ function sanitizeCrisisEpisodeTypes(rawList, fallbackList = getDefaultCrisisEpis
     return out;
 }
 
+async function resolveCrisisEpisodeTypesForSave(rawList, prevList = [], { sourceLang = 'es', explicitLangProvided = false, settings = null, fetchImpl = global.fetch, allowGeminiInTest = false } = {}) {
+    if (!Array.isArray(rawList)) return [];
+    const normalizedPrev = sanitizeCrisisEpisodeTypes(prevList, []);
+    const prevById = new Map(normalizedPrev.map((item) => [item.id, item]));
+    const prevByLabel = new Map();
+    for (const item of normalizedPrev) {
+        for (const k of [item.label, item.labelEs, item.labelEn]) {
+            if (k) prevByLabel.set(k.toLowerCase(), item);
+        }
+    }
+
+    const resolvedRaw = [];
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+        if (resolvedRaw.length >= 25) break;
+        const entry = rawList[idx];
+        const isObj = typeof entry === 'object' && entry !== null;
+        const inId = isObj ? String(entry.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) : '';
+        const inLabel = cleanCrisisEpisodeLabelText(typeof entry === 'string' ? entry : entry?.label);
+        const inEs = isObj ? cleanCrisisEpisodeLabelText(entry.labelEs) : '';
+        const inEn = isObj ? cleanCrisisEpisodeLabelText(entry.labelEn) : '';
+        const baseCandidate = inLabel || inEs || inEn;
+        if (!baseCandidate) continue;
+
+        const prevItem = (inId && prevById.get(inId)) || prevByLabel.get(baseCandidate.toLowerCase()) || null;
+        const icon = isObj ? String(entry.icon ?? '').replace(/[\x00-\x1F\x7F<>]/g, '').trim().slice(0, 12) : '';
+
+        if (!prevItem) {
+            const effectiveLang = explicitLangProvided
+                ? normalizeUiLang(sourceLang, 'es')
+                : detectCrisisLabelSourceLang(baseCandidate, sourceLang);
+            if (effectiveLang === 'en') {
+                const nextEn = inEn || inLabel || inEs;
+                const hasManualEs = Boolean(inEs && (isObj && entry.manualCounterpart === true || inEs.toLowerCase() !== nextEn.toLowerCase()));
+                const nextEs = hasManualEs
+                    ? inEs
+                    : await translateCrisisEpisodeTypeLabel(nextEn, 'en', { settings, fetchImpl, allowGeminiInTest });
+                resolvedRaw.push({
+                    id: inId,
+                    label: inLabel || nextEn,
+                    labelEs: nextEs || nextEn,
+                    labelEn: nextEn,
+                    icon
+                });
+            } else {
+                const nextEs = inEs || inLabel || inEn;
+                const hasManualEn = Boolean(inEn && (isObj && entry.manualCounterpart === true || inEn.toLowerCase() !== nextEs.toLowerCase()));
+                const nextEn = hasManualEn
+                    ? inEn
+                    : await translateCrisisEpisodeTypeLabel(nextEs, 'es', { settings, fetchImpl, allowGeminiInTest });
+                resolvedRaw.push({
+                    id: inId,
+                    label: inLabel || nextEs,
+                    labelEs: nextEs,
+                    labelEn: nextEn || nextEs,
+                    icon
+                });
+            }
+            continue;
+        }
+
+        const prevLabel = prevItem.label || '';
+        const prevEs = prevItem.labelEs || '';
+        const prevEn = prevItem.labelEn || '';
+        const labelChanged = Boolean(inLabel && inLabel !== prevLabel);
+        const esChanged = Boolean(inEs && inEs !== prevEs);
+        const enChanged = Boolean(inEn && inEn !== prevEn);
+        const rawMissingCounterpart = isObj && (!entry.labelEs || !entry.labelEn);
+        const prevLooksUntranslated = Boolean(prevEs && prevEn && prevEs.toLowerCase() === prevEn.toLowerCase());
+        const isEdited = Boolean(isObj && entry.labelUpdated === true) || labelChanged || esChanged || enChanged;
+
+        if (!isEdited && !rawMissingCounterpart && !prevLooksUntranslated) {
+            resolvedRaw.push({
+                id: prevItem.id,
+                label: inLabel || prevLabel,
+                labelEs: inEs || prevEs,
+                labelEn: inEn || prevEn,
+                icon: isObj && entry.icon !== undefined ? icon : prevItem.icon
+            });
+            continue;
+        }
+
+        if (!isEdited && (rawMissingCounterpart || prevLooksUntranslated)) {
+            const seed = prevLabel || baseCandidate;
+            const inferredLang = detectCrisisLabelSourceLang(seed, sourceLang);
+            if (inferredLang === 'en') {
+                const nextEn = inEn || seed;
+                const nextEs = await translateCrisisEpisodeTypeLabel(nextEn, 'en', { settings, fetchImpl, allowGeminiInTest });
+                resolvedRaw.push({
+                    id: prevItem.id,
+                    label: prevLabel || nextEn,
+                    labelEs: nextEs || nextEn,
+                    labelEn: nextEn,
+                    icon: isObj && entry.icon !== undefined ? icon : prevItem.icon
+                });
+            } else {
+                const nextEs = inEs || seed;
+                const nextEn = await translateCrisisEpisodeTypeLabel(nextEs, 'es', { settings, fetchImpl, allowGeminiInTest });
+                resolvedRaw.push({
+                    id: prevItem.id,
+                    label: prevLabel || nextEs,
+                    labelEs: nextEs,
+                    labelEn: nextEn || nextEs,
+                    icon: isObj && entry.icon !== undefined ? icon : prevItem.icon
+                });
+            }
+            continue;
+        }
+
+        const hasLabelUpdatedFlag = Boolean(isObj && entry.labelUpdated === true);
+
+        if (!hasLabelUpdatedFlag && esChanged && enChanged && inEs.toLowerCase() !== inEn.toLowerCase()) {
+            resolvedRaw.push({
+                id: prevItem.id,
+                label: inLabel || (explicitLangProvided && normalizeUiLang(sourceLang, 'es') === 'en' ? inEn : inEs),
+                labelEs: inEs,
+                labelEn: inEn,
+                icon: isObj && entry.icon !== undefined ? icon : prevItem.icon
+            });
+            continue;
+        }
+
+        const editLang = explicitLangProvided
+            ? normalizeUiLang(sourceLang, 'es')
+            : (enChanged && !esChanged ? 'en' : (esChanged && !enChanged ? 'es' : detectCrisisLabelSourceLang(inLabel || baseCandidate, sourceLang)));
+
+        const explicitManualFlag = Boolean(isObj && (entry.manualCounterpart === true || entry.manualTranslation === true));
+
+        if (editLang === 'en') {
+            const nextEn = enChanged ? inEn : (labelChanged ? inLabel : (inEn || inLabel || prevEn || prevLabel));
+            const hasManualEs = Boolean(explicitManualFlag && inEs)
+                || (esChanged && (!labelChanged || inEs.toLowerCase() !== inLabel.toLowerCase()));
+            let nextEs;
+            if (hasManualEs) {
+                nextEs = inEs;
+            } else if (nextEn === prevEn && prevEs && prevEs.toLowerCase() !== prevEn.toLowerCase()) {
+                nextEs = prevEs;
+            } else {
+                nextEs = await translateCrisisEpisodeTypeLabel(nextEn, 'en', { settings, fetchImpl, allowGeminiInTest });
+            }
+            const didChangeNameEn = nextEn !== prevEn || hasManualEs || labelChanged || enChanged;
+            const nextLabel = didChangeNameEn ? nextEn : (prevLabel || nextEn);
+            resolvedRaw.push({
+                id: prevItem.id,
+                label: nextLabel,
+                labelEs: nextEs || nextEn,
+                labelEn: nextEn,
+                icon: isObj && entry.icon !== undefined ? icon : prevItem.icon
+            });
+        } else {
+            const nextEs = esChanged ? inEs : (labelChanged ? inLabel : (inEs || inLabel || prevEs || prevLabel));
+            const hasManualEn = Boolean(explicitManualFlag && inEn)
+                || (enChanged && (!labelChanged || inEn.toLowerCase() !== inLabel.toLowerCase()));
+            let nextEn;
+            if (hasManualEn) {
+                nextEn = inEn;
+            } else if (nextEs === prevEs && prevEn && prevEn.toLowerCase() !== prevEs.toLowerCase()) {
+                nextEn = prevEn;
+            } else {
+                nextEn = await translateCrisisEpisodeTypeLabel(nextEs, 'es', { settings, fetchImpl, allowGeminiInTest });
+            }
+            const didChangeNameEs = nextEs !== prevEs || hasManualEn || labelChanged || esChanged;
+            const nextLabel = didChangeNameEs ? nextEs : (prevLabel || nextEs);
+            resolvedRaw.push({
+                id: prevItem.id,
+                label: nextLabel,
+                labelEs: nextEs,
+                labelEn: nextEn || nextEs,
+                icon: isObj && entry.icon !== undefined ? icon : prevItem.icon
+            });
+        }
+    }
+
+    return sanitizeCrisisEpisodeTypes(resolvedRaw, []);
+}
+
 const CRISIS_TIPOS_VALIDOS = new Set([
-    ...DEFAULT_CRISIS_EPISODE_TYPES.map((item) => item.label),
-    'Otro'
+    ...DEFAULT_CRISIS_EPISODE_TYPES.flatMap((item) => [item.label, item.labelEs, item.labelEn].filter(Boolean)),
+    'Otro',
+    'Other'
 ]);
 
 app.post('/api/insert-crisis', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 8000 }), async (req, res) => {
@@ -2641,28 +3201,47 @@ app.post('/api/insert-crisis', apiWriteLimiter.middleware, requireAdmin, require
 
     const userSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
     const allowedTypes = new Set(CRISIS_TIPOS_VALIDOS);
+    const allowedLowerMap = new Map();
+    for (const v of allowedTypes) {
+        allowedLowerMap.set(v.toLowerCase(), v);
+    }
     if (Array.isArray(userSettings?.crisisEpisodeTypes)) {
         for (const item of userSettings.crisisEpisodeTypes) {
-            const lbl = String(item?.label || '').trim();
-            if (lbl) allowedTypes.add(lbl);
+            for (const candidate of [item?.label, item?.labelEs, item?.labelEn]) {
+                const lbl = String(candidate || '').trim();
+                if (lbl) {
+                    allowedTypes.add(lbl);
+                    if (!allowedLowerMap.has(lbl.toLowerCase())) {
+                        allowedLowerMap.set(lbl.toLowerCase(), lbl);
+                    }
+                }
+            }
         }
     }
     allowedTypes.add('Otro');
+    allowedTypes.add('Other');
+    allowedLowerMap.set('otro', 'Otro');
+    allowedLowerMap.set('other', 'Otro');
 
-    if (!allowedTypes.has(tipoCrisis)) {
+    const matchedCanonicalType = allowedTypes.has(tipoCrisis)
+        ? tipoCrisis
+        : (allowedLowerMap.get(tipoCrisis.toLowerCase()) || '');
+
+    if (!matchedCanonicalType) {
         return res.status(400).send('Tipo de crisis inválido.');
     }
     if (!Number.isInteger(intensidadNum) || intensidadNum < 1 || intensidadNum > 5) {
         return res.status(400).send('La intensidad debe ser un entero entre 1 y 5.');
     }
 
-    let tipoCrisisFinal = tipoCrisis;
+    const isOtroSelected = /^(otro|other)$/i.test(matchedCanonicalType);
+    let tipoCrisisFinal = isOtroSelected ? 'Otro' : matchedCanonicalType;
     let motivoFinal = rawMotivo;
-    if (tipoCrisis === 'Otro' && detalleOtro) {
+    if (isOtroSelected && detalleOtro) {
         tipoCrisisFinal = detalleOtro;
         motivoFinal = rawMotivo || 'Sin descripción adicional.';
-    } else if (!motivoFinal && allowOptional && tipoCrisis !== 'Otro') {
-        motivoFinal = `Episodio de ${tipoCrisis} (sin descripción adicional).`;
+    } else if (!motivoFinal && allowOptional && !isOtroSelected) {
+        motivoFinal = `Episodio de ${tipoCrisisFinal} (sin descripción adicional).`;
     }
 
     const maxAllowedChars = 250;
@@ -9343,6 +9922,24 @@ app.put('/api/settings', apiWriteLimiter.middleware, requireAdmin, requireNonEmp
         if (result.error) {
             return res.status(400).send(result.error);
         }
+        if (req.body.crisisEpisodeTypes !== undefined) {
+            const rawLangHint = req.body.crisisTypesLang || req.headers['x-ui-lang'];
+            const explicitLangProvided = Boolean(rawLangHint && String(rawLangHint).trim());
+            const sourceLang = normalizeUiLang(rawLangHint || result.settings.uiLanguage, 'es');
+            const resolvedTypes = await resolveCrisisEpisodeTypesForSave(
+                req.body.crisisEpisodeTypes,
+                current.crisisEpisodeTypes,
+                {
+                    sourceLang,
+                    explicitLangProvided,
+                    settings: result.settings
+                }
+            );
+            if (resolvedTypes.length === 0) {
+                return res.status(400).send('At least 1 valid crisis episode type (2-60 chars) is required.');
+            }
+            result.settings.crisisEpisodeTypes = resolvedTypes;
+        }
         await saveUserSettings(req.user.id, result.settings);
         bumpSyncRevision('settings');
         if (req.body.uiLanguage !== undefined && result.settings.uiLanguage !== current.uiLanguage) {
@@ -15889,6 +16486,11 @@ module.exports = {
     sanitizeUserSettings,
     publicizeUserSettings,
     validateUserSettingsPayload,
+    DEFAULT_CRISIS_EPISODE_TYPES,
+    sanitizeCrisisEpisodeTypes,
+    translateCrisisEpisodeTypeOffline,
+    translateCrisisEpisodeTypeLabel,
+    resolveCrisisEpisodeTypesForSave,
     resolveEffectiveNtfyConfig,
     getNtfyDiagnosticsSnapshot,
     buildNtfySequenceId,
