@@ -3568,6 +3568,181 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         });
     });
 
+    it('soporta crisisEpisodeTypes 100% bilingües (EN <-> ES) al agregar, editar etiquetas predeterminadas/personalizadas y registrar en POST /api/insert-crisis', async () => {
+        const beforeRes = await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } });
+        assert.strictEqual(beforeRes.status, 200);
+        const prevSettings = JSON.parse(beforeRes.body).settings;
+        const originalTypes = Array.isArray(prevSettings.crisisEpisodeTypes) ? prevSettings.crisisEpisodeTypes : [];
+        assert.ok(originalTypes.length >= 10);
+
+        // Verificar que los tipos predeterminados exponen label, labelEs y labelEn consistentes
+        const defaultFrust = originalTypes.find((t) => t.id === 'frustracion_impotencia');
+        const defaultExhaust = originalTypes.find((t) => t.id === 'agotamiento_mental');
+        assert.ok(defaultFrust && defaultFrust.labelEs === 'Frustración / Impotencia' && defaultFrust.labelEn === 'Frustration / Helplessness');
+        assert.ok(defaultExhaust && defaultExhaust.labelEs === 'Agotamiento Mental' && defaultExhaust.labelEn === 'Mental Exhaustion');
+
+        // 1. Agregar etiqueta estando en inglés (crisisTypesLang: 'en' -> Anxiety and Stress => Ansiedad y Estrés)
+        const addEnTypes = [
+            ...originalTypes,
+            { id: 'custom_anxiety_stress', label: 'Anxiety and Stress', labelEn: 'Anxiety and Stress', icon: '😰', labelUpdated: true }
+        ];
+        const saveEnRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie, 'X-UI-Lang': 'en' },
+            body: { crisisEpisodeTypes: addEnTypes, crisisTypesLang: 'en' }
+        });
+        assert.strictEqual(saveEnRes.status, 200);
+        const afterAddEn = JSON.parse(saveEnRes.body).settings.crisisEpisodeTypes;
+        const addedEnItem = afterAddEn.find((t) => t.id === 'custom_anxiety_stress');
+        assert.ok(addedEnItem, 'Debe existir la etiqueta agregada en inglés');
+        assert.strictEqual(addedEnItem.labelEn, 'Anxiety and Stress');
+        assert.strictEqual(addedEnItem.labelEs, 'Ansiedad y Estrés');
+        assert.strictEqual(addedEnItem.label, 'Anxiety and Stress');
+
+        // 2. Agregar etiqueta estando en español (crisisTypesLang: 'es' -> Sobrecarga Sensorial => Sensory Overload)
+        const addEsTypes = [
+            ...afterAddEn,
+            { id: 'custom_sobrecarga_sensorial', label: 'Sobrecarga Sensorial', labelEs: 'Sobrecarga Sensorial', icon: '😵', labelUpdated: true }
+        ];
+        const saveEsRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie, 'X-UI-Lang': 'es' },
+            body: { crisisEpisodeTypes: addEsTypes, crisisTypesLang: 'es' }
+        });
+        assert.strictEqual(saveEsRes.status, 200);
+        const afterAddEs = JSON.parse(saveEsRes.body).settings.crisisEpisodeTypes;
+        const addedEsItem = afterAddEs.find((t) => t.id === 'custom_sobrecarga_sensorial');
+        assert.ok(addedEsItem, 'Debe existir la etiqueta agregada en español');
+        assert.strictEqual(addedEsItem.labelEs, 'Sobrecarga Sensorial');
+        assert.strictEqual(addedEsItem.labelEn, 'Sensory Overload');
+        assert.strictEqual(addedEsItem.label, 'Sobrecarga Sensorial');
+
+        // 3. Editar una etiqueta predeterminada (en inglés) y una personalizada (en español) sin duplicar filas ni perder id
+        const prevCount = afterAddEs.length;
+        const editDefaultInEn = afterAddEs.map((t) => (t.id === 'ansiedad'
+            ? { ...t, label: 'Social Anxiety', labelEn: 'Social Anxiety', labelEs: '', icon: '🫶', labelUpdated: true }
+            : t
+        ));
+        const saveEditDefRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie, 'X-UI-Lang': 'en' },
+            body: { crisisEpisodeTypes: editDefaultInEn, crisisTypesLang: 'en' }
+        });
+        assert.strictEqual(saveEditDefRes.status, 200);
+        const afterEditDef = JSON.parse(saveEditDefRes.body).settings.crisisEpisodeTypes;
+        assert.strictEqual(afterEditDef.length, prevCount, 'Editar una etiqueta predeterminada no debe duplicar filas');
+        const editedDefault = afterEditDef.find((t) => t.id === 'ansiedad');
+        assert.ok(editedDefault);
+        assert.strictEqual(editedDefault.id, 'ansiedad');
+        assert.strictEqual(editedDefault.icon, '🫶');
+        assert.strictEqual(editedDefault.labelEn, 'Social Anxiety');
+        assert.strictEqual(editedDefault.labelEs, 'Ansiedad Social');
+
+        const editCustomInEs = afterEditDef.map((t) => (t.id === 'custom_sobrecarga_sensorial'
+            ? { ...t, label: 'Ataque de Pánico', labelEs: 'Ataque de Pánico', labelEn: '', icon: '⚡', labelUpdated: true }
+            : t
+        ));
+        const saveEditCustRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie, 'X-UI-Lang': 'es' },
+            body: { crisisEpisodeTypes: editCustomInEs, crisisTypesLang: 'es' }
+        });
+        assert.strictEqual(saveEditCustRes.status, 200);
+        const afterEditCust = JSON.parse(saveEditCustRes.body).settings.crisisEpisodeTypes;
+        assert.strictEqual(afterEditCust.length, prevCount, 'Editar una etiqueta personalizada no debe duplicar filas');
+        const editedCustom = afterEditCust.find((t) => t.id === 'custom_sobrecarga_sensorial');
+        assert.ok(editedCustom);
+        assert.strictEqual(editedCustom.id, 'custom_sobrecarga_sensorial');
+        assert.strictEqual(editedCustom.icon, '⚡');
+        assert.strictEqual(editedCustom.labelEs, 'Ataque de Pánico');
+        assert.strictEqual(editedCustom.labelEn, 'Panic Attack');
+
+        // Verificar helper translateCrisisEpisodeTypeLabel (Capa 2 mock Gemini + Capa 3 fallback seguro sin lanzar error)
+        const { translateCrisisEpisodeTypeLabel } = require('../server');
+        const mockedGeminiEs = await translateCrisisEpisodeTypeLabel('Sensory Fatigue Wave', 'en', {
+            settings: { geminiApiKey: 'AIzaMockTestKey123456', geminiModel: 'gemini-2.5-flash' },
+            allowGeminiInTest: true,
+            fetchImpl: async () => ({
+                ok: true,
+                json: async () => ({
+                    candidates: [{ content: { parts: [{ text: '"Ola de Fatiga Sensorial."' }] } }]
+                })
+            })
+        });
+        assert.strictEqual(mockedGeminiEs, 'Ola de Fatiga Sensorial');
+
+        const fallbackNoNet = await translateCrisisEpisodeTypeLabel('Untranslated Custom Tag XYZ', 'en', {
+            settings: { geminiApiKey: 'AIzaMockTestKey123456' },
+            allowGeminiInTest: true,
+            fetchImpl: async () => { throw new Error('Network offline'); }
+        });
+        assert.strictEqual(fallbackNoNet, 'Untranslated Custom Tag XYZ');
+
+        // 4. Registrar crisis vía POST /api/insert-crisis enviando tanto labelEn como labelEs -> ambos HTTP 200
+        const createdIds = [];
+        const insertEnRes = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/insert-crisis',
+            headers: { Cookie: adminCookie, 'X-UI-Lang': 'en' },
+            body: {
+                fecha: '2026-11-17',
+                hora: '14:20',
+                tipoCrisis: 'Anxiety and Stress',
+                intensidad: 3,
+                motivo: 'Logged while UI was in English.'
+            }
+        });
+        assert.strictEqual(insertEnRes.status, 200, `POST /api/insert-crisis con labelEn falló: ${insertEnRes.body}`);
+        const insEnJson = JSON.parse(insertEnRes.body);
+        assert.strictEqual(insEnJson.tipo_crisis, 'Anxiety and Stress');
+        if (insEnJson.id) createdIds.push(insEnJson.id);
+
+        const insertEsRes = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/insert-crisis',
+            headers: { Cookie: adminCookie, 'X-UI-Lang': 'es' },
+            body: {
+                fecha: '2026-11-17',
+                hora: '15:35',
+                tipoCrisis: 'Ansiedad y Estrés',
+                intensidad: 4,
+                motivo: 'Registrado estando la interfaz en español.'
+            }
+        });
+        assert.strictEqual(insertEsRes.status, 200, `POST /api/insert-crisis con labelEs falló: ${insertEsRes.body}`);
+        const insEsJson = JSON.parse(insertEsRes.body);
+        assert.strictEqual(insEsJson.tipo_crisis, 'Ansiedad y Estrés');
+        if (insEsJson.id) createdIds.push(insEsJson.id);
+
+        // Limpieza: eliminar episodios de prueba y restaurar catálogo original
+        for (const cid of createdIds) {
+            await request({
+                port,
+                method: 'DELETE',
+                reqPath: `/api/delete-crisis/${cid}`,
+                headers: { Cookie: adminCookie }
+            });
+        }
+        const restoreRes = await request({
+            port,
+            method: 'PUT',
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie },
+            body: { crisisEpisodeTypes: originalTypes }
+        });
+        assert.strictEqual(restoreRes.status, 200);
+    });
+
     it('permite editar canciones existentes, artistas y álbumes en el catálogo musical con validación de duplicados', async () => {
         // 1. Crear canción con artista y álbum únicos para esta prueba
         const createFirst = await request({

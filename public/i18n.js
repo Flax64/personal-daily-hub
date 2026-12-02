@@ -252,6 +252,8 @@
         ['🧱 Shutdown / Overwhelmed', '🧱 Bloqueo / Saturación'],
         ['🌘 Insomnia / Restlessness', '🌘 Insomnio / Agitación'],
         ['😔 Sadness / Low Mood', '😔 Tristeza / Desánimo'],
+        ['😤 Frustration / Helplessness', '😤 Frustración / Impotencia'],
+        ['🪫 Mental Exhaustion', '🪫 Agotamiento Mental'],
         ['😤 Frustration', '😤 Frustración'],
         ['🪫 Exhaustion', '🪫 Agotamiento'],
         ['📝 Other', '📝 Otro'],
@@ -1974,6 +1976,8 @@
         ['At least 1 valid crisis episode type (2-60 chars) is required.', 'Se requiere al menos 1 tipo de episodio válido (2 a 60 caracteres).'],
         ['Crisis episode types must be an array.', 'Los tipos de episodio de crisis deben ser una lista.'],
         ['Could not update crisis episode types.', 'No se pudieron actualizar los tipos de episodio de crisis.'],
+        ['Auto-translated on save', 'Traducción automática al guardar'],
+        ['Optional translation in the other language', 'Traducción opcional en el otro idioma'],
         ['E2EE key mismatch or integrity check failed for journal entry.', 'La llave E2EE no coincide o falló la verificación de integridad de la nota del diario.'],
 
         // --- Journal Encrypted Download (.docx) ---
@@ -2356,10 +2360,22 @@
         'Bloqueo / Saturación': { en: '🧱 Shutdown / Overwhelmed', es: '🧱 Bloqueo / Saturación', plainEn: 'Shutdown / Overwhelmed', plainEs: 'Bloqueo / Saturación' },
         'Insomnio / Agitación': { en: '🌘 Insomnia / Restlessness', es: '🌘 Insomnio / Agitación', plainEn: 'Insomnia / Restlessness', plainEs: 'Insomnio / Agitación' },
         'Tristeza / Desánimo': { en: '😔 Sadness / Low Mood', es: '😔 Tristeza / Desánimo', plainEn: 'Sadness / Low Mood', plainEs: 'Tristeza / Desánimo' },
-        'Frustración / Impotencia': { en: '😤 Frustration', es: '😤 Frustración', plainEn: 'Frustration', plainEs: 'Frustración' },
-        'Agotamiento Mental': { en: '🪫 Exhaustion', es: '🪫 Agotamiento', plainEn: 'Exhaustion', plainEs: 'Agotamiento' },
+        'Frustración / Impotencia': { en: '😤 Frustration / Helplessness', es: '😤 Frustración / Impotencia', plainEn: 'Frustration / Helplessness', plainEs: 'Frustración / Impotencia' },
+        'Agotamiento Mental': { en: '🪫 Mental Exhaustion', es: '🪫 Agotamiento Mental', plainEn: 'Mental Exhaustion', plainEs: 'Agotamiento Mental' },
         'Otro': { en: '📝 Other', es: '📝 Otro', plainEn: 'Other', plainEs: 'Otro' }
     };
+
+    var CRISIS_TYPES_LOOKUP = {};
+    Object.keys(CRISIS_TYPES).forEach(function (k) {
+        var entry = CRISIS_TYPES[k];
+        CRISIS_TYPES_LOOKUP[k.toLowerCase()] = entry;
+        if (entry.plainEn) CRISIS_TYPES_LOOKUP[entry.plainEn.toLowerCase()] = entry;
+        if (entry.plainEs) CRISIS_TYPES_LOOKUP[entry.plainEs.toLowerCase()] = entry;
+    });
+    CRISIS_TYPES_LOOKUP['frustration'] = CRISIS_TYPES['Frustración / Impotencia'];
+    CRISIS_TYPES_LOOKUP['frustración'] = CRISIS_TYPES['Frustración / Impotencia'];
+    CRISIS_TYPES_LOOKUP['exhaustion'] = CRISIS_TYPES['Agotamiento Mental'];
+    CRISIS_TYPES_LOOKUP['agotamiento'] = CRISIS_TYPES['Agotamiento Mental'];
 
     function getLang() {
         return currentLang;
@@ -2419,11 +2435,13 @@
         return currentLang === 'es' ? d.es : d.en;
     }
 
-    function crisisTypeLabel(val, plain) {
-        var c = CRISIS_TYPES[val];
-        if (!c) return String(val || '');
-        if (plain) return currentLang === 'es' ? c.plainEs : c.plainEn;
-        return currentLang === 'es' ? c.es : c.en;
+    function crisisTypeLabel(val, plain, explicitLang) {
+        var raw = String(val || '').trim();
+        var c = CRISIS_TYPES[raw] || CRISIS_TYPES_LOOKUP[raw.toLowerCase()];
+        if (!c) return raw;
+        var targetLang = (explicitLang === 'es' || explicitLang === 'en') ? explicitLang : currentLang;
+        if (plain) return targetLang === 'es' ? c.plainEs : c.plainEn;
+        return targetLang === 'es' ? c.es : c.en;
     }
 
     function crisisIntensityLabel(lvl) {
