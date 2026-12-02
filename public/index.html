@@ -3056,21 +3056,22 @@
                                 </div>
                             </div>
 
-                            <div class="reminder-rule-block">
+                            <div class="reminder-rule-block" id="settingsJournalRulesBlock">
                                 <div class="rule-row-split">
                                     <label class="switch-row">
                                         <input type="checkbox" id="setWordEodEnabled">
-                                        <span data-i18n-html="rem_word_title"><strong>End-of-Day Word Notes Check</strong> (Journal &amp; English .docx)</span>
+                                        <span data-i18n-html="rem_word_title"><strong>📓 Daily Journal Check</strong> — Personal Journal notes</span>
                                     </label>
                                     <input type="time" id="setWordEodTime" value="21:30" aria-label="Word check reminder time">
                                 </div>
+                                <p class="form-hint">Reminds you at this time exclusively to review or write in your Personal Journal.</p>
                             </div>
 
-                            <div class="reminder-rule-block">
+                            <div class="reminder-rule-block" id="settingsLanguageRulesBlock">
                                 <div class="rule-row-split">
                                     <label class="switch-row">
                                         <input type="checkbox" id="setEnglishEnabled">
-                                        <span><strong>English Study Reminder</strong> <small class="muted-text">(Configurable — off by default)</small></span>
+                                        <span data-i18n-html="rem_english_title"><strong>📚 Language Study</strong> (English / Korean / Japanese)</span>
                                     </label>
                                     <input type="time" id="setEnglishTime" value="19:00" aria-label="English study reminder time">
                                 </div>
@@ -3086,6 +3087,23 @@
                                 <div class="form-group" style="margin-top: 8px; margin-bottom: 0;">
                                     <input type="text" id="setEnglishTopic" maxlength="200"
                                         placeholder="e.g. Review 5 phrasal verbs and practice speaking">
+                                </div>
+                            </div>
+
+                            <div class="reminder-rule-block" id="settingsWorkoutRulesBlock">
+                                <div class="rule-row-split">
+                                    <label class="switch-row">
+                                        <input type="checkbox" id="setWorkoutRemindersEnabled">
+                                        <span data-i18n-html="rem_workout_title"><strong>🏋️ Workout Reminders</strong> — Automatic training alerts</span>
+                                    </label>
+                                </div>
+                                <label class="switch-row switch-sub-row">
+                                    <input type="checkbox" id="setWorkoutRemindersPaused">
+                                    <span>🔕 Pause workout reminders temporarily</span>
+                                </label>
+                                <p class="form-hint">Alerts 15 min before · At exact start time · 10 min before finishing (in real active time).</p>
+                                <div class="workout-settings-rule-actions">
+                                    <button type="button" class="agenda-chip-btn" id="btnSettingsGoWorkoutSchedule">🏋️ Configure Workout Schedule</button>
                                 </div>
                             </div>
                         </section>

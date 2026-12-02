@@ -3580,4 +3580,64 @@ describe('Módulo de Entrenamiento (#view-workout): Etapa 2 Frontend, Cronómetr
         assert.strictEqual(runningState.timerText, '24:15 / 60:00');
         assert.strictEqual(runningState.remainingSeconds, (35 * 60) + 45);
     });
+
+    it('Etapa 3: separa en Ajustes Checar Diario / Idiomas / Entrenamiento, soporta bandeja de Entrenamiento y paridad ES/EN', () => {
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        // 1. Tres bloques separados e independientes dentro de #view-settings
+        for (const requiredId of [
+            'id="settingsJournalRulesBlock"',
+            'id="settingsLanguageRulesBlock"',
+            'id="settingsWorkoutRulesBlock"',
+            'id="setWordEodEnabled"',
+            'id="setWordEodTime"',
+            'id="setEnglishEnabled"',
+            'id="setEnglishTime"',
+            'id="setEnglishDaysGroup"',
+            'id="setEnglishTopic"',
+            'id="setWorkoutRemindersEnabled"',
+            'id="setWorkoutRemindersPaused"',
+            'id="btnSettingsGoWorkoutSchedule"'
+        ]) {
+            assert.ok(indexHtml.includes(requiredId), `public/index.html debe incluir ${requiredId}`);
+        }
+
+        // 2. Sincronización de workoutRemindersEnabled / workoutRemindersPaused y bandeja en frontend.js
+        assert.ok(frontendJs.includes("setCheck('setWorkoutRemindersEnabled'"), 'populateSettingsForm debe cargar setWorkoutRemindersEnabled');
+        assert.ok(frontendJs.includes("setCheck('setWorkoutRemindersPaused'"), 'populateSettingsForm debe cargar setWorkoutRemindersPaused');
+        assert.ok(frontendJs.includes('workoutRemindersEnabled: Boolean('), 'collectSettingsFormPayload debe enviar workoutRemindersEnabled');
+        assert.ok(frontendJs.includes('workoutRemindersPaused: Boolean('), 'collectSettingsFormPayload debe enviar workoutRemindersPaused');
+        assert.ok(frontendJs.includes('function runWorkoutTrayAction('), 'frontend.js debe definir runWorkoutTrayAction para botones workout en #reminderTray');
+        assert.ok(frontendJs.includes("err.payload?.code === 'WORKOUT_AGENDA_CONFLICT'"), 'runWorkoutTrayAction debe abrir #workoutConflictModal ante 409');
+
+        // 3. Separación estricta de textos word (solo Diario) y existencia de claves workout.* en lib/server-i18n.js
+        assert.strictEqual(serverI18n.tServer('es', 'word.eod_title').toLowerCase().includes('idioma'), false);
+        assert.strictEqual(serverI18n.tServer('en', 'word.eod_title').toLowerCase().includes('language'), false);
+        assert.strictEqual(serverI18n.tServer('es', 'word.eod_pending_message', { journalCount: 2 }).toLowerCase().includes('idioma'), false);
+        assert.strictEqual(serverI18n.tServer('en', 'word.eod_pending_message', { journalCount: 2 }).toLowerCase().includes('language'), false);
+
+        for (const wkKey of [
+            'category.workout',
+            'action.start_workout',
+            'action.skip_today',
+            'action.finish_now',
+            'action.open_workout',
+            'workout.pre_title',
+            'workout.pre_message',
+            'workout.start_title',
+            'workout.start_message',
+            'workout.ending_title',
+            'workout.ending_message',
+            'reminder.workout_started',
+            'reminder.workout_finished',
+            'reminder.workout_skipped',
+            'reminder.workout_ack_success',
+            'reminder.workout_conflict'
+        ]) {
+            assert.ok(serverI18n.DICTIONARIES.en[wkKey], `Falta clave EN: ${wkKey}`);
+            assert.ok(serverI18n.DICTIONARIES.es[wkKey], `Falta clave ES: ${wkKey}`);
+        }
+    });
 });

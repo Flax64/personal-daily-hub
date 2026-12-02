@@ -4248,6 +4248,7 @@ if (formSleep) {
     });
 
     initSleepViewDefaults();
+
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange(() => {
             syncSleepModeUI({ preserveManualDesvelo: true });
@@ -17848,6 +17849,7 @@ function renderReminderTray(data) {
         sueno: tUi('Log Sleep', 'Registrar Sueño'),
         agenda: tUi('Open Agenda', 'Abrir Agenda'),
         horario: tUi('Open Schedule', 'Abrir Horario'),
+        workout: tUi('Open Workout', 'Abrir Entrenamiento'),
         journal: tUi('Open Journal', 'Abrir Diario'),
         english: tUi('Open English', 'Abrir Idiomas')
     };
@@ -17886,6 +17888,51 @@ function renderReminderTray(data) {
             actions.appendChild(goBtn);
         }
 
+        if (reminder.type === 'workout') {
+            if (reminder.workoutStage === 'ending') {
+                const finishBtn = document.createElement('button');
+                finishBtn.type = 'button';
+                finishBtn.className = 'reminder-btn done';
+                finishBtn.textContent = tUi('✅ Finish now', '✅ Terminar ahora');
+                finishBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'finish_workout', 0, finishBtn, card));
+                actions.appendChild(finishBtn);
+
+                const ackBtn = document.createElement('button');
+                ackBtn.type = 'button';
+                ackBtn.className = 'reminder-btn';
+                ackBtn.textContent = '✓ OK';
+                ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
+                actions.appendChild(ackBtn);
+            } else {
+                const startBtn = document.createElement('button');
+                startBtn.type = 'button';
+                startBtn.className = 'reminder-btn done';
+                startBtn.textContent = tUi('▶ Start', '▶ Iniciar');
+                startBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'start_workout', 0, startBtn, card));
+                actions.appendChild(startBtn);
+
+                const snzBtn = document.createElement('button');
+                snzBtn.type = 'button';
+                snzBtn.className = 'reminder-btn';
+                snzBtn.textContent = tUi('Snooze 15m', 'Posponer 15m');
+                snzBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'snooze', 15, snzBtn, card));
+                actions.appendChild(snzBtn);
+
+                const skipBtn = document.createElement('button');
+                skipBtn.type = 'button';
+                skipBtn.className = 'reminder-btn';
+                skipBtn.textContent = tUi('⏭ Skip Today', '⏭ Skipear hoy');
+                skipBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'skip_workout', 0, skipBtn, card));
+                actions.appendChild(skipBtn);
+
+                const ackBtn = document.createElement('button');
+                ackBtn.type = 'button';
+                ackBtn.className = 'reminder-btn';
+                ackBtn.textContent = '✓ OK';
+                ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
+                actions.appendChild(ackBtn);
+            }
+        } else {
         if (reminder.canComplete && reminder.refId) {
             const doneBtn = document.createElement('button');
             doneBtn.type = 'button';
@@ -17939,6 +17986,7 @@ function renderReminderTray(data) {
             : tUi('Dismiss', 'Ocultar');
         dismissBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'dismiss', 0, dismissBtn));
         actions.appendChild(dismissBtn);
+        }
 
         card.append(info, actions);
         tray.appendChild(card);
@@ -17980,6 +18028,60 @@ function renderReminderTray(data) {
     }
 
     tray.hidden = false;
+}
+
+function runWorkoutTrayAction(reminder, action, minutes = 0, triggerBtn = null, cardEl = null) {
+    runWithButtonLock(triggerBtn, async () => {
+        try {
+            const resData = await submitMutationRequest({
+                url: '/api/reminders/snooze',
+                method: 'POST',
+                scopeKey: `reminder-workout-${action}:${reminder.key}`,
+                signature: `${action}:${minutes}:${Date.now()}`,
+                buildBody: () => ({
+                    key: reminder.key,
+                    action,
+                    minutes,
+                    type: 'workout',
+                    refId: reminder.refId || null,
+                    workoutTargetId: reminder.workoutTargetId || null,
+                    title: reminder.title,
+                    message: reminder.message || ''
+                }),
+                parseJson: true
+            });
+            if (cardEl && cardEl.parentElement) {
+                cardEl.remove();
+            }
+            const tray = document.getElementById('reminderTray');
+            if (tray && tray.children.length === 0) {
+                tray.hidden = true;
+            }
+            showToast('ok', tServer(resData?.message || 'Workout updated.'));
+            if (typeof cargarWorkoutVista === 'function') {
+                cargarWorkoutVista({ silent: true });
+            }
+            cargarRecordatoriosActivos();
+        } catch (err) {
+            if (err && err.status === 409 && err.payload?.code === 'WORKOUT_AGENDA_CONFLICT') {
+                const targetId = err.payload.workoutTargetId || reminder.workoutTargetId || reminder.refId || 'day';
+                if (typeof showView === 'function') {
+                    showView('workout', true);
+                }
+                if (typeof openWorkoutConflictModal === 'function') {
+                    openWorkoutConflictModal({
+                        url: `/api/workout/${encodeURIComponent(targetId)}/postpone`,
+                        method: 'POST',
+                        body: { offsetMinutes: Number(err.payload.offsetMinutes || minutes || 15) },
+                        conflictData: err.payload
+                    });
+                }
+                showToast('info', tServer(err.payload.message || err.message));
+                return;
+            }
+            showToast('err', `${tUi('Error updating reminder', 'Error al actualizar recordatorio')}: ${tServer(err.message)}`);
+        }
+    }, { loadingText: '...' });
 }
 
 function acknowledgeCommuteReminder(reminder, triggerBtn, cardEl = null) {
@@ -18284,6 +18386,10 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (typeof renderWorkoutScheduleCardUI === 'function') {
         renderWorkoutScheduleCardUI();
     }
+    const setWkEn = document.getElementById('setWorkoutRemindersEnabled');
+    if (setWkEn) setWkEn.checked = settings.workoutRemindersEnabled === true;
+    const setWkPause = document.getElementById('setWorkoutRemindersPaused');
+    if (setWkPause) setWkPause.checked = settings.workoutRemindersPaused === true;
 
     if (syncAgendaDefaults) {
         if (settings.defaultAgendaCategory) {
@@ -18653,6 +18759,9 @@ function populateSettingsForm(settings = {}) {
         cb.checked = activeDays.has(Number(cb.value));
     });
 
+    setCheck('setWorkoutRemindersEnabled', settings.workoutRemindersEnabled === true);
+    setCheck('setWorkoutRemindersPaused', settings.workoutRemindersPaused === true);
+
     setVal('setDefaultCat', settings.defaultAgendaCategory || 'all');
     setVal('setDefaultLayout', settings.defaultAgendaLayout || 'auto');
     setVal('setYoutubePlatformMode', getYouTubePlatformMode());
@@ -18792,6 +18901,9 @@ function collectSettingsFormPayload() {
         englishReminderTime: String(document.getElementById('setEnglishTime')?.value || '19:00').slice(0, 5),
         englishReminderDays: selectedDays,
         englishReminderTopic: String(document.getElementById('setEnglishTopic')?.value || '').trim(),
+
+        workoutRemindersEnabled: Boolean(document.getElementById('setWorkoutRemindersEnabled')?.checked),
+        workoutRemindersPaused: Boolean(document.getElementById('setWorkoutRemindersPaused')?.checked),
 
         preferredStudyLanguage: document.getElementById('setPreferredStudyLang')?.value || 'en_ko',
         geminiMode: resolvedGeminiMode,
@@ -18996,6 +19108,19 @@ function initSettingsHandlers() {
             el.addEventListener('change', () => renderNtfyDeliveryStatusUI());
         }
     });
+
+    const btnGoWorkoutSchedule = document.getElementById('btnSettingsGoWorkoutSchedule');
+    if (btnGoWorkoutSchedule) {
+        btnGoWorkoutSchedule.addEventListener('click', () => {
+            if (typeof showView === 'function') {
+                showView('workout', true);
+            }
+            const cardEl = document.getElementById('workoutScheduleCard');
+            if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+                setTimeout(() => cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+            }
+        });
+    }
 
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange(() => {

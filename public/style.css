@@ -3785,6 +3785,14 @@ body.modal-scroll-locked {
 .reminder-card.type-agenda { border-left-color: #f59e0b; }
 .reminder-card.type-word { border-left-color: #8b5cf6; }
 .reminder-card.type-english { border-left-color: #0ea5e9; }
+.reminder-card.type-workout { border-left-color: var(--brand-primary); }
+
+.workout-settings-rule-actions {
+    margin-top: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
 
 .reminder-card-info {
     flex: 1;
