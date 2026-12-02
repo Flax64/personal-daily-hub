@@ -531,6 +531,26 @@ function inicializarTablasSeguridad() {
             INDEX idx_leccion_orden (usuario_id, idioma, orden_secuencia),
             FOREIGN KEY (usuario_id) REFERENCES Usuarios(id) ON DELETE CASCADE
         )`,
+        `CREATE TABLE IF NOT EXISTS RegistrosWorkout (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            fecha DATE NOT NULL,
+            titulo VARCHAR(120) NOT NULL DEFAULT 'Entrenamiento',
+            hora_programada TIME NOT NULL,
+            duracion_programada_min INT NOT NULL DEFAULT 60,
+            estado ENUM('programado','en_progreso','pausado','completado','omitido') NOT NULL DEFAULT 'programado',
+            hora_inicio_real DATETIME NULL,
+            hora_fin_real DATETIME NULL,
+            en_progreso_desde DATETIME NULL,
+            pausado_desde DATETIME NULL,
+            segundos_pausados INT NOT NULL DEFAULT 0,
+            duracion_real_min INT NULL,
+            notas VARCHAR(250) NULL,
+            creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_workout_user_fecha (usuario_id, fecha),
+            INDEX idx_workout_estado (usuario_id, estado)
+        )`,
         `CREATE TABLE IF NOT EXISTS SyncRevisions (
             scope VARCHAR(40) PRIMARY KEY,
             revision BIGINT NOT NULL DEFAULT 1,
@@ -4605,6 +4625,367 @@ function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
     };
 }
 
+const WORKOUT_SKIPPED_STATUSES = new Set(['omitido', 'omitida', 'skipped']);
+const WORKOUT_SELECT_COLUMNS = `
+    id, usuario_id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, titulo,
+    TIME_FORMAT(hora_programada, '%H:%i:%s') AS hora_programada,
+    duracion_programada_min, estado,
+    hora_inicio_real, hora_fin_real, en_progreso_desde, pausado_desde,
+    segundos_pausados, duracion_real_min, notas, creado_en, actualizado_en
+`;
+
+function normalizeWorkoutDurationMin(rawVal, fallback = 60) {
+    if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
+        return fallback;
+    }
+    const num = Number(rawVal);
+    return Number.isInteger(num) && num >= 10 && num <= 300 ? num : fallback;
+}
+
+function enrichWorkoutRow(row, nowMs = Date.now(), _settings = null) {
+    if (!row || typeof row !== 'object') return row;
+    const fecha = row.fecha instanceof Date
+        ? row.fecha.toISOString().slice(0, 10)
+        : String(row.fecha || '').trim().slice(0, 10);
+    const rawHora = String(row.hora_programada || row.hora || '00:00:00').trim();
+    const hora = rawHora.slice(0, 5);
+    const horaProgramada = /^\d{2}:\d{2}:\d{2}$/.test(rawHora)
+        ? rawHora
+        : `${hora}:00`;
+    const durProgramada = normalizeWorkoutDurationMin(row.duracion_programada_min, 60);
+    const startMin = hhmmToMinutes(hora);
+    const endHora = formatClockMinutesModServer(startMin + durProgramada);
+    const estado = String(row.estado || 'programado').trim().toLowerCase();
+    const segundosPausados = Number.isFinite(Number(row.segundos_pausados)) && Number(row.segundos_pausados) >= 0
+        ? Math.floor(Number(row.segundos_pausados))
+        : 0;
+    const horaInicioReal = serializeAgendaDateTime(row.hora_inicio_real);
+    const horaFinReal = serializeAgendaDateTime(row.hora_fin_real);
+    const enProgresoDesde = serializeAgendaDateTime(row.en_progreso_desde);
+    const pausadoDesde = serializeAgendaDateTime(row.pausado_desde);
+    const duracionRealMin = (row.duracion_real_min !== null && row.duracion_real_min !== undefined && Number.isFinite(Number(row.duracion_real_min)))
+        ? Math.max(0, Math.round(Number(row.duracion_real_min)))
+        : null;
+
+    const plannedSeconds = durProgramada * 60;
+    let elapsedSeconds = 0;
+    let remainingSeconds = plannedSeconds;
+
+    if (estado === 'omitido') {
+        elapsedSeconds = 0;
+        remainingSeconds = 0;
+    } else if (estado === 'en_progreso') {
+        const startMs = parseServerDateTimeMs(horaInicioReal || enProgresoDesde);
+        const wallSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
+        elapsedSeconds = Math.max(0, wallSec - segundosPausados);
+        remainingSeconds = Math.max(0, plannedSeconds - elapsedSeconds);
+    } else if (estado === 'pausado') {
+        const startMs = parseServerDateTimeMs(horaInicioReal || enProgresoDesde);
+        const pauseMs = parseServerDateTimeMs(pausadoDesde);
+        const refMs = Number.isFinite(pauseMs) ? pauseMs : nowMs;
+        const wallSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((refMs - startMs) / 1000)) : 0;
+        elapsedSeconds = Math.max(0, wallSec - segundosPausados);
+        remainingSeconds = Math.max(0, plannedSeconds - elapsedSeconds);
+    } else if (estado === 'completado') {
+        const startMs = parseServerDateTimeMs(horaInicioReal);
+        const endMs = parseServerDateTimeMs(horaFinReal);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+            const wallSec = Math.floor((endMs - startMs) / 1000);
+            elapsedSeconds = Math.max(0, wallSec - segundosPausados);
+        } else if (duracionRealMin !== null) {
+            elapsedSeconds = duracionRealMin * 60;
+        }
+        remainingSeconds = 0;
+    }
+
+    return {
+        id: row.id ?? null,
+        usuario_id: Number(row.usuario_id) || 1,
+        fecha,
+        titulo: String(row.titulo || 'Entrenamiento').trim().slice(0, 120) || 'Entrenamiento',
+        hora_programada: horaProgramada,
+        hora,
+        endHora,
+        duracion_programada_min: durProgramada,
+        estado,
+        hora_inicio_real: horaInicioReal,
+        hora_fin_real: horaFinReal,
+        en_progreso_desde: enProgresoDesde,
+        pausado_desde: pausadoDesde,
+        segundos_pausados: segundosPausados,
+        duracion_real_min: duracionRealMin,
+        notas: row.notas !== undefined && row.notas !== null ? String(row.notas) : null,
+        creado_en: serializeAgendaDateTime(row.creado_en),
+        actualizado_en: serializeAgendaDateTime(row.actualizado_en),
+        elapsedSeconds,
+        remainingSeconds,
+        isScheduledTemplate: Boolean(row.isScheduledTemplate),
+        ...(row.templateId ? { templateId: String(row.templateId) } : {}),
+        ...(row.paused !== undefined ? { paused: Boolean(row.paused) } : {})
+    };
+}
+
+function buildEffectiveWorkoutsForRange({
+    dbRows = [],
+    settings = null,
+    beginDate = '',
+    endDate = '',
+    userId = 1,
+    nowMs = Date.now()
+} = {}) {
+    const safeBegin = String(beginDate || '').trim().slice(0, 10);
+    const safeEnd = String(endDate || '').trim().slice(0, 10);
+    const enrichedRows = (Array.isArray(dbRows) ? dbRows : [])
+        .map((r) => enrichWorkoutRow(r, nowMs, settings))
+        .filter((r) => r && r.fecha);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(safeBegin) || !/^\d{4}-\d{2}-\d{2}$/.test(safeEnd) || safeEnd < safeBegin) {
+        return enrichedRows.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.hora_programada.localeCompare(b.hora_programada));
+    }
+
+    const defaultDur = resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60);
+    const templates = sanitizeWorkoutSchedule(settings?.workoutSchedule, defaultDur);
+    if (templates.length === 0) {
+        return enrichedRows.sort((a, b) => a.fecha.localeCompare(b.fecha) || a.hora_programada.localeCompare(b.hora_programada));
+    }
+
+    const beginMs = parseAgendaYmdUtcMs(safeBegin);
+    const endMs = parseAgendaYmdUtcMs(safeEnd);
+    const totalDays = Number.isFinite(beginMs) && Number.isFinite(endMs)
+        ? Math.min(370, Math.max(0, Math.round((endMs - beginMs) / 86400000)) + 1)
+        : 0;
+
+    const virtualRows = [];
+    for (let offset = 0; offset < totalDays; offset += 1) {
+        const dt = new Date(beginMs + offset * 86400000);
+        const dStr = dt.toISOString().slice(0, 10);
+        const dow = dt.getUTCDay();
+        const dayTemplates = templates.filter((t) => Array.isArray(t.days) && t.days.includes(dow));
+        if (dayTemplates.length === 0) continue;
+
+        const rowsForDay = enrichedRows.filter((r) => r.fecha === dStr);
+        if (rowsForDay.length > 0 && (dayTemplates.length <= 1 || rowsForDay.length >= dayTemplates.length)) {
+            continue;
+        }
+
+        for (const tpl of dayTemplates) {
+            if (rowsForDay.length > 0) {
+                const tplTitleNorm = tpl.titulo.trim().toLowerCase();
+                const alreadyCovered = rowsForDay.some((r) => {
+                    const sameHour = r.hora === tpl.hora;
+                    const sameTitle = String(r.titulo || '').trim().toLowerCase() === tplTitleNorm;
+                    return sameHour || sameTitle;
+                });
+                if (alreadyCovered) continue;
+            }
+            virtualRows.push(enrichWorkoutRow({
+                id: `tpl:${dStr}:${tpl.id}`,
+                usuario_id: userId,
+                fecha: dStr,
+                titulo: tpl.titulo,
+                hora_programada: `${tpl.hora}:00`,
+                duracion_programada_min: tpl.duracionMin,
+                estado: 'programado',
+                segundos_pausados: 0,
+                isScheduledTemplate: true,
+                templateId: tpl.id,
+                paused: Boolean(tpl.paused || settings?.workoutRemindersPaused)
+            }, nowMs, settings));
+        }
+    }
+
+    return [...enrichedRows, ...virtualRows].sort((a, b) =>
+        a.fecha.localeCompare(b.fecha) ||
+        a.hora_programada.localeCompare(b.hora_programada) ||
+        String(a.id).localeCompare(String(b.id))
+    );
+}
+
+async function queryWorkoutRangeRows(queryFn, usuarioId, beginDate, endDate) {
+    const rows = await queryFn(
+        `SELECT ${WORKOUT_SELECT_COLUMNS}
+         FROM RegistrosWorkout
+         WHERE usuario_id = ? AND fecha BETWEEN ? AND ?
+         ORDER BY fecha ASC, hora_programada ASC, id ASC`,
+        [Number(usuarioId) || 1, beginDate, endDate]
+    );
+    return Array.isArray(rows) ? rows : [];
+}
+
+async function queryEffectiveWorkoutWindow(queryFn, usuarioId, minDateIso, maxDateIso, settings = null) {
+    const startBound = shiftAgendaYmdDaysServer(minDateIso, -1);
+    const endBound = shiftAgendaYmdDaysServer(maxDateIso, 1);
+    const dbRows = await queryWorkoutRangeRows(queryFn, usuarioId, startBound, endBound);
+    return buildEffectiveWorkoutsForRange({
+        dbRows,
+        settings,
+        beginDate: startBound,
+        endDate: endBound,
+        userId: Number(usuarioId) || 1
+    });
+}
+
+function findWorkoutAndAgendaConflicts({
+    fecha,
+    startMin,
+    durationMin,
+    agendaItems = [],
+    workoutItems = [],
+    excludeWorkoutId = null,
+    excludeTemplateId = null,
+    excludeAgendaId = null,
+    excludeAgendaIds = []
+} = {}) {
+    const candFecha = String(fecha || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(candFecha) || !Number.isFinite(Number(startMin))) {
+        return { conflict: false, agendaConflicts: [], workoutConflicts: [] };
+    }
+    const candDayMs = parseAgendaYmdUtcMs(candFecha);
+    if (!Number.isFinite(candDayMs)) {
+        return { conflict: false, agendaConflicts: [], workoutConflicts: [] };
+    }
+
+    const startA = Math.round(Number(startMin));
+    const durA = Number.isInteger(Number(durationMin)) && Number(durationMin) > 0
+        ? Number(durationMin)
+        : 1;
+    const endA = startA + durA;
+
+    const resolveDayOffset = (rawFecha) => {
+        const itemFecha = rawFecha instanceof Date
+            ? rawFecha.toISOString().slice(0, 10)
+            : String(rawFecha || '').trim().slice(0, 10);
+        if (!itemFecha || itemFecha === candFecha) {
+            return { itemFecha: itemFecha || candFecha, offsetMin: 0, valid: true };
+        }
+        const itemDayMs = parseAgendaYmdUtcMs(itemFecha);
+        if (!Number.isFinite(itemDayMs)) {
+            return { itemFecha, offsetMin: 0, valid: false };
+        }
+        const diffDays = Math.round((itemDayMs - candDayMs) / 86400000);
+        if (Math.abs(diffDays) > 1) {
+            return { itemFecha, offsetMin: 0, valid: false };
+        }
+        return { itemFecha, offsetMin: diffDays * 1440, valid: true };
+    };
+
+    const excludedAgendaSet = new Set();
+    if (excludeAgendaId !== undefined && excludeAgendaId !== null && String(excludeAgendaId).trim() !== '') {
+        excludedAgendaSet.add(String(excludeAgendaId).trim());
+    }
+    if (Array.isArray(excludeAgendaIds)) {
+        excludeAgendaIds.forEach((eid) => {
+            if (eid !== undefined && eid !== null && String(eid).trim() !== '') {
+                excludedAgendaSet.add(String(eid).trim());
+            }
+        });
+    }
+
+    const agendaConflicts = [];
+    for (const item of (Array.isArray(agendaItems) ? agendaItems : [])) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.id !== undefined && item.id !== null && excludedAgendaSet.has(String(item.id).trim())) {
+            continue;
+        }
+        const itemState = normalizeAgendaConflictStatus(item.estado, item.completada);
+        if (itemState === 'skipped') continue;
+
+        const dayInfo = resolveDayOffset(item.fecha);
+        if (!dayInfo.valid) continue;
+
+        const itemHora = String(item.hora || '').trim().slice(0, 5);
+        const mItem = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(itemHora);
+        if (!mItem) continue;
+
+        const rawStartB = Number(mItem[1]) * 60 + Number(mItem[2]);
+        const durB = Number.isInteger(Number(item.duracion_min)) && Number(item.duracion_min) > 0
+            ? Number(item.duracion_min)
+            : null;
+        const rawEndB = durB !== null ? (rawStartB + durB) : (rawStartB + 1);
+
+        const startB = rawStartB + dayInfo.offsetMin;
+        const endB = rawEndB + dayInfo.offsetMin;
+        if (startA < endB && startB < endA) {
+            const split = splitAgendaTitleAndDescription(item.actividad || item.titulo || '');
+            agendaConflicts.push({
+                id: item.id ?? null,
+                actividad: String(item.actividad || item.titulo || '').trim(),
+                titulo: split.titulo || String(item.actividad || item.titulo || '').trim(),
+                fecha: dayInfo.itemFecha,
+                hora: itemHora,
+                duracion_min: durB,
+                endHora: durB !== null ? formatClockMinutesModServer(rawEndB) : null,
+                bloque: item.bloque || computePostponedAgendaBlock(itemHora, item.categoria),
+                categoria: item.categoria === 'universidad' ? 'universidad' : 'personal',
+                period: resolveAgendaCascadePeriod(item),
+                estado: itemState
+            });
+        }
+    }
+
+    const exclWorkoutStr = excludeWorkoutId !== undefined && excludeWorkoutId !== null && String(excludeWorkoutId).trim() !== ''
+        ? String(excludeWorkoutId).trim()
+        : '';
+    const exclTplStr = excludeTemplateId !== undefined && excludeTemplateId !== null && String(excludeTemplateId).trim() !== ''
+        ? String(excludeTemplateId).trim()
+        : '';
+
+    const workoutConflicts = [];
+    for (const w of (Array.isArray(workoutItems) ? workoutItems : [])) {
+        if (!w || typeof w !== 'object') continue;
+        if (exclWorkoutStr && w.id !== undefined && w.id !== null && String(w.id).trim() === exclWorkoutStr) {
+            continue;
+        }
+        if (exclTplStr && w.templateId && String(w.templateId).trim() === exclTplStr) {
+            continue;
+        }
+        const wState = String(w.estado || 'programado').trim().toLowerCase();
+        if (WORKOUT_SKIPPED_STATUSES.has(wState)) continue;
+
+        const dayInfo = resolveDayOffset(w.fecha);
+        if (!dayInfo.valid) continue;
+
+        const wHora = String(w.hora_programada || w.hora || '').trim().slice(0, 5);
+        const mW = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(wHora);
+        if (!mW) continue;
+
+        const rawDurW = w.duracion_programada_min !== undefined
+            ? w.duracion_programada_min
+            : (w.duracionMin !== undefined ? w.duracionMin : w.duracion_min);
+        const durW = Number.isInteger(Number(rawDurW)) && Number(rawDurW) > 0
+            ? Number(rawDurW)
+            : 60;
+        const rawStartW = Number(mW[1]) * 60 + Number(mW[2]);
+        const rawEndW = rawStartW + durW;
+
+        const startW = rawStartW + dayInfo.offsetMin;
+        const endW = rawEndW + dayInfo.offsetMin;
+        if (startA < endW && startW < endA) {
+            const titulo = String(w.titulo || 'Entrenamiento').trim() || 'Entrenamiento';
+            workoutConflicts.push({
+                id: w.id ?? null,
+                titulo,
+                actividad: titulo,
+                fecha: dayInfo.itemFecha,
+                hora: wHora,
+                hora_programada: `${wHora}:00`,
+                duracion_programada_min: durW,
+                duracion_min: durW,
+                endHora: formatClockMinutesModServer(rawEndW),
+                estado: wState,
+                categoria: 'personal',
+                isScheduledTemplate: Boolean(w.isScheduledTemplate)
+            });
+        }
+    }
+
+    return {
+        conflict: agendaConflicts.length > 0 || workoutConflicts.length > 0,
+        agendaConflicts,
+        workoutConflicts
+    };
+}
+
 function resolveAgendaCascadePeriod(item) {
     if (!item || typeof item !== 'object') {
         return 'manana';
@@ -5212,6 +5593,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
 
         const insertOutcome = await withMySqlTransaction(db, async (queryTx) => {
             const windowRows = await queryAgendaWindowRows(queryTx, minTargetDate, maxTargetDate);
+            const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, minTargetDate, maxTargetDate, settingsForLang);
             const simulatedRows = [...windowRows];
 
             for (let occ = 0; occ < targetDates.length; occ += 1) {
@@ -5225,6 +5607,18 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 }, simulatedRows);
                 if (check.conflict) {
                     return { conflictItem: check.conflictingItem };
+                }
+                if (occEstado !== 'skipped') {
+                    const workoutCheck = findWorkoutAndAgendaConflicts({
+                        fecha: occFecha,
+                        startMin: hhmmToMinutes(horaNormalizada),
+                        durationMin: duracionMin,
+                        agendaItems: [],
+                        workoutItems: effectiveWorkouts
+                    });
+                    if (workoutCheck.workoutConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
                 }
                 simulatedRows.push({
                     id: `pending-${occ}`,
@@ -5457,6 +5851,19 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 if (conflictRes.conflict) {
                     return { conflictItem: conflictRes.conflictingItem };
                 }
+                if (estado !== 'skipped') {
+                    const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
+                    const workoutCheck = findWorkoutAndAgendaConflicts({
+                        fecha,
+                        startMin: hhmmToMinutes(horaNormalizada),
+                        durationMin: duracionMin,
+                        agendaItems: [],
+                        workoutItems: effectiveWorkouts
+                    });
+                    if (workoutCheck.workoutConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
+                }
 
                 const sql = `
                     UPDATE RegistrosAgenda
@@ -5618,6 +6025,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
 
         const followingOutcome = await withMySqlTransaction(db, async (queryTx) => {
             const windowRows = await queryAgendaWindowRows(queryTx, minUpdDate, maxUpdDate);
+            const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, minUpdDate, maxUpdDate, cachedSettings);
             const simulatedRows = windowRows.filter((w) => !allMovingIds.includes(Number(w.id)));
 
             for (const plan of plannedUpdates) {
@@ -5631,6 +6039,18 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 }, simulatedRows);
                 if (check.conflict) {
                     return { conflictItem: check.conflictingItem };
+                }
+                if (plan.targetEstado !== 'skipped') {
+                    const workoutCheck = findWorkoutAndAgendaConflicts({
+                        fecha: plan.targetFecha,
+                        startMin: hhmmToMinutes(horaNormalizada),
+                        durationMin: duracionMin,
+                        agendaItems: [],
+                        workoutItems: effectiveWorkouts
+                    });
+                    if (workoutCheck.workoutConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
                 }
                 simulatedRows.push({
                     id: plan.rId,
@@ -5918,6 +6338,32 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     const finalHora = cascadePlan.applied ? cascadePlan.targetFinalHora : newHora;
                     const finalBloque = cascadePlan.applied ? cascadePlan.targetFinalBloque : newBloque;
 
+                    const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, origFecha, finalFecha, settings);
+                    if (nextEstado !== 'skipped') {
+                        const targetWorkoutCheck = findWorkoutAndAgendaConflicts({
+                            fecha: finalFecha,
+                            startMin: hhmmToMinutes(finalHora),
+                            durationMin: currentRow.duracion_min,
+                            agendaItems: [],
+                            workoutItems: effectiveWorkouts
+                        });
+                        if (targetWorkoutCheck.workoutConflicts.length > 0) {
+                            return { conflictItem: targetWorkoutCheck.workoutConflicts[0] };
+                        }
+                        for (const cItem of cascadePlan.cascadedItems) {
+                            const cascCheck = findWorkoutAndAgendaConflicts({
+                                fecha: cItem.newFecha,
+                                startMin: hhmmToMinutes(cItem.newHora),
+                                durationMin: cItem.duracion_min,
+                                agendaItems: [],
+                                workoutItems: effectiveWorkouts
+                            });
+                            if (cascCheck.workoutConflicts.length > 0) {
+                                return { conflictItem: cascCheck.workoutConflicts[0] };
+                            }
+                        }
+                    }
+
                     await queryTx(
                         'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
                         [finalFecha, finalBloque, finalHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
@@ -5980,6 +6426,19 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     if (conflictCheck.conflict) {
                         return { conflictItem: conflictCheck.conflictingItem };
                     }
+                    if (nextEstado !== 'skipped') {
+                        const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
+                        const workoutCheck = findWorkoutAndAgendaConflicts({
+                            fecha: newFecha,
+                            startMin: hhmmToMinutes(newHora),
+                            durationMin: currentRow.duracion_min,
+                            agendaItems: [],
+                            workoutItems: effectiveWorkouts
+                        });
+                        if (workoutCheck.workoutConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        }
+                    }
                     await queryTx(
                         'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
                         [newFecha, newBloque, newHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
@@ -6026,6 +6485,19 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                 }, windowRows);
                 if (conflictCheck.conflict) {
                     return { conflictItem: conflictCheck.conflictingItem };
+                }
+                if (nextEstado !== 'skipped') {
+                    const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
+                    const workoutCheck = findWorkoutAndAgendaConflicts({
+                        fecha: newFecha,
+                        startMin: hhmmToMinutes(newHora),
+                        durationMin: currentRow.duracion_min,
+                        agendaItems: [],
+                        workoutItems: effectiveWorkouts
+                    });
+                    if (workoutCheck.workoutConflicts.length > 0) {
+                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                    }
                 }
                 await queryTx(
                     'UPDATE RegistrosAgenda SET fecha = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
@@ -6192,6 +6664,1124 @@ app.delete('/api/delete-agenda/:id', apiWriteLimiter.middleware, requireAdmin, p
     } catch (err) {
         console.error(err);
         return res.status(500).send('Error deleting activity.');
+    }
+});
+
+// ==========================================
+// MÓDULO DE ENTRENAMIENTO (WORKOUT) — SOLO ADMIN
+// ==========================================
+const WORKOUT_CONFLICT_RESOLUTIONS = new Set(['ask', 'keep_agenda', 'shift_agenda_block']);
+const WORKOUT_ACTION_SELECT_SQL = `SELECT ${WORKOUT_SELECT_COLUMNS} FROM RegistrosWorkout WHERE id = ? AND usuario_id = ? LIMIT 1`;
+const WORKOUT_INSERT_SQL = `
+    INSERT INTO RegistrosWorkout (
+        usuario_id, fecha, titulo, hora_programada, duracion_programada_min,
+        estado, hora_inicio_real, hora_fin_real, en_progreso_desde, pausado_desde,
+        segundos_pausados, duracion_real_min, notas
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+const WORKOUT_UPDATE_SQL = `
+    UPDATE RegistrosWorkout
+    SET fecha = ?, titulo = ?, hora_programada = ?, duracion_programada_min = ?,
+        estado = ?, hora_inicio_real = ?, hora_fin_real = ?, en_progreso_desde = ?,
+        pausado_desde = ?, segundos_pausados = ?, duracion_real_min = ?, notas = ?
+    WHERE id = ? AND usuario_id = ?
+`;
+
+function parseWorkoutIdParam(rawId) {
+    const str = String(rawId || '').trim();
+    const numericId = parseAgendaId(str);
+    if (numericId) {
+        return { kind: 'id', id: numericId };
+    }
+    const tplMatch = /^tpl:(\d{4}-\d{2}-\d{2}):(.+)$/.exec(str);
+    if (tplMatch) {
+        return { kind: 'tpl', fecha: tplMatch[1], templateId: tplMatch[2].slice(0, 60) };
+    }
+    if (!str || str === 'template' || str === 'today' || str === 'day') {
+        return { kind: 'day' };
+    }
+    return { kind: 'invalid' };
+}
+
+function normalizeWorkoutTimeInput(rawHora) {
+    const clean = String(rawHora || '').trim();
+    const match = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(clean);
+    if (!match) return null;
+    const hhmm = `${match[1]}:${match[2]}`;
+    const ss = match[3] || '00';
+    return {
+        hhmm,
+        timeSql: `${hhmm}:${ss}`
+    };
+}
+
+function isValidIsoCalendarDate(dateStr) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '').trim())) return false;
+    return Number.isFinite(parseAgendaYmdUtcMs(dateStr));
+}
+
+async function insertWorkoutRow(queryFn, data) {
+    const res = await queryFn(WORKOUT_INSERT_SQL, [
+        Number(data.usuario_id) || 1,
+        data.fecha,
+        data.titulo,
+        data.hora_programada,
+        data.duracion_programada_min,
+        data.estado || 'programado',
+        data.hora_inicio_real || null,
+        data.hora_fin_real || null,
+        data.en_progreso_desde || null,
+        data.pausado_desde || null,
+        Number(data.segundos_pausados) || 0,
+        data.duracion_real_min !== undefined ? data.duracion_real_min : null,
+        data.notas !== undefined ? data.notas : null
+    ]);
+    return Number(res?.insertId) || null;
+}
+
+async function updateWorkoutRowById(queryFn, id, usuarioId, data) {
+    return await queryFn(WORKOUT_UPDATE_SQL, [
+        data.fecha,
+        data.titulo,
+        data.hora_programada,
+        data.duracion_programada_min,
+        data.estado,
+        data.hora_inicio_real || null,
+        data.hora_fin_real || null,
+        data.en_progreso_desde || null,
+        data.pausado_desde || null,
+        Number(data.segundos_pausados) || 0,
+        data.duracion_real_min !== undefined ? data.duracion_real_min : null,
+        data.notas !== undefined ? data.notas : null,
+        Number(id),
+        Number(usuarioId) || 1
+    ]);
+}
+
+async function dismissWorkoutReminders(queryFn, userId, workoutId, fecha, titulo = 'Entrenamiento') {
+    const key = `workout:${workoutId || fecha}:${fecha}`;
+    await queryFn(
+        `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta)
+         VALUES (?, ?, 'workout', ?, ?, '', 'dismissed', NULL)
+         ON DUPLICATE KEY UPDATE estado = 'dismissed', snooze_hasta = NULL`,
+        [Number(userId) || 1, key, workoutId ? Number(workoutId) : null, String(titulo || 'Entrenamiento').slice(0, 140)]
+    );
+}
+
+async function clearWorkoutReminders(queryFn, workoutId) {
+    if (!workoutId) return;
+    await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'workout'", [Number(workoutId)]);
+}
+
+async function resolveWorkoutTargetForAction(queryFn, { rawIdParam, body = {}, userId, settings, allowDefaultFallback = false }) {
+    const parsed = parseWorkoutIdParam(rawIdParam);
+    if (parsed.kind === 'invalid') {
+        return { errorStatus: 400, errorMessage: 'Invalid workout ID.' };
+    }
+    if (parsed.kind === 'id') {
+        const rows = await queryFn(WORKOUT_ACTION_SELECT_SQL, [parsed.id, userId]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return { errorStatus: 404, errorMessage: 'Workout session not found.' };
+        }
+        return { row: rows[0], isNew: false, templateId: null };
+    }
+
+    const fallbackToday = getLocalNowParts(settings?.timezone).dateStr;
+    const rawFecha = parsed.kind === 'tpl'
+        ? parsed.fecha
+        : String(body.fecha || fallbackToday || '').trim().slice(0, 10);
+    if (!isValidIsoCalendarDate(rawFecha)) {
+        return { errorStatus: 400, errorMessage: 'Valid fecha (YYYY-MM-DD) is required.' };
+    }
+
+    const requestedTemplateId = parsed.kind === 'tpl'
+        ? parsed.templateId
+        : (typeof body.templateId === 'string' && body.templateId.trim() ? body.templateId.trim().slice(0, 60) : null);
+
+    const dayRows = await queryWorkoutRangeRows(queryFn, userId, rawFecha, rawFecha);
+    if (dayRows.length > 0) {
+        let matchedRow = dayRows[0];
+        if (requestedTemplateId) {
+            const effective = buildEffectiveWorkoutsForRange({ dbRows: [], settings, beginDate: rawFecha, endDate: rawFecha, userId });
+            const tpl = effective.find((t) => t.templateId === requestedTemplateId);
+            if (tpl) {
+                const byTitleOrHour = dayRows.find((r) =>
+                    String(r.titulo || '').trim().toLowerCase() === tpl.titulo.trim().toLowerCase() ||
+                    String(r.hora_programada || '').slice(0, 5) === tpl.hora
+                );
+                if (byTitleOrHour) matchedRow = byTitleOrHour;
+            }
+        }
+        return { row: matchedRow, isNew: false, templateId: requestedTemplateId };
+    }
+
+    const virtualList = buildEffectiveWorkoutsForRange({
+        dbRows: [],
+        settings,
+        beginDate: rawFecha,
+        endDate: rawFecha,
+        userId
+    });
+    const matchedTpl = requestedTemplateId
+        ? (virtualList.find((t) => t.templateId === requestedTemplateId) || virtualList[0])
+        : virtualList[0];
+
+    if (matchedTpl) {
+        return {
+            row: {
+                id: null,
+                usuario_id: userId,
+                fecha: rawFecha,
+                titulo: matchedTpl.titulo,
+                hora_programada: matchedTpl.hora_programada,
+                duracion_programada_min: matchedTpl.duracion_programada_min,
+                estado: 'programado',
+                hora_inicio_real: null,
+                hora_fin_real: null,
+                en_progreso_desde: null,
+                pausado_desde: null,
+                segundos_pausados: 0,
+                duracion_real_min: null,
+                notas: null
+            },
+            isNew: true,
+            templateId: matchedTpl.templateId || requestedTemplateId
+        };
+    }
+
+    if (allowDefaultFallback) {
+        const defaultDur = resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60);
+        const normHora = normalizeWorkoutTimeInput(body.hora_programada || body.hora || '18:00');
+        return {
+            row: {
+                id: null,
+                usuario_id: userId,
+                fecha: rawFecha,
+                titulo: typeof body.titulo === 'string' && body.titulo.trim()
+                    ? body.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+                    : 'Entrenamiento',
+                hora_programada: normHora ? normHora.timeSql : '18:00:00',
+                duracion_programada_min: defaultDur,
+                estado: 'programado',
+                hora_inicio_real: null,
+                hora_fin_real: null,
+                en_progreso_desde: null,
+                pausado_desde: null,
+                segundos_pausados: 0,
+                duracion_real_min: null,
+                notas: null
+            },
+            isNew: true,
+            templateId: requestedTemplateId
+        };
+    }
+
+    return { errorStatus: 404, errorMessage: 'No scheduled workout found for the specified date.' };
+}
+
+function computeSuggestedWorkoutSlots({
+    fecha,
+    durationMin,
+    agendaItems = [],
+    workoutItems = [],
+    excludeWorkoutId = null,
+    excludeTemplateId = null
+}) {
+    const suggestions = [];
+    for (let startMin = 6 * 60; startMin <= 21 * 60 && suggestions.length < 4; startMin += 60) {
+        if (startMin + durationMin > 1440) break;
+        const check = findWorkoutAndAgendaConflicts({
+            fecha,
+            startMin,
+            durationMin,
+            agendaItems,
+            workoutItems,
+            excludeWorkoutId,
+            excludeTemplateId
+        });
+        if (!check.conflict) {
+            const hora = formatClockMinutesModServer(startMin);
+            suggestions.push({
+                fecha,
+                hora,
+                endHora: formatClockMinutesModServer(startMin + durationMin),
+                duracionMin: durationMin
+            });
+        }
+    }
+    return suggestions;
+}
+
+async function executeWorkoutScheduleSaveOrPostpone({
+    userId,
+    settings,
+    existingRow = null,
+    excludeTemplateId = null,
+    targetFecha,
+    targetTitulo,
+    targetHoraTimeSql,
+    targetHoraHhMm,
+    targetDurMin,
+    targetEstado,
+    targetNotas,
+    preserveTimingFields = false,
+    conflictResolution = 'ask',
+    skipWorkoutOnKeepAgenda = false
+}) {
+    const existingId = existingRow && existingRow.id ? Number(existingRow.id) : null;
+    const targetStartMin = hhmmToMinutes(targetHoraHhMm);
+    const targetEndMin = targetStartMin + targetDurMin;
+
+    const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+        const nextDayIso = shiftAgendaYmdDaysServer(targetFecha, 1);
+        const windowAgendaRows = await queryAgendaWindowRows(queryTx, targetFecha, nextDayIso);
+        const rawEffectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, userId, targetFecha, targetFecha, settings);
+        const targetDayVirtuals = rawEffectiveWorkouts.filter((w) => w.isScheduledTemplate && w.fecha === targetFecha);
+        const effectiveWorkouts = rawEffectiveWorkouts.filter((w) => {
+            if (!w.isScheduledTemplate || w.fecha !== targetFecha) return true;
+            if (excludeTemplateId && w.templateId === excludeTemplateId) return false;
+            if (!existingId && (targetDayVirtuals.length <= 1 || w.hora === targetHoraHhMm || w.titulo.trim().toLowerCase() === targetTitulo.trim().toLowerCase())) {
+                return false;
+            }
+            return true;
+        });
+
+        const conflictResult = findWorkoutAndAgendaConflicts({
+            fecha: targetFecha,
+            startMin: targetStartMin,
+            durationMin: targetDurMin,
+            agendaItems: windowAgendaRows,
+            workoutItems: effectiveWorkouts,
+            excludeWorkoutId: existingId,
+            excludeTemplateId
+        });
+
+        if (conflictResult.workoutConflicts.length > 0) {
+            return {
+                status: 409,
+                payload: {
+                    error: 'The selected time overlaps another workout session.',
+                    message: 'The selected time overlaps another workout session.',
+                    code: 'WORKOUT_TIME_CONFLICT',
+                    conflicts: conflictResult.workoutConflicts
+                }
+            };
+        }
+
+        if (conflictResult.agendaConflicts.length > 0) {
+            const movableConflicts = conflictResult.agendaConflicts.filter(
+                (c) => c.estado === 'todo' || c.estado === 'in_progress'
+            );
+            const affectedPeriod = (movableConflicts[0] || conflictResult.agendaConflicts[0])?.period
+                || computePostponedAgendaBlock(targetHoraHhMm, 'personal');
+            const suggestedWorkoutSlots = computeSuggestedWorkoutSlots({
+                fecha: targetFecha,
+                durationMin: targetDurMin,
+                agendaItems: windowAgendaRows,
+                workoutItems: effectiveWorkouts,
+                excludeWorkoutId: existingId,
+                excludeTemplateId
+            });
+
+            if (!conflictResolution || conflictResolution === 'ask') {
+                return {
+                    status: 409,
+                    payload: {
+                        error: `Workout (${targetHoraHhMm}–${formatClockMinutesModServer(targetEndMin)}) conflicts with scheduled agenda activity.`,
+                        message: `Workout (${targetHoraHhMm}–${formatClockMinutesModServer(targetEndMin)}) conflicts with scheduled agenda activity.`,
+                        code: 'WORKOUT_AGENDA_CONFLICT',
+                        conflicts: conflictResult.agendaConflicts,
+                        affectedPeriod,
+                        suggestedWorkoutSlots
+                    }
+                };
+            }
+
+            if (conflictResolution === 'keep_agenda') {
+                if (skipWorkoutOnKeepAgenda) {
+                    const skippedPayload = {
+                        usuario_id: userId,
+                        fecha: targetFecha,
+                        titulo: targetTitulo,
+                        hora_programada: targetHoraTimeSql,
+                        duracion_programada_min: targetDurMin,
+                        estado: 'omitido',
+                        hora_inicio_real: existingRow?.hora_inicio_real || null,
+                        hora_fin_real: null,
+                        en_progreso_desde: null,
+                        pausado_desde: null,
+                        segundos_pausados: Number(existingRow?.segundos_pausados) || 0,
+                        duracion_real_min: 0,
+                        notas: targetNotas
+                    };
+                    let savedId = existingId;
+                    if (savedId) {
+                        await updateWorkoutRowById(queryTx, savedId, userId, skippedPayload);
+                    } else {
+                        savedId = await insertWorkoutRow(queryTx, skippedPayload);
+                    }
+                    await dismissWorkoutReminders(queryTx, userId, savedId, targetFecha, targetTitulo);
+                    const savedRows = await queryTx(WORKOUT_ACTION_SELECT_SQL, [savedId, userId]);
+                    const enrichedSkipped = enrichWorkoutRow(savedRows[0] || { id: savedId, ...skippedPayload }, Date.now(), settings);
+                    return {
+                        status: 200,
+                        bumpWorkout: true,
+                        payload: {
+                            ok: true,
+                            action: 'kept_agenda',
+                            workoutSkipped: true,
+                            item: enrichedSkipped
+                        }
+                    };
+                }
+                return {
+                    status: 200,
+                    payload: {
+                        ok: true,
+                        action: 'kept_agenda',
+                        workoutSkipped: false
+                    }
+                };
+            }
+
+            // conflictResolution === 'shift_agenda_block'
+            if (movableConflicts.length === 0) {
+                return {
+                    status: 409,
+                    payload: {
+                        error: 'Conflicting agenda activities are already completed and cannot be shifted.',
+                        message: 'Conflicting agenda activities are already completed and cannot be shifted.',
+                        code: 'WORKOUT_AGENDA_CONFLICT',
+                        conflicts: conflictResult.agendaConflicts,
+                        affectedPeriod,
+                        suggestedWorkoutSlots
+                    }
+                };
+            }
+
+            const affectedPeriods = Array.from(new Set(movableConflicts.map((c) => c.period)));
+            const currentSameDayRows = windowAgendaRows
+                .filter((r) => String(r.fecha || '').slice(0, 10) === targetFecha)
+                .map((r) => ({ ...r }));
+            const currentNextDayRows = windowAgendaRows
+                .filter((r) => String(r.fecha || '').slice(0, 10) === nextDayIso)
+                .map((r) => ({ ...r }));
+
+            // Insertar el intervalo del entrenamiento como bloque fijo ocupado para que computeSameDayCascadePostpone no lo invada
+            currentSameDayRows.push({
+                id: '__workout_target_slot__',
+                fecha: targetFecha,
+                hora: targetHoraHhMm,
+                duracion_min: targetDurMin,
+                estado: 'done',
+                completada: 1,
+                categoria: '__workout__',
+                bloque: '__workout__'
+            });
+
+            for (const w of effectiveWorkouts) {
+                if (existingId && Number(w.id) === existingId) continue;
+                if (excludeTemplateId && w.templateId === excludeTemplateId) continue;
+                if (WORKOUT_SKIPPED_STATUSES.has(String(w.estado || '').toLowerCase())) continue;
+                const wSlot = {
+                    id: `__workout_peer_${w.id}__`,
+                    fecha: w.fecha,
+                    hora: w.hora,
+                    duracion_min: w.duracion_programada_min,
+                    estado: 'done',
+                    completada: 1,
+                    categoria: '__workout__',
+                    bloque: '__workout__'
+                };
+                if (w.fecha === targetFecha) currentSameDayRows.push(wSlot);
+                else if (w.fecha === nextDayIso) currentNextDayRows.push(wSlot);
+            }
+
+            const shiftedAgendaItems = [];
+            for (const period of affectedPeriods) {
+                const overlappingPeriodItems = currentSameDayRows
+                    .filter((r) => {
+                        if (String(r.id || '').startsWith('__workout_')) return false;
+                        const st = normalizeAgendaConflictStatus(r.estado, r.completada);
+                        if (st !== 'todo' && st !== 'in_progress') return false;
+                        if (resolveAgendaCascadePeriod(r) !== period) return false;
+                        const rHora = String(r.hora || '').trim().slice(0, 5);
+                        if (!HHMM_REGEX.test(rHora)) return false;
+                        const rStart = hhmmToMinutes(rHora);
+                        const rDur = Number.isInteger(Number(r.duracion_min)) && Number(r.duracion_min) > 0
+                            ? Number(r.duracion_min)
+                            : 1;
+                        return targetStartMin < (rStart + rDur) && rStart < targetEndMin;
+                    })
+                    .sort((a, b) => hhmmToMinutes(a.hora) - hhmmToMinutes(b.hora) || (Number(a.id) - Number(b.id)));
+
+                if (overlappingPeriodItems.length === 0) continue;
+                const firstTarget = overlappingPeriodItems[0];
+                const cascadePlan = computeSameDayCascadePostpone({
+                    targetItem: { ...firstTarget, fecha: targetFecha },
+                    newStartMin: targetEndMin,
+                    sameDayItems: currentSameDayRows,
+                    nextDayItems: currentNextDayRows
+                });
+
+                const periodMoves = [
+                    {
+                        id: firstTarget.id,
+                        actividad: String(firstTarget.actividad || '').trim(),
+                        categoria: firstTarget.categoria === 'universidad' ? 'universidad' : 'personal',
+                        duracion_min: firstTarget.duracion_min ?? null,
+                        oldFecha: targetFecha,
+                        oldHora: String(firstTarget.hora || '').trim().slice(0, 5),
+                        newFecha: cascadePlan.targetFinalFecha,
+                        newHora: cascadePlan.targetFinalHora,
+                        newBloque: cascadePlan.targetFinalBloque
+                    },
+                    ...cascadePlan.cascadedItems
+                ];
+
+                for (const move of periodMoves) {
+                    await queryTx(
+                        'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                        [move.newFecha, move.newBloque, move.newHora, move.id]
+                    );
+                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [move.id]);
+                    shiftedAgendaItems.push(move);
+
+                    const inSameIdx = currentSameDayRows.findIndex((r) => Number(r.id) === Number(move.id));
+                    if (inSameIdx !== -1) {
+                        if (move.newFecha === targetFecha) {
+                            currentSameDayRows[inSameIdx].hora = move.newHora;
+                            currentSameDayRows[inSameIdx].bloque = move.newBloque;
+                        } else {
+                            const [movedRow] = currentSameDayRows.splice(inSameIdx, 1);
+                            movedRow.fecha = move.newFecha;
+                            movedRow.hora = move.newHora;
+                            movedRow.bloque = move.newBloque;
+                            if (move.newFecha === nextDayIso) currentNextDayRows.push(movedRow);
+                        }
+                    }
+                }
+            }
+
+            const workoutPayload = {
+                usuario_id: userId,
+                fecha: targetFecha,
+                titulo: targetTitulo,
+                hora_programada: targetHoraTimeSql,
+                duracion_programada_min: targetDurMin,
+                estado: targetEstado,
+                hora_inicio_real: preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null,
+                hora_fin_real: preserveTimingFields ? (existingRow?.hora_fin_real || null) : null,
+                en_progreso_desde: preserveTimingFields ? (existingRow?.en_progreso_desde || null) : null,
+                pausado_desde: preserveTimingFields ? (existingRow?.pausado_desde || null) : null,
+                segundos_pausados: preserveTimingFields ? (Number(existingRow?.segundos_pausados) || 0) : 0,
+                duracion_real_min: preserveTimingFields ? (existingRow?.duracion_real_min ?? null) : null,
+                notas: targetNotas
+            };
+            let savedId = existingId;
+            if (savedId) {
+                await updateWorkoutRowById(queryTx, savedId, userId, workoutPayload);
+            } else {
+                savedId = await insertWorkoutRow(queryTx, workoutPayload);
+            }
+            await clearWorkoutReminders(queryTx, savedId);
+            const savedRows = await queryTx(WORKOUT_ACTION_SELECT_SQL, [savedId, userId]);
+            const enrichedWorkout = enrichWorkoutRow(savedRows[0] || { id: savedId, ...workoutPayload }, Date.now(), settings);
+
+            return {
+                status: existingId ? 200 : 201,
+                bumpAgenda: shiftedAgendaItems.length > 0,
+                bumpWorkout: true,
+                payload: {
+                    ok: true,
+                    action: 'shifted_agenda_block',
+                    item: enrichedWorkout,
+                    shiftedAgendaItems,
+                    cascadedCount: shiftedAgendaItems.length
+                }
+            };
+        }
+
+        // Sin conflictos con Agenda ni otro entrenamiento
+        const workoutPayload = {
+            usuario_id: userId,
+            fecha: targetFecha,
+            titulo: targetTitulo,
+            hora_programada: targetHoraTimeSql,
+            duracion_programada_min: targetDurMin,
+            estado: targetEstado,
+            hora_inicio_real: preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null,
+            hora_fin_real: preserveTimingFields ? (existingRow?.hora_fin_real || null) : null,
+            en_progreso_desde: preserveTimingFields ? (existingRow?.en_progreso_desde || null) : null,
+            pausado_desde: preserveTimingFields ? (existingRow?.pausado_desde || null) : null,
+            segundos_pausados: preserveTimingFields ? (Number(existingRow?.segundos_pausados) || 0) : 0,
+            duracion_real_min: preserveTimingFields ? (existingRow?.duracion_real_min ?? null) : null,
+            notas: targetNotas
+        };
+        let savedId = existingId;
+        if (savedId) {
+            await updateWorkoutRowById(queryTx, savedId, userId, workoutPayload);
+        } else {
+            savedId = await insertWorkoutRow(queryTx, workoutPayload);
+        }
+        await clearWorkoutReminders(queryTx, savedId);
+        const savedRows = await queryTx(WORKOUT_ACTION_SELECT_SQL, [savedId, userId]);
+        const enrichedWorkout = enrichWorkoutRow(savedRows[0] || { id: savedId, ...workoutPayload }, Date.now(), settings);
+        return {
+            status: existingId ? 200 : 201,
+            bumpWorkout: true,
+            payload: {
+                ok: true,
+                action: existingId ? 'updated' : 'created',
+                item: enrichedWorkout
+            }
+        };
+    });
+
+    if (txOutcome.bumpAgenda) bumpSyncRevision('agenda');
+    if (txOutcome.bumpWorkout) bumpSyncRevision('workout');
+    return txOutcome;
+}
+
+app.get('/api/get-workout', apiReadLimiter.middleware, requireAdmin, async (req, res) => {
+    const rawBegin = req.query.begin || req.query.fecha;
+    const rawEnd = req.query.end || req.query.fecha;
+    if (!isValidIsoCalendarDate(rawBegin) || !isValidIsoCalendarDate(rawEnd) || String(rawEnd) < String(rawBegin)) {
+        return res.status(400).send('Parameters begin and end are required (YYYY-MM-DD).');
+    }
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const dbRows = await queryWorkoutRangeRows(dbQueryAsync, req.user.id, String(rawBegin), String(rawEnd));
+        const items = buildEffectiveWorkoutsForRange({
+            dbRows,
+            settings,
+            beginDate: String(rawBegin),
+            endDate: String(rawEnd),
+            userId: req.user.id
+        });
+        return res.json(items);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error querying workout sessions.');
+    }
+});
+
+app.post('/api/workout/save-day', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const body = req.body || {};
+    const fecha = String(body.fecha || '').trim().slice(0, 10);
+    if (!isValidIsoCalendarDate(fecha)) {
+        return res.status(400).send('fecha must use YYYY-MM-DD format.');
+    }
+    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const timeInfo = normalizeWorkoutTimeInput(rawHora);
+    if (!timeInfo) {
+        return res.status(400).send('hora_programada must use HH:MM or HH:MM:SS format.');
+    }
+
+    const rawResolution = body.conflictResolution !== undefined && body.conflictResolution !== null && String(body.conflictResolution).trim() !== ''
+        ? String(body.conflictResolution).trim().toLowerCase()
+        : 'ask';
+    if (!WORKOUT_CONFLICT_RESOLUTIONS.has(rawResolution)) {
+        return res.status(400).send('Invalid conflictResolution (allowed: ask, keep_agenda, shift_agenda_block).');
+    }
+
+    const titulo = typeof body.titulo === 'string' && body.titulo.trim()
+        ? body.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+        : 'Entrenamiento';
+    let notas = null;
+    if (body.notas !== undefined && body.notas !== null && String(body.notas).trim() !== '') {
+        notas = String(body.notas).trim();
+        if (notas.length > 250) {
+            return res.status(400).send('notas cannot exceed 250 characters.');
+        }
+    }
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const defaultDur = resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60);
+        const rawDur = body.duracion_programada_min !== undefined
+            ? body.duracion_programada_min
+            : (body.duracionMin !== undefined ? body.duracionMin : body.duracion_min);
+        let duracionMin = defaultDur;
+        if (rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== '') {
+            if (typeof rawDur === 'boolean' || !Number.isInteger(Number(rawDur)) || Number(rawDur) < 10 || Number(rawDur) > 300) {
+                return res.status(400).send('duracion_programada_min must be an integer between 10 and 300.');
+            }
+            duracionMin = Number(rawDur);
+        }
+
+        let existingRow = null;
+        if (body.id !== undefined && body.id !== null && String(body.id).trim() !== '') {
+            const explicitId = parseAgendaId(body.id);
+            if (!explicitId) {
+                return res.status(400).send('Invalid workout id.');
+            }
+            const found = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [explicitId, req.user.id]);
+            if (!Array.isArray(found) || found.length === 0) {
+                return res.status(404).send('Workout session not found.');
+            }
+            existingRow = found[0];
+        } else {
+            const dayRows = await queryWorkoutRangeRows(dbQueryAsync, req.user.id, fecha, fecha);
+            if (dayRows.length > 0) {
+                existingRow = dayRows[0];
+            }
+        }
+
+        const prevEstado = existingRow ? String(existingRow.estado || 'programado').toLowerCase() : 'programado';
+        const keepActiveTiming = prevEstado === 'en_progreso' || prevEstado === 'pausado';
+        const nextEstado = prevEstado === 'omitido' ? 'programado' : prevEstado;
+
+        const outcome = await executeWorkoutScheduleSaveOrPostpone({
+            userId: req.user.id,
+            settings,
+            existingRow,
+            excludeTemplateId: typeof body.templateId === 'string' ? body.templateId.trim() : null,
+            targetFecha: fecha,
+            targetTitulo: titulo,
+            targetHoraTimeSql: timeInfo.timeSql,
+            targetHoraHhMm: timeInfo.hhmm,
+            targetDurMin: duracionMin,
+            targetEstado: nextEstado,
+            targetNotas: notas !== null ? notas : (existingRow?.notas ?? null),
+            preserveTimingFields: keepActiveTiming,
+            conflictResolution: rawResolution,
+            skipWorkoutOnKeepAgenda: body.skipWorkoutOnKeepAgenda === true || body.skipWorkoutOnKeepAgenda === 'true'
+        });
+
+        return res.status(outcome.status).json(outcome.payload);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error saving workout session.');
+    }
+});
+
+const handleWorkoutStart = async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const resolved = await resolveWorkoutTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id || 'day',
+            body: req.body || {},
+            userId: req.user.id,
+            settings,
+            allowDefaultFallback: Boolean(req.body?.fecha && req.body?.hora_programada)
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+        if (prevEstado === 'completado') {
+            return res.status(400).send('Completed workout cannot be restarted.');
+        }
+        if (prevEstado === 'pausado') {
+            return res.status(400).send('Paused workout must be resumed instead of started.');
+        }
+        if (prevEstado === 'en_progreso') {
+            return res.status(400).send('Workout is already in progress.');
+        }
+
+        const nowDate = new Date();
+        const nowSql = formatMySqlDateTime(nowDate);
+        const nextData = {
+            usuario_id: req.user.id,
+            fecha: row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10),
+            titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'en_progreso',
+            hora_inicio_real: nowSql,
+            hora_fin_real: null,
+            en_progreso_desde: nowSql,
+            pausado_desde: null,
+            segundos_pausados: 0,
+            duracion_real_min: null,
+            notas: row.notas ?? null
+        };
+
+        let workoutId = row.id ? Number(row.id) : null;
+        if (workoutId) {
+            await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
+        } else {
+            workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
+        }
+        await clearWorkoutReminders(dbQueryAsync, workoutId);
+
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowDate.getTime(), settings);
+        bumpSyncRevision('workout');
+        return res.json({
+            ok: true,
+            item,
+            elapsedSeconds: item.elapsedSeconds,
+            remainingSeconds: item.remainingSeconds
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error starting workout session.');
+    }
+};
+
+app.post('/api/workout/start', apiWriteLimiter.middleware, requireAdmin, handleWorkoutStart);
+app.post('/api/workout/:id/start', apiWriteLimiter.middleware, requireAdmin, handleWorkoutStart);
+
+app.post('/api/workout/:id/pause', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const workoutId = parseAgendaId(req.params.id);
+    if (!workoutId) return res.status(400).send('Invalid workout ID.');
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const rows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).send('Workout session not found.');
+        }
+        const row = rows[0];
+        if (String(row.estado || '').toLowerCase() !== 'en_progreso') {
+            return res.status(400).send('Only an in-progress workout can be paused.');
+        }
+
+        const nowDate = new Date();
+        const nowSql = formatMySqlDateTime(nowDate);
+        const nextData = {
+            ...row,
+            fecha: row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'pausado',
+            pausado_desde: nowSql
+        };
+        await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
+
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowDate.getTime(), settings);
+        bumpSyncRevision('workout');
+        return res.json({
+            ok: true,
+            item,
+            elapsedSeconds: item.elapsedSeconds,
+            remainingSeconds: item.remainingSeconds
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error pausing workout session.');
+    }
+});
+
+app.post('/api/workout/:id/resume', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const workoutId = parseAgendaId(req.params.id);
+    if (!workoutId) return res.status(400).send('Invalid workout ID.');
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const rows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).send('Workout session not found.');
+        }
+        const row = rows[0];
+        if (String(row.estado || '').toLowerCase() !== 'pausado') {
+            return res.status(400).send('Only a paused workout can be resumed.');
+        }
+
+        const nowDate = new Date();
+        const nowMs = nowDate.getTime();
+        const nowSql = formatMySqlDateTime(nowDate);
+        const pausedFromMs = parseServerDateTimeMs(row.pausado_desde);
+        const addedPauseSec = Number.isFinite(pausedFromMs)
+            ? Math.max(0, Math.floor((nowMs - pausedFromMs) / 1000))
+            : 0;
+        const totalPausedSec = Math.max(0, (Number(row.segundos_pausados) || 0) + addedPauseSec);
+
+        const nextData = {
+            ...row,
+            fecha: row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'en_progreso',
+            en_progreso_desde: nowSql,
+            pausado_desde: null,
+            segundos_pausados: totalPausedSec
+        };
+        await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
+
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowMs, settings);
+        bumpSyncRevision('workout');
+        return res.json({
+            ok: true,
+            item,
+            elapsedSeconds: item.elapsedSeconds,
+            remainingSeconds: item.remainingSeconds
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error resuming workout session.');
+    }
+});
+
+app.post('/api/workout/:id/finish', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const workoutId = parseAgendaId(req.params.id);
+    if (!workoutId) return res.status(400).send('Invalid workout ID.');
+
+    const body = req.body || {};
+    const rawManualDur = body.duracion_real_min !== undefined ? body.duracion_real_min : body.duracionRealMin;
+    let manualDurMin = null;
+    if (rawManualDur !== undefined && rawManualDur !== null && String(rawManualDur).trim() !== '') {
+        if (typeof rawManualDur === 'boolean' || !Number.isInteger(Number(rawManualDur)) || Number(rawManualDur) < 1 || Number(rawManualDur) > 600) {
+            return res.status(400).send('duracion_real_min must be an integer between 1 and 600.');
+        }
+        manualDurMin = Number(rawManualDur);
+    }
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const rows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).send('Workout session not found.');
+        }
+        const row = rows[0];
+        const prevEstado = String(row.estado || '').toLowerCase();
+        if (prevEstado === 'completado' || prevEstado === 'omitido') {
+            return res.status(400).send('Workout session is already completed or skipped.');
+        }
+        if (prevEstado === 'programado' && manualDurMin === null) {
+            return res.status(400).send('Provide duracion_real_min to finish a scheduled workout directly, or start it first.');
+        }
+
+        const nowDate = new Date();
+        const nowMs = nowDate.getTime();
+        const nowSql = formatMySqlDateTime(nowDate);
+        let totalPausedSec = Math.max(0, Number(row.segundos_pausados) || 0);
+        if (prevEstado === 'pausado') {
+            const pausedFromMs = parseServerDateTimeMs(row.pausado_desde);
+            if (Number.isFinite(pausedFromMs)) {
+                totalPausedSec += Math.max(0, Math.floor((nowMs - pausedFromMs) / 1000));
+            }
+        }
+
+        const startStr = serializeAgendaDateTime(row.hora_inicio_real || row.en_progreso_desde);
+        const startMs = parseServerDateTimeMs(startStr);
+        let duracionRealMin = manualDurMin;
+        if (duracionRealMin === null) {
+            const wallSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
+            const activeSec = Math.max(0, wallSec - totalPausedSec);
+            duracionRealMin = Math.max(0, Math.round(activeSec / 60));
+        }
+
+        let nextNotas = row.notas ?? null;
+        if (body.notas !== undefined) {
+            if (body.notas === null || String(body.notas).trim() === '') {
+                nextNotas = null;
+            } else {
+                const cleanNotas = String(body.notas).trim();
+                if (cleanNotas.length > 250) {
+                    return res.status(400).send('notas cannot exceed 250 characters.');
+                }
+                nextNotas = cleanNotas;
+            }
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const nextData = {
+            ...row,
+            fecha: fechaStr,
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'completado',
+            hora_inicio_real: startStr || nowSql,
+            hora_fin_real: nowSql,
+            en_progreso_desde: null,
+            pausado_desde: null,
+            segundos_pausados: totalPausedSec,
+            duracion_real_min: duracionRealMin,
+            notas: nextNotas
+        };
+        await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
+        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo);
+
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowMs, settings);
+        bumpSyncRevision('workout');
+        return res.json({
+            ok: true,
+            item,
+            elapsedSeconds: item.elapsedSeconds,
+            remainingSeconds: 0
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error finishing workout session.');
+    }
+});
+
+const handleWorkoutSkip = async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const resolved = await resolveWorkoutTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id || 'day',
+            body: req.body || {},
+            userId: req.user.id,
+            settings,
+            allowDefaultFallback: true
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        if (String(row.estado || '').toLowerCase() === 'completado') {
+            return res.status(400).send('Completed workout cannot be skipped.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const nextData = {
+            usuario_id: req.user.id,
+            fecha: fechaStr,
+            titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'omitido',
+            hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
+            hora_fin_real: null,
+            en_progreso_desde: null,
+            pausado_desde: null,
+            segundos_pausados: Number(row.segundos_pausados) || 0,
+            duracion_real_min: 0,
+            notas: req.body?.notas !== undefined
+                ? (req.body.notas ? String(req.body.notas).trim().slice(0, 250) : null)
+                : (row.notas ?? null)
+        };
+
+        let workoutId = row.id ? Number(row.id) : null;
+        if (workoutId) {
+            await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
+        } else {
+            workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
+        }
+        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo);
+
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, Date.now(), settings);
+        bumpSyncRevision('workout');
+        return res.json({
+            ok: true,
+            item
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error skipping workout session.');
+    }
+};
+
+app.post('/api/workout/skip', apiWriteLimiter.middleware, requireAdmin, handleWorkoutSkip);
+app.post('/api/workout/:id/skip', apiWriteLimiter.middleware, requireAdmin, handleWorkoutSkip);
+
+app.post('/api/workout/:id/postpone', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const body = req.body || {};
+    const rawResolution = body.conflictResolution !== undefined && body.conflictResolution !== null && String(body.conflictResolution).trim() !== ''
+        ? String(body.conflictResolution).trim().toLowerCase()
+        : 'ask';
+    if (!WORKOUT_CONFLICT_RESOLUTIONS.has(rawResolution)) {
+        return res.status(400).send('Invalid conflictResolution (allowed: ask, keep_agenda, shift_agenda_block).');
+    }
+
+    const hasOffset = body.offsetMinutes !== undefined && body.offsetMinutes !== null && String(body.offsetMinutes).trim() !== '';
+    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const hasExplicitHora = rawHora !== undefined && rawHora !== null && String(rawHora).trim() !== '';
+
+    if (!hasOffset && !hasExplicitHora) {
+        return res.status(400).send('Specify offsetMinutes (1..720) or hora_programada (HH:MM).');
+    }
+
+    let offsetMinutesNum = null;
+    if (hasOffset) {
+        if (typeof body.offsetMinutes === 'boolean' || !Number.isInteger(Number(body.offsetMinutes))) {
+            return res.status(400).send('offsetMinutes must be an integer between 1 and 720.');
+        }
+        offsetMinutesNum = Number(body.offsetMinutes);
+        if (offsetMinutesNum < 1 || offsetMinutesNum > 720) {
+            return res.status(400).send('offsetMinutes must be an integer between 1 and 720.');
+        }
+    }
+
+    let explicitTimeInfo = null;
+    if (!hasOffset && hasExplicitHora) {
+        explicitTimeInfo = normalizeWorkoutTimeInput(rawHora);
+        if (!explicitTimeInfo) {
+            return res.status(400).send('hora_programada must use HH:MM or HH:MM:SS format.');
+        }
+    }
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const resolved = await resolveWorkoutTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id,
+            body,
+            userId: req.user.id,
+            settings,
+            allowDefaultFallback: false
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+        if (prevEstado === 'completado') {
+            return res.status(400).send('Completed workout cannot be postponed.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
+        let nextTimeInfo = explicitTimeInfo;
+
+        if (hasOffset) {
+            const baseMin = body.fromNow === true
+                ? (() => {
+                    const parts = getLocalNowParts(settings?.timezone);
+                    return parts.hour * 60 + parts.minute;
+                })()
+                : hhmmToMinutes(currentTimeInfo.hhmm);
+            const newStartMin = baseMin + offsetMinutesNum;
+            if (newStartMin >= 1440) {
+                return res.status(400).json({
+                    error: 'Workout postponement cannot cross midnight (23:59).',
+                    message: 'Workout postponement cannot cross midnight (23:59).',
+                    code: 'WORKOUT_MIDNIGHT_CROSS'
+                });
+            }
+            const nextHhMm = formatClockMinutesModServer(newStartMin);
+            nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
+        }
+
+        const duracionMin = normalizeWorkoutDurationMin(
+            body.duracion_programada_min !== undefined ? body.duracion_programada_min : row.duracion_programada_min,
+            resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60)
+        );
+        const keepActiveTiming = prevEstado === 'en_progreso' || prevEstado === 'pausado';
+        const nextEstado = prevEstado === 'omitido' ? 'programado' : prevEstado;
+
+        const outcome = await executeWorkoutScheduleSaveOrPostpone({
+            userId: req.user.id,
+            settings,
+            existingRow: row.id ? row : null,
+            excludeTemplateId: resolved.templateId,
+            targetFecha: fechaStr,
+            targetTitulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+            targetHoraTimeSql: nextTimeInfo.timeSql,
+            targetHoraHhMm: nextTimeInfo.hhmm,
+            targetDurMin: duracionMin,
+            targetEstado: nextEstado,
+            targetNotas: row.notas ?? null,
+            preserveTimingFields: keepActiveTiming,
+            conflictResolution: rawResolution,
+            skipWorkoutOnKeepAgenda: body.skipWorkoutOnKeepAgenda === true || body.skipWorkoutOnKeepAgenda === 'true'
+        });
+
+        return res.status(outcome.status).json(outcome.payload);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error postponing workout session.');
     }
 });
 
@@ -7614,6 +9204,145 @@ function getNtfyDiagnosticsSnapshot(userId = 1, settings = {}) {
     };
 }
 
+function resolveWorkoutDefaultDuration(rawVal, fallback = 60) {
+    const num = Number(rawVal);
+    return Number.isInteger(num) && num >= 10 && num <= 300 ? num : fallback;
+}
+
+function validateWorkoutScheduleInput(rawSchedule, defaultDurationMin = 60) {
+    if (!Array.isArray(rawSchedule)) {
+        return { error: 'Workout schedule must be an array.' };
+    }
+    if (rawSchedule.length > 14) {
+        return { error: 'Maximum 14 workout schedule sessions allowed.' };
+    }
+    const safeDefaultDur = resolveWorkoutDefaultDuration(defaultDurationMin, 60);
+    const seenIds = new Set();
+    const cleanedSessions = [];
+
+    for (let idx = 0; idx < rawSchedule.length; idx += 1) {
+        const item = rawSchedule[idx];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            return { error: 'Each workout schedule session must be an object.' };
+        }
+        let slotId = typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim().slice(0, 60)
+            : `workout-slot-${idx + 1}`;
+        while (seenIds.has(slotId)) {
+            slotId = `${slotId.slice(0, 52)}-${idx + 1}`;
+        }
+        seenIds.add(slotId);
+
+        const titulo = typeof item.titulo === 'string' && item.titulo.trim()
+            ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+            : 'Entrenamiento';
+
+        if (!Array.isArray(item.days)) {
+            return { error: 'Workout session days must contain integers from 0 (Sun) to 6 (Sat).' };
+        }
+        const parsedDays = [];
+        for (const d of item.days) {
+            if (typeof d === 'boolean' || d === null || String(d).trim() === '') {
+                return { error: 'Workout session days must contain integers from 0 (Sun) to 6 (Sat).' };
+            }
+            const dayNum = Number(d);
+            if (!Number.isInteger(dayNum) || dayNum < 0 || dayNum > 6) {
+                return { error: 'Workout session days must contain integers from 0 (Sun) to 6 (Sat).' };
+            }
+            parsedDays.push(dayNum);
+        }
+        const uniqueDays = Array.from(new Set(parsedDays)).sort((a, b) => a - b);
+        if (uniqueDays.length === 0) {
+            return { error: 'Workout session days must contain integers from 0 (Sun) to 6 (Sat).' };
+        }
+
+        const rawHora = String(item.hora || '').trim();
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(rawHora);
+        if (!mHora) {
+            return { error: 'Workout session hora must use HH:MM format (00:00 - 23:59).' };
+        }
+        const hora = `${mHora[1]}:${mHora[2]}`;
+
+        let duracionMin = safeDefaultDur;
+        if (item.duracionMin !== undefined) {
+            if (typeof item.duracionMin === 'boolean' || item.duracionMin === null || String(item.duracionMin).trim() === '') {
+                return { error: 'Workout session duracionMin must be an integer between 10 and 300 minutes.' };
+            }
+            const parsedDur = Number(item.duracionMin);
+            if (!Number.isInteger(parsedDur) || parsedDur < 10 || parsedDur > 300) {
+                return { error: 'Workout session duracionMin must be an integer between 10 and 300 minutes.' };
+            }
+            duracionMin = parsedDur;
+        }
+
+        if (item.paused !== undefined && typeof item.paused !== 'boolean') {
+            return { error: 'Workout session paused must be a boolean.' };
+        }
+
+        cleanedSessions.push({
+            id: slotId,
+            titulo,
+            days: uniqueDays,
+            hora,
+            duracionMin,
+            paused: Boolean(item.paused)
+        });
+    }
+
+    return { schedule: cleanedSessions };
+}
+
+function sanitizeWorkoutSchedule(rawSchedule, defaultDurationMin = 60) {
+    if (!Array.isArray(rawSchedule)) return [];
+    const safeDefaultDur = resolveWorkoutDefaultDuration(defaultDurationMin, 60);
+    const seenIds = new Set();
+    const out = [];
+    for (let idx = 0; idx < rawSchedule.length && out.length < 14; idx += 1) {
+        const item = rawSchedule[idx];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        if (!mHora) continue;
+        const days = Array.isArray(item.days)
+            ? Array.from(new Set(
+                item.days
+                    .filter((d) => typeof d !== 'boolean' && d !== null && String(d).trim() !== '')
+                    .map(Number)
+                    .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+            )).sort((a, b) => a - b)
+            : [];
+        if (days.length === 0) continue;
+
+        let slotId = typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim().slice(0, 60)
+            : `workout-slot-${idx + 1}`;
+        while (seenIds.has(slotId)) {
+            slotId = `${slotId.slice(0, 52)}-${idx + 1}`;
+        }
+        seenIds.add(slotId);
+
+        const titulo = typeof item.titulo === 'string' && item.titulo.trim()
+            ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
+            : 'Entrenamiento';
+        const rawDur = item.duracionMin;
+        const durNum = (typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '')
+            ? safeDefaultDur
+            : Number(rawDur);
+        const duracionMin = Number.isInteger(durNum)
+            ? Math.max(10, Math.min(300, durNum))
+            : safeDefaultDur;
+
+        out.push({
+            id: slotId,
+            titulo,
+            days,
+            hora: `${mHora[1]}:${mHora[2]}`,
+            duracionMin,
+            paused: Boolean(item.paused)
+        });
+    }
+    return out;
+}
+
 function getDefaultUserSettings() {
     const envNtfyTopic = sanitizeTopicValue(process.env.NTFY_TOPIC || '');
     const envNtfyUrlRaw = String(process.env.NTFY_URL || process.env.NTFY_SERVER_URL || '').trim();
@@ -7662,6 +9391,10 @@ function getDefaultUserSettings() {
         englishReminderTime: '19:00',
         englishReminderDays: [1, 2, 3, 4, 5],
         englishReminderTopic: 'Practice vocabulary, grammar notes, and phrasal verbs',
+        workoutRemindersEnabled: false,
+        workoutRemindersPaused: false,
+        workoutDefaultDurationMin: 60,
+        workoutSchedule: [],
         preferredStudyLanguage: 'en_ko',
         geminiModel: 'gemini-2.5-flash',
         geminiApiKey: '',
@@ -7726,6 +9459,7 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
     const hasUserKey = Boolean(String(geminiApiKey || '').trim());
     const hasEnvKey = Boolean(String(process.env.GEMINI_API_KEY || '').trim());
     const hasJournalDownloadPwd = Boolean(resolveJournalDownloadPasswordFromSettings({ journalDownloadPassword }));
+    const workoutDefaultDur = resolveWorkoutDefaultDuration(rest.workoutDefaultDurationMin, 60);
     return {
         ...rest,
         ntfyRemindersEnabled: rest.ntfyRemindersEnabled !== false,
@@ -7744,6 +9478,10 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
         inProgressReminderIntervalMinutes: Number.isInteger(Number(rest.inProgressReminderIntervalMinutes))
             ? Math.max(5, Math.min(240, Number(rest.inProgressReminderIntervalMinutes)))
             : 60,
+        workoutRemindersEnabled: Boolean(rest.workoutRemindersEnabled),
+        workoutRemindersPaused: Boolean(rest.workoutRemindersPaused),
+        workoutDefaultDurationMin: workoutDefaultDur,
+        workoutSchedule: sanitizeWorkoutSchedule(rest.workoutSchedule, workoutDefaultDur),
         uiLanguage: normalizeUiLang(rest.uiLanguage, 'en'),
         geminiApiKeyConfigured: hasUserKey || hasEnvKey,
         geminiKeySource: hasUserKey ? 'user' : (hasEnvKey ? 'server_env' : 'none'),
@@ -7810,6 +9548,9 @@ function validateTimeZoneName(rawTz, fallbackTz) {
 function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()) {
     const next = { ...base };
     next.uiLanguage = normalizeUiLang(base.uiLanguage, 'en');
+    next.workoutRemindersEnabled = Boolean(base.workoutRemindersEnabled);
+    next.workoutRemindersPaused = Boolean(base.workoutRemindersPaused);
+    next.workoutDefaultDurationMin = resolveWorkoutDefaultDuration(base.workoutDefaultDurationMin, 60);
 
     if (input.uiLanguage !== undefined) {
         if (!isValidStrictUiLang(input.uiLanguage)) {
@@ -7859,7 +9600,9 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         'inProgressReminderEnabled',
         'commuteRemindersEnabled',
         'wordEodReminderEnabled',
-        'englishReminderEnabled'
+        'englishReminderEnabled',
+        'workoutRemindersEnabled',
+        'workoutRemindersPaused'
     ];
     for (const key of boolKeys) {
         if (input[key] !== undefined) {
@@ -8059,6 +9802,27 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
             return { error: 'English study reminder note cannot exceed 200 characters.' };
         }
         next.englishReminderTopic = topicText || getDefaultUserSettings().englishReminderTopic;
+    }
+
+    if (input.workoutDefaultDurationMin !== undefined) {
+        const rawWkd = input.workoutDefaultDurationMin;
+        const wkd = (typeof rawWkd === 'boolean' || rawWkd === null || String(rawWkd).trim() === '')
+            ? NaN
+            : Number(rawWkd);
+        if (!Number.isInteger(wkd) || wkd < 10 || wkd > 300) {
+            return { error: 'Workout default duration must be an integer between 10 and 300 minutes.' };
+        }
+        next.workoutDefaultDurationMin = wkd;
+    }
+
+    if (input.workoutSchedule !== undefined) {
+        const schedRes = validateWorkoutScheduleInput(input.workoutSchedule, next.workoutDefaultDurationMin);
+        if (schedRes.error) {
+            return { error: schedRes.error };
+        }
+        next.workoutSchedule = schedRes.schedule;
+    } else {
+        next.workoutSchedule = sanitizeWorkoutSchedule(base.workoutSchedule, next.workoutDefaultDurationMin);
     }
 
     if (input.preferredStudyLanguage !== undefined) {
@@ -9954,6 +11718,14 @@ app.put('/api/settings', apiWriteLimiter.middleware, requireAdmin, requireNonEmp
             req.body.academicPlanner !== undefined
         ) {
             bumpSyncRevision('planner');
+        }
+        if (
+            req.body.workoutRemindersEnabled !== undefined ||
+            req.body.workoutRemindersPaused !== undefined ||
+            req.body.workoutDefaultDurationMin !== undefined ||
+            req.body.workoutSchedule !== undefined
+        ) {
+            bumpSyncRevision('workout');
         }
         const clientSettings = sanitizeSettingsForClient(result.settings, req.user.id);
         res.json({
@@ -16175,7 +17947,7 @@ app.get('/api/system/logs', apiReadLimiter.middleware, requireAdmin, (req, res) 
 // =========================================================================
 // SINCRONIZACIÓN EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE + SyncRevisions)
 // =========================================================================
-const SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal'];
+const SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout'];
 const CLINICAL_SYNC_SCOPES = ['mood', 'sleep', 'crisis'];
 const SYNC_CACHE_TTL_MS = 1500;
 const SYNC_POLL_INTERVAL_MS = 3000;
@@ -16193,7 +17965,8 @@ const syncRevisionsSnapshot = {
     planner: 1,
     settings: 1,
     music: 1,
-    journal: 1
+    journal: 1,
+    workout: 1
 };
 let syncRevisionsCacheAt = 0;
 
@@ -16474,6 +18247,7 @@ module.exports = {
     computeAgendaReminderTimeline,
     parseAgendaDurationMin,
     findAgendaTimeConflict,
+    findWorkoutAndAgendaConflicts,
     resolveAgendaCascadePeriod,
     computeSameDayCascadePostpone,
     zonedDateTimeToUtcMs,
@@ -16482,6 +18256,8 @@ module.exports = {
     evaluateAndDispatchUserReminders,
     runReminderSchedulerTick,
     sanitizeAcademicPlanner,
+    sanitizeWorkoutSchedule,
+    validateWorkoutScheduleInput,
     getDefaultUserSettings,
     sanitizeUserSettings,
     publicizeUserSettings,
