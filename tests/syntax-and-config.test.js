@@ -3640,4 +3640,121 @@ describe('Módulo de Entrenamiento (#view-workout): Etapa 2 Frontend, Cronómetr
             assert.ok(serverI18n.DICTIONARIES.es[wkKey], `Falta clave ES: ${wkKey}`);
         }
     });
+
+    it('declara hhmmToMinutes y getMonday en alcance global válido en public/frontend.js y server.js y renderiza workoutSchedule sin ReferenceError', () => {
+        const frontendJs = readText('public/frontend.js');
+        const serverJs = readText('server.js');
+
+        // 1. Verificar que toda llamada a hhmmToMinutes tiene declaración de nivel superior en su módulo
+        assert.ok(frontendJs.includes('hhmmToMinutes('), 'public/frontend.js debe invocar hhmmToMinutes');
+        assert.match(frontendJs, /^function\s+hhmmToMinutes\s*\(/m, 'public/frontend.js debe declarar function hhmmToMinutes en ámbito superior');
+        assert.match(frontendJs, /^function\s+getMonday\s*\(/m, 'public/frontend.js debe declarar function getMonday en ámbito superior');
+
+        assert.ok(serverJs.includes('hhmmToMinutes('), 'server.js debe invocar hhmmToMinutes');
+        assert.match(serverJs, /^function\s+hhmmToMinutes\s*\(/m, 'server.js debe declarar function hhmmToMinutes en ámbito superior');
+
+        // 2. Ejecutar hhmmToMinutes, getMonday, renderWorkoutScheduleCardUI y getWorkoutHistoryDateWindow en VM aislada
+        const extractBlock = (startMarker, endMarker) => {
+            const s = frontendJs.indexOf(startMarker);
+            const e = frontendJs.indexOf(endMarker, s);
+            assert.ok(s >= 0 && e > s, `No se encontró bloque entre "${startMarker}" y "${endMarker}"`);
+            return frontendJs.slice(s, e);
+        };
+
+        const mkNode = (tag) => {
+            const node = {
+                tagName: tag.toUpperCase(),
+                className: '',
+                textContent: '',
+                type: '',
+                checked: false,
+                children: [],
+                append(...kids) {
+                    kids.forEach((k) => {
+                        if (k && k.isFragment) {
+                            this.children.push(...k.children);
+                        } else if (k !== null && k !== undefined) {
+                            this.children.push(k);
+                        }
+                    });
+                },
+                appendChild(k) {
+                    this.append(k);
+                    return k;
+                },
+                replaceChildren(...kids) {
+                    this.children = [];
+                    this.append(...kids);
+                },
+                addEventListener() {}
+            };
+            return node;
+        };
+        const collectText = (node) => {
+            if (!node) return '';
+            const own = node.textContent ? [node.textContent] : [];
+            const childTexts = Array.isArray(node.children) ? node.children.map(collectText) : [];
+            return [...own, ...childTexts].filter(Boolean).join(' ');
+        };
+
+        const domElements = {
+            chkWorkoutRemindersPaused: mkNode('input'),
+            chkWorkoutRemindersEnabled: mkNode('input'),
+            workoutScheduleCountBadge: mkNode('span'),
+            workoutScheduleList: mkNode('div')
+        };
+
+        const sandbox = {
+            currentSettings: {
+                workoutRemindersPaused: false,
+                workoutRemindersEnabled: true,
+                workoutSchedule: [
+                    { id: 'wk-box', titulo: 'Box', days: [0, 4], hora: '20:00', duracionMin: 60, paused: false }
+                ]
+            },
+            workoutState: {
+                historyRangeMode: 'week',
+                historyWeekOffset: 0
+            },
+            document: {
+                getElementById: (id) => domElements[id] || null,
+                createElement: (tag) => mkNode(tag),
+                createDocumentFragment: () => ({ isFragment: true, children: [], appendChild(c) { this.children.push(c); } })
+            },
+            tUi: (en) => en,
+            protectUserNode: (el) => el,
+            formatLocalDate: (dt) => {
+                const y = dt.getFullYear();
+                const m = String(dt.getMonth() + 1).padStart(2, '0');
+                const d = String(dt.getDate()).padStart(2, '0');
+                return `${y}-${m}-${d}`;
+            }
+        };
+
+        const codeChunks = [
+            extractBlock('function hhmmToMinutes(', 'function parseWorkoutDateTimeLocalMs('),
+            extractBlock('function getWorkoutDayShortLabel(', 'function getSelectedTodayWorkout('),
+            extractBlock('function renderWorkoutScheduleCardUI(', 'function renderWorkoutHistoryCard(')
+        ].join('\n');
+
+        vm.runInNewContext(codeChunks, sandbox);
+
+        assert.strictEqual(sandbox.hhmmToMinutes('00:00'), 0);
+        assert.strictEqual(sandbox.hhmmToMinutes('20:00'), 1200);
+        assert.strictEqual(sandbox.hhmmToMinutes('23:59:59'), 1439);
+        assert.ok(Number.isNaN(sandbox.hhmmToMinutes('24:00')));
+        assert.ok(Number.isNaN(sandbox.hhmmToMinutes('20:60')));
+        assert.ok(Number.isNaN(sandbox.hhmmToMinutes('')));
+        assert.ok(Number.isNaN(sandbox.hhmmToMinutes(null)));
+
+        assert.doesNotThrow(() => sandbox.renderWorkoutScheduleCardUI());
+        assert.strictEqual(domElements.workoutScheduleCountBadge.textContent, '1 session');
+        const renderedText = collectText(domElements.workoutScheduleList);
+        assert.ok(renderedText.includes('Box'), `Debe renderizar título Box; obtenido: ${renderedText}`);
+        assert.ok(renderedText.includes('20:00 – 21:00 (60 min)'), `Debe renderizar rango 20:00 – 21:00 (60 min); obtenido: ${renderedText}`);
+
+        const weekWin = sandbox.getWorkoutHistoryDateWindow();
+        assert.match(weekWin.begin, /^\d{4}-\d{2}-\d{2}$/);
+        assert.match(weekWin.end, /^\d{4}-\d{2}-\d{2}$/);
+    });
 });

@@ -10548,6 +10548,67 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         }
     });
 
+    it('guarda workoutSchedule vía PUT /api/settings sin error hhmmToMinutes is not defined y proyecta sesiones en GET /api/get-workout', async () => {
+        const origRes = await request({
+            port,
+            reqPath: '/api/settings',
+            headers: { Cookie: adminCookie }
+        });
+        assert.strictEqual(origRes.status, 200);
+        const origSettings = JSON.parse(origRes.body);
+
+        try {
+            const putRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    workoutSchedule: [
+                        { titulo: 'Box', days: [4, 0], hora: '20:00', duracionMin: 60 }
+                    ]
+                }
+            });
+            assert.strictEqual(putRes.status, 200);
+            assert.strictEqual(putRes.body.includes('hhmmToMinutes is not defined'), false);
+            const putJson = JSON.parse(putRes.body);
+            assert.ok(Array.isArray(putJson.settings?.workoutSchedule));
+            assert.strictEqual(putJson.settings.workoutSchedule.length, 1);
+            assert.strictEqual(putJson.settings.workoutSchedule[0].titulo, 'Box');
+            assert.deepStrictEqual(putJson.settings.workoutSchedule[0].days, [0, 4]);
+            assert.strictEqual(putJson.settings.workoutSchedule[0].hora, '20:00');
+            assert.strictEqual(putJson.settings.workoutSchedule[0].duracionMin, 60);
+            assert.strictEqual(putJson.settings.workoutSchedule[0].paused, false);
+
+            // Domingo 2027-01-10 y Jueves 2027-01-14 deben proyectarse a las 20:00–21:00
+            const wkRes = await request({
+                port,
+                reqPath: '/api/get-workout?begin=2027-01-10&end=2027-01-16',
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(wkRes.status, 200);
+            const wkItems = JSON.parse(wkRes.body);
+            assert.strictEqual(wkItems.length, 2);
+            assert.strictEqual(wkItems[0].fecha, '2027-01-10');
+            assert.strictEqual(wkItems[0].titulo, 'Box');
+            assert.strictEqual(wkItems[0].hora, '20:00');
+            assert.strictEqual(wkItems[0].endHora, '21:00');
+            assert.strictEqual(wkItems[1].fecha, '2027-01-14');
+            assert.strictEqual(wkItems[1].hora, '20:00');
+            assert.strictEqual(wkItems[1].endHora, '21:00');
+        } finally {
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    workoutSchedule: origSettings.workoutSchedule ?? []
+                }
+            }).catch(() => {});
+        }
+    });
+
     it('aplica rate limit contra fuerza bruta en login y saturación DoS en endpoints API', async () => {
         // 1. Fuerza bruta en login (10 intentos fallidos -> el 11° devuelve 429 con Retry-After)
         let blockedLoginRes = null;
