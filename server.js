@@ -6758,14 +6758,29 @@ async function updateWorkoutRowById(queryFn, id, usuarioId, data) {
     ]);
 }
 
-async function dismissWorkoutReminders(queryFn, userId, workoutId, fecha, titulo = 'Entrenamiento') {
-    const key = `workout:${workoutId || fecha}:${fecha}`;
-    await queryFn(
-        `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta)
-         VALUES (?, ?, 'workout', ?, ?, '', 'dismissed', NULL)
-         ON DUPLICATE KEY UPDATE estado = 'dismissed', snooze_hasta = NULL`,
-        [Number(userId) || 1, key, workoutId ? Number(workoutId) : null, String(titulo || 'Entrenamiento').slice(0, 140)]
-    );
+async function dismissWorkoutReminders(queryFn, userId, workoutId, fecha, titulo = 'Entrenamiento', { extraTemplateId = null, includeEnding = true } = {}) {
+    const uid = Number(userId) || 1;
+    const cleanTitle = String(titulo || 'Entrenamiento').slice(0, 140);
+    const numId = workoutId ? Number(workoutId) : null;
+    const keys = [`workout:${numId || fecha}:${fecha}`];
+    if (extraTemplateId) {
+        const cleanTpl = String(extraTemplateId).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (cleanTpl) keys.push(`workout:${cleanTpl}:${fecha}`);
+    }
+    if (includeEnding && numId) {
+        keys.push(`workout-end:${numId}:${fecha}`);
+    }
+    for (const k of Array.from(new Set(keys))) {
+        await queryFn(
+            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta)
+             VALUES (?, ?, ?, ?, ?, ?, 'dismissed', NULL)
+             ON DUPLICATE KEY UPDATE estado = 'dismissed', snooze_hasta = NULL`,
+            [uid, k, 'workout', numId, cleanTitle, '']
+        );
+    }
+    if (numId) {
+        await queryFn("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'workout'", [numId]);
+    }
 }
 
 async function clearWorkoutReminders(queryFn, workoutId) {
@@ -7406,7 +7421,10 @@ const handleWorkoutStart = async (req, res) => {
         } else {
             workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
         }
-        await clearWorkoutReminders(dbQueryAsync, workoutId);
+        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, nextData.fecha, nextData.titulo, {
+            extraTemplateId: resolved.templateId,
+            includeEnding: false
+        });
 
         const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
         const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowDate.getTime(), settings);
@@ -7597,7 +7615,10 @@ app.post('/api/workout/:id/finish', apiWriteLimiter.middleware, requireAdmin, as
             notas: nextNotas
         };
         await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
-        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo);
+        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo, {
+            extraTemplateId: null,
+            includeEnding: true
+        });
 
         const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
         const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowMs, settings);
@@ -7658,7 +7679,10 @@ const handleWorkoutSkip = async (req, res) => {
         } else {
             workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
         }
-        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo);
+        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo, {
+            extraTemplateId: resolved.templateId,
+            includeEnding: true
+        });
 
         const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
         const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, Date.now(), settings);
@@ -10159,6 +10183,171 @@ function resolveUserOriginCoords(planner, isFirstClassOrShift = true) {
     return { coords: home || null, sourceLabel: home ? 'tu Casa' : 'tu ubicación' };
 }
 
+function evaluateWorkoutReminders({
+    settings,
+    todaySessions = [],
+    scheduledTemplates = [],
+    localNow,
+    nowMs = null,
+    uiLang = 'en'
+} = {}) {
+    if (!settings || settings.workoutRemindersEnabled === false || settings.workoutRemindersPaused === true) {
+        return [];
+    }
+
+    const lang = normalizeUiLang(uiLang || settings?.uiLanguage, 'en');
+    const tz = settings?.timezone || 'America/Monterrey';
+    const effectiveNowMs = (nowMs !== null && nowMs !== undefined && typeof nowMs !== 'boolean' && Number.isFinite(Number(nowMs)))
+        ? Number(nowMs)
+        : resolveLocalNowEpochMs(localNow, tz);
+    const dateStr = (localNow && localNow.dateStr)
+        ? String(localNow.dateStr).slice(0, 10)
+        : getLocalNowParts(tz, new Date(effectiveNowMs)).dateStr;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        return [];
+    }
+
+    const defaultDur = resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60);
+    const rawTpls = Array.isArray(scheduledTemplates) && scheduledTemplates.length > 0
+        ? scheduledTemplates
+        : (Array.isArray(settings?.workoutSchedule) ? settings.workoutSchedule : []);
+    const normalizedTpls = sanitizeWorkoutSchedule(rawTpls, defaultDur);
+    const tplById = new Map(normalizedTpls.map((t) => [String(t.id), t]));
+
+    const rawSessions = Array.isArray(todaySessions) ? todaySessions : [];
+    const effectiveList = buildEffectiveWorkoutsForRange({
+        dbRows: rawSessions,
+        settings: {
+            ...settings,
+            workoutDefaultDurationMin: defaultDur,
+            workoutSchedule: normalizedTpls
+        },
+        beginDate: dateStr,
+        endDate: dateStr,
+        userId: Number(settings?.userId) || 1,
+        nowMs: effectiveNowMs
+    });
+
+    const seenKeys = new Set(effectiveList.map((w) => String(w.id || `${w.fecha}:${w.hora}`)));
+    for (const extra of rawSessions) {
+        if (!extra || typeof extra !== 'object') continue;
+        const st = String(extra.estado || 'programado').trim().toLowerCase();
+        if (st !== 'en_progreso') continue;
+        const keyCheck = String(extra.id || `${extra.fecha}:${extra.hora_programada || extra.hora || ''}`);
+        if (!seenKeys.has(keyCheck)) {
+            seenKeys.add(keyCheck);
+            effectiveList.push(enrichWorkoutRow(extra, effectiveNowMs, settings));
+        }
+    }
+
+    const out = [];
+    for (const session of effectiveList) {
+        if (!session || typeof session !== 'object') continue;
+        const matchedTpl = session.templateId
+            ? tplById.get(String(session.templateId))
+            : normalizedTpls.find((t) =>
+                t.hora === String(session.hora || session.hora_programada || '').slice(0, 5) ||
+                t.titulo.trim().toLowerCase() === String(session.titulo || '').trim().toLowerCase()
+            );
+        if (session.paused === true || (session.paused !== false && matchedTpl?.paused === true)) {
+            continue;
+        }
+
+        const estado = String(session.estado || 'programado').trim().toLowerCase();
+        if (estado === 'completado' || estado === 'omitido' || estado === 'skipped' || estado === 'pausado') {
+            continue;
+        }
+
+        const sFecha = String(session.fecha || dateStr).trim().slice(0, 10);
+        const numericId = Number.isInteger(Number(session.id)) && Number(session.id) > 0
+            ? Number(session.id)
+            : null;
+        const rawTplFromId = typeof session.id === 'string' && session.id.startsWith('tpl:')
+            ? session.id.replace(/^tpl:\d{4}-\d{2}-\d{2}:/, '')
+            : '';
+        const tplIdClean = String(session.templateId || rawTplFromId || '').trim();
+        const idOrTpl = numericId
+            ? String(numericId)
+            : (tplIdClean || String(session.id || 'slot')).replace(/[^a-zA-Z0-9_-]/g, '-');
+        const workoutTargetId = numericId
+            ? String(numericId)
+            : (tplIdClean ? `tpl:${sFecha}:${tplIdClean}` : String(session.id || `tpl:${sFecha}:${idOrTpl}`));
+
+        const titulo = String(session.titulo || 'Entrenamiento').trim() || 'Entrenamiento';
+        const hora = String(session.hora || session.hora_programada || '18:00').trim().slice(0, 5);
+        const duracion = normalizeWorkoutDurationMin(session.duracion_programada_min ?? session.duracionMin, defaultDur);
+
+        if (estado === 'programado') {
+            if (sFecha !== dateStr || !/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
+            const startMs = zonedDateTimeToUtcMs(sFecha, hora, tz, 0);
+            if (!Number.isFinite(startMs)) continue;
+
+            if (effectiveNowMs >= startMs - 15 * 60 * 1000 && effectiveNowMs < startMs) {
+                out.push({
+                    key: `workout-pre:${idOrTpl}:${sFecha}:${hora}`,
+                    ackKey: `workout:${idOrTpl}:${sFecha}`,
+                    type: 'workout',
+                    workoutStage: 'pre',
+                    refId: numericId,
+                    workoutTargetId,
+                    title: tServer(lang, 'workout.pre_title', { titulo, hora }),
+                    message: tServer(lang, 'workout.pre_message', { titulo, hora, duracion }),
+                    targetView: 'workout',
+                    targetDate: sFecha,
+                    targetTime: hora,
+                    canSnooze: true,
+                    canComplete: false
+                });
+            } else if (effectiveNowMs >= startMs && effectiveNowMs <= startMs + 30 * 60 * 1000) {
+                out.push({
+                    key: `workout-start:${idOrTpl}:${sFecha}:${hora}`,
+                    ackKey: `workout:${idOrTpl}:${sFecha}`,
+                    type: 'workout',
+                    workoutStage: 'start',
+                    refId: numericId,
+                    workoutTargetId,
+                    title: tServer(lang, 'workout.start_title', { titulo, duracion }),
+                    message: tServer(lang, 'workout.start_message', { titulo, duracion, hora }),
+                    targetView: 'workout',
+                    targetDate: sFecha,
+                    targetTime: hora,
+                    canSnooze: true,
+                    canComplete: false
+                });
+            }
+        } else if (estado === 'en_progreso') {
+            if (duracion <= 10) continue;
+            const rawStartStr = serializeAgendaDateTime(session.hora_inicio_real || session.en_progreso_desde);
+            const startRealMs = parseServerDateTimeMs(rawStartStr);
+            if (!Number.isFinite(startRealMs)) continue;
+            const pausedMs = Math.max(0, Number(session.segundos_pausados) || 0) * 1000;
+            const elapsedMs = Math.max(0, (effectiveNowMs - startRealMs) - pausedMs);
+            const remainingMs = (duracion * 60 * 1000) - elapsedMs;
+
+            if (remainingMs > 0 && remainingMs <= 10 * 60 * 1000) {
+                const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
+                out.push({
+                    key: `workout-ending-10m:${idOrTpl}:${sFecha}`,
+                    ackKey: `workout-end:${idOrTpl}:${sFecha}`,
+                    type: 'workout',
+                    workoutStage: 'ending',
+                    refId: numericId,
+                    workoutTargetId,
+                    title: tServer(lang, 'workout.ending_title', { titulo }),
+                    message: tServer(lang, 'workout.ending_message', { titulo, remainingMin }),
+                    targetView: 'workout',
+                    targetDate: sFecha,
+                    targetTime: hora,
+                    canSnooze: false,
+                    canComplete: false
+                });
+            }
+        }
+    }
+
+    return out;
+}
+
 function computeCandidateReminders({
     settings,
     localNow,
@@ -10168,6 +10357,8 @@ function computeCandidateReminders({
     agendaItemsToday = [],
     pendingTasksWeek = [],
     inProgressItems = [],
+    workoutSessionsToday = [],
+    workoutScheduledTemplates = [],
     queueCounts = { journal: 0, english: 0 }
 }) {
     const uiLang = normalizeUiLang(lang || settings?.uiLanguage, 'en');
@@ -10175,6 +10366,27 @@ function computeCandidateReminders({
     const { dateStr, weekday, minutesOfDay } = localNow;
     const attachMeta = (item) => {
         const actions = [];
+        if (item.type === 'workout') {
+            if (item.workoutStage === 'ending') {
+                actions.push(
+                    { id: 'finish_workout', label: tServer(uiLang, 'action.finish_now') },
+                    { id: 'ack', label: tServer(uiLang, 'action.ok') }
+                );
+            } else {
+                actions.push(
+                    { id: 'start_workout', label: tServer(uiLang, 'action.start_workout') },
+                    { id: 'snooze_15', label: tServer(uiLang, 'action.snooze_15m'), minutes: 15 },
+                    { id: 'skip_workout', label: tServer(uiLang, 'action.skip_today') },
+                    { id: 'ack', label: tServer(uiLang, 'action.ok') }
+                );
+            }
+            return {
+                ...item,
+                lang: uiLang,
+                categoryLabel: getReminderCategoryLabel(uiLang, item.type),
+                actions
+            };
+        }
         if (item.ackKey || ['class', 'residencias', 'work'].includes(item.type)) {
             actions.push({ id: 'ack', label: tServer(uiLang, 'action.ok') });
         }
@@ -10836,16 +11048,14 @@ function computeCandidateReminders({
         console.error('[REMINDER_RULE_COMMUTE_ERROR]', commuteErr.message);
     }
 
-    // 5. End-of-day Word Notes check reminder
+    // 5. End-of-day Personal Journal reminder (strictly Journal-only, separated from Language Study)
     try {
     if (settings.wordEodReminderEnabled) {
         const wordMin = hhmmToMinutes(settings.wordEodReminderTime);
         if (minutesOfDay >= wordMin) {
             const jCnt = Number(queueCounts.journal || 0);
-            const eCnt = Number(queueCounts.english || 0);
-            const pendingTotal = jCnt + eCnt;
-            const wordMsg = pendingTotal > 0
-                ? tServer(uiLang, 'word.eod_pending_message', { journalCount: jCnt, englishCount: eCnt })
+            const wordMsg = jCnt > 0
+                ? tServer(uiLang, 'word.eod_pending_message', { journalCount: jCnt })
                 : tServer(uiLang, 'word.eod_clear_message');
             candidates.push(attachMeta({
                 key: `word:${dateStr}`,
@@ -10853,7 +11063,7 @@ function computeCandidateReminders({
                 refId: null,
                 title: tServer(uiLang, 'word.eod_title'),
                 message: wordMsg,
-                targetView: pendingTotal > 0 ? 'journal' : 'english',
+                targetView: 'journal',
                 canSnooze: true,
                 canComplete: false
             }));
@@ -10885,6 +11095,25 @@ function computeCandidateReminders({
     }
     } catch (engErr) {
         console.error('[REMINDER_RULE_ENGLISH_ERROR]', engErr.message);
+    }
+
+    // 7. Workout session reminders (15m before, exact start time, 10m before end in active progress)
+    try {
+        const workoutCandidates = evaluateWorkoutReminders({
+            settings,
+            todaySessions: workoutSessionsToday,
+            scheduledTemplates: Array.isArray(workoutScheduledTemplates) && workoutScheduledTemplates.length > 0
+                ? workoutScheduledTemplates
+                : (settings.workoutSchedule || []),
+            localNow,
+            nowMs: localNow?.nowMs,
+            uiLang
+        });
+        for (const wCand of workoutCandidates) {
+            candidates.push(attachMeta(wCand));
+        }
+    } catch (workoutErr) {
+        console.error('[REMINDER_RULE_WORKOUT_ERROR]', workoutErr.message);
     }
 
     return candidates;
@@ -11022,6 +11251,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         class: 'mortar_board',
         residencias: 'office',
         work: 'briefcase',
+        workout: 'muscle',
         word: 'memo',
         english: 'books',
         test: 'white_check_mark'
@@ -11040,7 +11270,12 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         commuteAckKey && ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
     );
 
-    if (reminder.ackKey && reminder.type === 'agenda') {
+    if (reminder.type === 'workout') {
+        const seqId = buildNtfySequenceId(reminder.ackKey || reminder.key);
+        if (seqId) {
+            jsonPayload.sequence_id = seqId;
+        }
+    } else if (reminder.ackKey && reminder.type === 'agenda') {
         const seqId = buildNtfySequenceId(reminder.ackKey);
         if (seqId) {
             jsonPayload.sequence_id = seqId;
@@ -11082,7 +11317,9 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             ? tServer(uiLang, 'action.update_gps')
             : (reminder.targetView === 'agenda'
                 ? tServer(uiLang, 'action.open_agenda')
-                : tServer(uiLang, 'action.open_app'));
+                : (reminder.targetView === 'workout'
+                    ? tServer(uiLang, 'action.open_workout')
+                    : tServer(uiLang, 'action.open_app')));
         const openAppAction = {
             action: 'view',
             label: openAppLabel,
@@ -11090,7 +11327,79 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         };
         const actions = [];
 
-        if (isCommuteAckReminder && userId) {
+        if (reminder.type === 'workout' && userId && reminder.key) {
+            const buildWorkoutNtfyHttpAction = ({ label, actionName, minutes = 0, keyOverride = null }) => {
+                const targetKey = keyOverride || reminder.key;
+                const tok = signReminderActionToken(userId, targetKey);
+                const actionPayload = {
+                    userId,
+                    key: targetKey,
+                    action: actionName,
+                    minutes,
+                    type: 'workout',
+                    refId: reminder.refId || null,
+                    workoutTargetId: reminder.workoutTargetId || null,
+                    title: reminder.title || '',
+                    message: reminder.message || '',
+                    token: tok
+                };
+                const actionQs = new URLSearchParams({
+                    userId: String(userId),
+                    key: String(targetKey || ''),
+                    action: String(actionName),
+                    minutes: String(minutes),
+                    type: 'workout',
+                    ...(reminder.refId ? { refId: String(reminder.refId) } : {}),
+                    ...(reminder.workoutTargetId ? { workoutTargetId: String(reminder.workoutTargetId) } : {}),
+                    token: String(tok)
+                }).toString();
+
+                return {
+                    action: 'http',
+                    label,
+                    url: `${cleanBaseUrl}/api/reminders/action?${actionQs}`,
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(actionPayload),
+                    clear: true
+                };
+            };
+
+            if (reminder.workoutStage === 'ending') {
+                actions.push(
+                    buildWorkoutNtfyHttpAction({
+                        label: tServer(uiLang, 'action.finish_now'),
+                        actionName: 'finish_workout',
+                        minutes: 0
+                    }),
+                    buildWorkoutNtfyHttpAction({
+                        label: tServer(uiLang, 'action.ok'),
+                        actionName: 'ack',
+                        minutes: 0,
+                        keyOverride: reminder.ackKey || reminder.key
+                    }),
+                    openAppAction
+                );
+            } else {
+                actions.push(
+                    buildWorkoutNtfyHttpAction({
+                        label: tServer(uiLang, 'action.start_workout'),
+                        actionName: 'start_workout',
+                        minutes: 0
+                    }),
+                    buildWorkoutNtfyHttpAction({
+                        label: tServer(uiLang, 'action.snooze_15m'),
+                        actionName: 'snooze',
+                        minutes: 15
+                    }),
+                    buildWorkoutNtfyHttpAction({
+                        label: tServer(uiLang, 'action.skip_today'),
+                        actionName: 'skip_workout',
+                        minutes: 0
+                    })
+                );
+            }
+        } else if (isCommuteAckReminder && userId) {
             const seqId = buildNtfySequenceId(commuteAckKey);
             if (seqId) {
                 jsonPayload.sequence_id = seqId;
@@ -11345,7 +11654,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
     const yesterdayStr = getDateStrDaysAgo(localNow.dateStr, 1);
     const tomorrowStr = getDateStrDaysAgo(localNow.dateStr, -1);
 
-    const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, stateRows] = await Promise.all([
+    const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, workoutRows, stateRows] = await Promise.all([
         dbQueryAsync('SELECT momento_dia FROM RegistrosMood WHERE fecha = ?', [localNow.dateStr]),
         dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, horas, hora_dormir, hora_despertar, es_desvelo, tipo_registro
@@ -11391,6 +11700,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
              WHERE estado = 'in_progress' AND completada = 0
              ORDER BY fecha ASC, hora ASC`
         ),
+        queryWorkoutRangeRows(dbQueryAsync, user.id, yesterdayStr, tomorrowStr).catch(() => []),
         dbQueryAsync(
             'SELECT clave_unica, tipo, titulo, mensaje, estado, snooze_hasta, enviado_push_en FROM RecordatoriosEstado WHERE usuario_id = ?',
             [user.id]
@@ -11412,6 +11722,8 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
         agendaItemsToday: Array.isArray(agendaRows) ? agendaRows : [],
         pendingTasksWeek: Array.isArray(weekAgendaRows) ? weekAgendaRows : [],
         inProgressItems: Array.isArray(inProgressRows) ? inProgressRows : [],
+        workoutSessionsToday: Array.isArray(workoutRows) ? workoutRows : [],
+        workoutScheduledTemplates: Array.isArray(settings.workoutSchedule) ? settings.workoutSchedule : [],
         queueCounts: { journal: journalQueue.size(), english: englishQueue.size() }
     });
 
@@ -13412,20 +13724,361 @@ async function applyReminderSnoozeOrDismiss({ userId, key, type = 'general', ref
     };
 }
 
+function parseWorkoutTargetFromReminder({ key = '', refId = null, workoutTargetId = null, settings = null } = {}) {
+    const cleanTarget = typeof workoutTargetId === 'string' ? workoutTargetId.trim() : '';
+    if (cleanTarget) {
+        const mTpl = /^tpl:(\d{4}-\d{2}-\d{2}):(.+)$/.exec(cleanTarget);
+        if (mTpl) {
+            return { rawTargetId: cleanTarget, fecha: mTpl[1], templateId: mTpl[2] };
+        }
+        if (/^\d+$/.test(cleanTarget)) {
+            return { rawTargetId: cleanTarget, fecha: null, templateId: null };
+        }
+    }
+    const numRef = parseAgendaId(refId);
+    if (numRef) {
+        return { rawTargetId: String(numRef), fecha: null, templateId: null };
+    }
+    const cleanKey = String(key || '').trim();
+    const mKey = /^workout(?:-(?:pre|start|ending-10m|end))?:([^:]+):(\d{4}-\d{2}-\d{2})(?::([0-2]\d:[0-5]\d))?$/.exec(cleanKey);
+    if (mKey) {
+        const seg = mKey[1];
+        const fecha = mKey[2];
+        if (/^\d+$/.test(seg)) {
+            return { rawTargetId: seg, fecha, templateId: null };
+        }
+        return { rawTargetId: `tpl:${fecha}:${seg}`, fecha, templateId: seg };
+    }
+    const fallbackDate = getLocalNowParts(settings?.timezone).dateStr;
+    return { rawTargetId: 'day', fecha: fallbackDate, templateId: null };
+}
+
+async function executeWorkoutReminderAction({
+    userId,
+    settings,
+    uiLang,
+    key,
+    refId = null,
+    workoutTargetId = null,
+    action,
+    minutes = 15,
+    title = 'Entrenamiento',
+    message = '',
+    allowConflictHttp409 = false
+}) {
+    const targetInfo = parseWorkoutTargetFromReminder({ key, refId, workoutTargetId, settings });
+    const resolved = await resolveWorkoutTargetForAction(dbQueryAsync, {
+        rawIdParam: targetInfo.rawTargetId,
+        body: {
+            ...(targetInfo.fecha ? { fecha: targetInfo.fecha } : {}),
+            ...(targetInfo.templateId ? { templateId: targetInfo.templateId } : {})
+        },
+        userId,
+        settings,
+        allowDefaultFallback: false
+    });
+    if (resolved.errorStatus) {
+        return {
+            status: resolved.errorStatus,
+            payload: { error: resolved.errorMessage, message: resolved.errorMessage }
+        };
+    }
+
+    const row = resolved.row;
+    const prevEstado = String(row.estado || 'programado').trim().toLowerCase();
+    const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+    const tplId = resolved.templateId || targetInfo.templateId || null;
+
+    if (action === 'start_workout') {
+        if (prevEstado === 'completado') {
+            return { status: 400, payload: { error: 'Completed workout cannot be started.', message: 'Completed workout cannot be started.' } };
+        }
+        const nowDate = new Date();
+        const nowSql = formatMySqlDateTime(nowDate);
+        let workoutId = row.id ? Number(row.id) : null;
+        if (prevEstado !== 'en_progreso') {
+            const nextData = {
+                usuario_id: userId,
+                fecha: fechaStr,
+                titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+                hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+                duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+                estado: 'en_progreso',
+                hora_inicio_real: prevEstado === 'pausado' && row.hora_inicio_real
+                    ? serializeAgendaDateTime(row.hora_inicio_real)
+                    : nowSql,
+                hora_fin_real: null,
+                en_progreso_desde: nowSql,
+                pausado_desde: null,
+                segundos_pausados: prevEstado === 'pausado' ? (Number(row.segundos_pausados) || 0) : 0,
+                duracion_real_min: null,
+                notas: row.notas ?? null
+            };
+            if (workoutId) {
+                await updateWorkoutRowById(dbQueryAsync, workoutId, userId, nextData);
+            } else {
+                workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
+            }
+            await dismissWorkoutReminders(dbQueryAsync, userId, workoutId, fechaStr, nextData.titulo, {
+                extraTemplateId: tplId,
+                includeEnding: false
+            });
+            bumpSyncRevision('workout');
+        }
+        const updatedRows = workoutId ? await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, userId]) : [];
+        const item = enrichWorkoutRow(updatedRows[0] || { ...row, id: workoutId, estado: 'en_progreso' }, nowDate.getTime(), settings);
+        return {
+            status: 200,
+            payload: {
+                ok: true,
+                key,
+                action: 'start_workout',
+                item,
+                elapsedSeconds: item.elapsedSeconds,
+                remainingSeconds: item.remainingSeconds,
+                message: tServer(uiLang, 'reminder.workout_started')
+            }
+        };
+    }
+
+    if (action === 'finish_workout') {
+        if (prevEstado === 'completado' || prevEstado === 'omitido') {
+            return { status: 400, payload: { error: 'Workout session is already completed or skipped.', message: 'Workout session is already completed or skipped.' } };
+        }
+        const nowDate = new Date();
+        const nowMs = nowDate.getTime();
+        const nowSql = formatMySqlDateTime(nowDate);
+        let totalPausedSec = Math.max(0, Number(row.segundos_pausados) || 0);
+        if (prevEstado === 'pausado') {
+            const pausedFromMs = parseServerDateTimeMs(row.pausado_desde);
+            if (Number.isFinite(pausedFromMs)) {
+                totalPausedSec += Math.max(0, Math.floor((nowMs - pausedFromMs) / 1000));
+            }
+        }
+        const startStr = serializeAgendaDateTime(row.hora_inicio_real || row.en_progreso_desde);
+        const startMs = parseServerDateTimeMs(startStr);
+        const wallSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
+        const activeSec = Math.max(0, wallSec - totalPausedSec);
+        const duracionRealMin = prevEstado === 'programado'
+            ? normalizeWorkoutDurationMin(row.duracion_programada_min, 60)
+            : Math.max(0, Math.round(activeSec / 60));
+
+        const nextData = {
+            usuario_id: userId,
+            fecha: fechaStr,
+            titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'completado',
+            hora_inicio_real: startStr || nowSql,
+            hora_fin_real: nowSql,
+            en_progreso_desde: null,
+            pausado_desde: null,
+            segundos_pausados: totalPausedSec,
+            duracion_real_min: duracionRealMin,
+            notas: row.notas ?? null
+        };
+        let workoutId = row.id ? Number(row.id) : null;
+        if (workoutId) {
+            await updateWorkoutRowById(dbQueryAsync, workoutId, userId, nextData);
+        } else {
+            workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
+        }
+        await dismissWorkoutReminders(dbQueryAsync, userId, workoutId, fechaStr, nextData.titulo, {
+            extraTemplateId: tplId,
+            includeEnding: true
+        });
+        bumpSyncRevision('workout');
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, userId]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowMs, settings);
+        return {
+            status: 200,
+            payload: {
+                ok: true,
+                key,
+                action: 'finish_workout',
+                item,
+                elapsedSeconds: item.elapsedSeconds,
+                remainingSeconds: 0,
+                message: tServer(uiLang, 'reminder.workout_finished')
+            }
+        };
+    }
+
+    if (action === 'skip_workout' || action === 'skip') {
+        if (prevEstado === 'completado') {
+            return { status: 400, payload: { error: 'Completed workout cannot be skipped.', message: 'Completed workout cannot be skipped.' } };
+        }
+        const nextData = {
+            usuario_id: userId,
+            fecha: fechaStr,
+            titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            estado: 'omitido',
+            hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
+            hora_fin_real: null,
+            en_progreso_desde: null,
+            pausado_desde: null,
+            segundos_pausados: Number(row.segundos_pausados) || 0,
+            duracion_real_min: 0,
+            notas: row.notas ?? null
+        };
+        let workoutId = row.id ? Number(row.id) : null;
+        if (workoutId) {
+            await updateWorkoutRowById(dbQueryAsync, workoutId, userId, nextData);
+        } else {
+            workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
+        }
+        await dismissWorkoutReminders(dbQueryAsync, userId, workoutId, fechaStr, nextData.titulo, {
+            extraTemplateId: tplId,
+            includeEnding: true
+        });
+        if (key) {
+            await applyReminderSnoozeOrDismiss({ userId, key, type: 'workout', refId: workoutId, action: 'dismiss', title, message });
+        }
+        bumpSyncRevision('workout');
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, userId]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, Date.now(), settings);
+        return {
+            status: 200,
+            payload: {
+                ok: true,
+                key,
+                action: 'skip_workout',
+                item,
+                message: tServer(uiLang, 'reminder.workout_skipped')
+            }
+        };
+    }
+
+    if (action === 'snooze') {
+        if (prevEstado === 'completado') {
+            return { status: 400, payload: { error: 'Completed workout cannot be postponed.', message: 'Completed workout cannot be postponed.' } };
+        }
+        const safeMins = Number.isInteger(Number(minutes)) && Number(minutes) >= 1 && Number(minutes) <= 240
+            ? Number(minutes)
+            : 15;
+        const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
+        const newStartMin = hhmmToMinutes(currentTimeInfo.hhmm) + safeMins;
+        if (newStartMin >= 1440) {
+            return {
+                status: 400,
+                payload: {
+                    error: 'Workout postponement cannot cross midnight (23:59).',
+                    message: 'Workout postponement cannot cross midnight (23:59).',
+                    code: 'WORKOUT_MIDNIGHT_CROSS'
+                }
+            };
+        }
+        const nextHhMm = formatClockMinutesModServer(newStartMin);
+        const duracionMin = normalizeWorkoutDurationMin(row.duracion_programada_min, resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60));
+        const keepActiveTiming = prevEstado === 'en_progreso' || prevEstado === 'pausado';
+        const nextEstado = prevEstado === 'omitido' ? 'programado' : prevEstado;
+
+        const outcome = await executeWorkoutScheduleSaveOrPostpone({
+            userId,
+            settings,
+            existingRow: row.id ? row : null,
+            excludeTemplateId: tplId,
+            targetFecha: fechaStr,
+            targetTitulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+            targetHoraTimeSql: `${nextHhMm}:00`,
+            targetHoraHhMm: nextHhMm,
+            targetDurMin: duracionMin,
+            targetEstado: nextEstado,
+            targetNotas: row.notas ?? null,
+            preserveTimingFields: keepActiveTiming,
+            conflictResolution: 'ask',
+            skipWorkoutOnKeepAgenda: false
+        });
+
+        if (outcome.status === 409) {
+            const conflictTargetId = row.id
+                ? String(row.id)
+                : (tplId ? `tpl:${fechaStr}:${tplId}` : targetInfo.rawTargetId);
+            if (allowConflictHttp409) {
+                return {
+                    status: 409,
+                    payload: {
+                        ...outcome.payload,
+                        conflict: true,
+                        workoutTargetId: conflictTargetId,
+                        offsetMinutes: safeMins,
+                        message: tServer(uiLang, 'reminder.workout_conflict')
+                    }
+                };
+            }
+            return {
+                status: 200,
+                payload: {
+                    ok: false,
+                    conflict: true,
+                    code: outcome.payload?.code || 'WORKOUT_AGENDA_CONFLICT',
+                    action: 'conflict',
+                    key,
+                    targetView: 'workout',
+                    workoutTargetId: conflictTargetId,
+                    offsetMinutes: safeMins,
+                    conflicts: outcome.payload?.conflicts || [],
+                    suggestedWorkoutSlots: outcome.payload?.suggestedWorkoutSlots || [],
+                    message: tServer(uiLang, 'reminder.workout_conflict')
+                }
+            };
+        }
+
+        if (outcome.status >= 400) {
+            return outcome;
+        }
+
+        if (key) {
+            await applyReminderSnoozeOrDismiss({
+                userId,
+                key,
+                type: 'workout',
+                refId: outcome.payload?.item?.id || row.id || null,
+                action: 'dismiss',
+                title,
+                message
+            });
+        }
+        return {
+            status: 200,
+            payload: {
+                ok: true,
+                key,
+                action: 'snoozed',
+                minutes: safeMins,
+                rescheduled: true,
+                newFecha: fechaStr,
+                newHora: nextHhMm,
+                item: outcome.payload?.item || null,
+                message: tServer(uiLang, 'reminder.postponed', { minutes: safeMins })
+            }
+        };
+    }
+
+    return null;
+}
+
 const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => {
     const key = typeof req.body.key === 'string' ? req.body.key.trim() : '';
     const rawAction = typeof forcedAction === 'string'
         ? forcedAction
         : (typeof req.body.action === 'string' ? req.body.action.trim().toLowerCase() : 'snooze');
+    const allowedWorkoutActions = new Set(['start_workout', 'finish_workout', 'skip_workout']);
     const action = rawAction === 'ack'
         ? 'ack'
-        : (rawAction === 'skip' ? 'skip' : (rawAction === 'dismiss' ? 'dismiss' : 'snooze'));
+        : (allowedWorkoutActions.has(rawAction)
+            ? rawAction
+            : (rawAction === 'skip' ? 'skip' : (rawAction === 'dismiss' ? 'dismiss' : 'snooze')));
     const type = typeof req.body.type === 'string' && req.body.type.trim() ? req.body.type.trim().slice(0, 30) : 'general';
     const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
     const uiLang = resolveRequestUiLang({ settings, req });
     const title = typeof req.body.title === 'string' ? req.body.title : tServer(uiLang, 'reminder.default_title');
     const message = typeof req.body.message === 'string' ? req.body.message : '';
     const refId = req.body.refId ? parseAgendaId(req.body.refId) : null;
+    const workoutTargetId = typeof req.body.workoutTargetId === 'string' ? req.body.workoutTargetId.trim().slice(0, 80) : null;
 
     if (!key || key.length > 120) {
         return res.status(400).send(tServer(uiLang, 'reminder.invalid_key'));
@@ -13438,6 +14091,38 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
     }
 
     try {
+        if (type === 'workout' && ['start_workout', 'finish_workout', 'skip_workout', 'skip', 'snooze'].includes(action)) {
+            const workoutOutcome = await executeWorkoutReminderAction({
+                userId: req.user.id,
+                settings,
+                uiLang,
+                key,
+                refId,
+                workoutTargetId,
+                action,
+                minutes: Number(req.body.minutes ?? 15),
+                title,
+                message,
+                allowConflictHttp409: true
+            });
+            if (workoutOutcome) {
+                return res.status(workoutOutcome.status).json(workoutOutcome.payload);
+            }
+        }
+        if (action === 'ack' && type === 'workout') {
+            const mKey = /^workout(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
+            if (mKey) {
+                await applyReminderSnoozeOrDismiss({
+                    userId: req.user.id,
+                    key: `workout:${mKey[1]}:${mKey[2]}`,
+                    type: 'workout',
+                    refId,
+                    action: 'ack',
+                    title,
+                    message
+                });
+            }
+        }
         if (action === 'skip' && refId) {
             await dbQueryAsync("UPDATE RegistrosAgenda SET estado = 'skipped', completada = 0, en_progreso_desde = NULL WHERE id = ?", [refId]);
         }
@@ -13459,7 +14144,9 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
                 snoozeUntil: null,
                 message: type === 'agenda'
                     ? tServer(uiLang, 'reminder.agenda_ack_success')
-                    : tServer(uiLang, 'reminder.ack_success')
+                    : (type === 'workout'
+                        ? tServer(uiLang, 'reminder.workout_ack_success')
+                        : tServer(uiLang, 'reminder.ack_success'))
             });
         }
         res.json({
@@ -13499,6 +14186,7 @@ const handleReminderExternalAction = async (req, res) => {
     const minutes = Number.isFinite(rawMins) && rawMins >= 1 && rawMins <= 240 ? Math.round(rawMins) : 15;
     const type = typeof src.type === 'string' && src.type.trim() ? src.type.trim().slice(0, 30) : 'general';
     const refId = parsePositiveInt(src.refId, null);
+    const workoutTargetId = typeof src.workoutTargetId === 'string' ? src.workoutTargetId.trim().slice(0, 80) : null;
     const title = typeof src.title === 'string' && src.title.trim() ? src.title.trim().slice(0, 140) : 'Reminder';
     const message = typeof src.message === 'string' ? src.message.trim().slice(0, 320) : '';
 
@@ -13556,6 +14244,25 @@ const handleReminderExternalAction = async (req, res) => {
             });
         }
 
+        if (type === 'workout' && ['start_workout', 'finish_workout', 'skip_workout', 'skip', 'snooze'].includes(action)) {
+            const workoutOutcome = await executeWorkoutReminderAction({
+                userId: effectiveUserId,
+                settings,
+                uiLang,
+                key,
+                refId,
+                workoutTargetId,
+                action,
+                minutes,
+                title,
+                message,
+                allowConflictHttp409: false
+            });
+            if (workoutOutcome) {
+                return res.status(workoutOutcome.status).json(workoutOutcome.payload);
+            }
+        }
+
         if ((action === 'complete_agenda' || action === 'complete') && refId) {
             await dbQueryAsync("UPDATE RegistrosAgenda SET estado = 'done', completada = 1, en_progreso_desde = NULL WHERE id = ?", [refId]);
             await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [refId]);
@@ -13572,6 +14279,20 @@ const handleReminderExternalAction = async (req, res) => {
         }
 
         if (action === 'ack') {
+            if (type === 'workout') {
+                const mKey = /^workout(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
+                if (mKey) {
+                    await applyReminderSnoozeOrDismiss({
+                        userId: effectiveUserId,
+                        key: `workout:${mKey[1]}:${mKey[2]}`,
+                        type: 'workout',
+                        refId,
+                        action: 'ack',
+                        title,
+                        message
+                    });
+                }
+            }
             const ackRes = await applyReminderSnoozeOrDismiss({
                 userId: effectiveUserId,
                 key,
@@ -13587,7 +14308,9 @@ const handleReminderExternalAction = async (req, res) => {
                 key: ackRes.key || key,
                 message: type === 'agenda'
                     ? tServer(uiLang, 'reminder.agenda_ack_success')
-                    : tServer(uiLang, 'reminder.ack_success')
+                    : (type === 'workout'
+                        ? tServer(uiLang, 'reminder.workout_ack_success')
+                        : tServer(uiLang, 'reminder.ack_success'))
             });
         }
 
@@ -18252,6 +18975,7 @@ module.exports = {
     computeSameDayCascadePostpone,
     zonedDateTimeToUtcMs,
     getLocalNowParts,
+    evaluateWorkoutReminders,
     computeCandidateReminders,
     evaluateAndDispatchUserReminders,
     runReminderSchedulerTick,

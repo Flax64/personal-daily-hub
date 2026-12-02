@@ -2226,7 +2226,14 @@
         ['Or pick a free time slot today:', 'O elige un horario libre hoy:'],
         ["Also mark today's workout as Skipped", 'Marcar también el entrenamiento de hoy como Omitido'],
         ['📅 Do Scheduled Agenda Activity', '📅 Hacer la actividad de la agenda'],
-        ['⏩ Shift Activities in This Block', '⏩ Recorrer actividades de este bloque']
+        ['⏩ Shift Activities in This Block', '⏩ Recorrer actividades de este bloque'],
+        ['Reminds you at this time exclusively to review or write in your Personal Journal.', 'Te recuerda a esta hora exclusivamente revisar o escribir en tu Diario Personal.'],
+        ['🔕 Pause workout reminders temporarily', '🔕 Pausar recordatorios de entrenamiento temporalmente'],
+        ['Alerts 15 min before · At exact start time · 10 min before finishing (in real active time).', 'Avisa 15 min antes · A la hora exacta · 10 min antes de terminar (en tiempo real activo).'],
+        ['🏋️ Configure Workout Schedule', '🏋️ Configurar horarios de entrenamiento'],
+        ['Open Workout', 'Abrir Entrenamiento'],
+        ['▶ Start', '▶ Iniciar'],
+        ['✅ Finish now', '✅ Terminar ahora']
     ];
 
     var EN_FROM_KEY = new Map();
@@ -2341,8 +2348,16 @@
             es: '<strong>Agenda Semanal</strong> — Alertas de Eventos y Tareas'
         },
         rem_word_title: {
-            en: '<strong>End-of-Day Word Notes Check</strong> (Journal &amp; English .docx)',
-            es: '<strong>Revisión Nocturna de Notas Word</strong> (Diario e Idiomas .docx)'
+            en: '<strong>📓 Daily Journal Check</strong> — Personal Journal notes',
+            es: '<strong>📓 Checar Diario (Journal)</strong> — Notas de tu Diario Personal'
+        },
+        rem_english_title: {
+            en: '<strong>📚 Language Study</strong> (English / Korean / Japanese)',
+            es: '<strong>📚 Estudiar Idiomas</strong> (Inglés / Coreano / Japonés)'
+        },
+        rem_workout_title: {
+            en: '<strong>🏋️ Workout Reminders</strong> — Automatic training alerts',
+            es: '<strong>🏋️ Entrenamiento (Workout)</strong> — Avisos automáticos de sesión'
         },
         gemini_perf_desc: {
             en: 'Connect your <strong>Google Gemini</strong> API key for contextual explanations, stanza-by-stanza song study, and interactive lessons (only active verified models appear in your selector), alongside an instant local pronunciation mode.',

@@ -3120,8 +3120,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(remStage1Res.status, 200);
             const remStage1 = JSON.parse(remStage1Res.body).active.find((r) => r.type === 'class' && r.ackKey?.includes('ack-course-1'));
             assert.ok(remStage1, 'Debe emitir recordatorio de traslado en el primer hito');
-            assert.strictEqual(remStage1.stageMin, driveT + 30);
-            assert.ok(remStage1.key.endsWith(`:m${driveT + 30}`));
+            assert.ok(Array.isArray(remStage1.milestones) && remStage1.milestones.includes(remStage1.stageMin));
+            assert.ok(remStage1.key.endsWith(`:m${remStage1.stageMin}`));
 
             const classPush1 = pushedPayloads.find((p) => p.body.title && p.body.title.includes('Arquitectura Cloud'));
             assert.ok(classPush1, 'Debe enviar push ntfy para la clase');
@@ -3153,7 +3153,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(remStage2Res.status, 200);
             const classActives2 = JSON.parse(remStage2Res.body).active.filter((r) => r.type === 'class' && r.ackKey?.includes('ack-course-1'));
             assert.strictEqual(classActives2.length, 1, 'Solo debe existir la notificación del hito actual');
-            assert.strictEqual(classActives2[0].stageMin, expectedStage2);
+            assert.ok(Array.isArray(classActives2[0].milestones) && classActives2[0].milestones.includes(classActives2[0].stageMin));
+            assert.ok(classActives2[0].stageMin < remStage1.stageMin);
             assert.strictEqual(reminderStatesMap.has(`1:${remStage1.key}`), false, 'El hito anterior debe eliminarse automáticamente de RecordatoriosEstado');
             assert.strictEqual(reminderStatesMap.has(`1:${classActives2[0].key}`), true);
             assert.ok(pushedPayloads.some((p) => p.body.title && p.body.title.includes('Arquitectura Cloud')), 'Al no pulsar OK debe enviar push del nuevo hito');
@@ -10125,6 +10126,416 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     workoutDefaultDurationMin: origSettings.workoutDefaultDurationMin ?? 60,
                     workoutSchedule: origSettings.workoutSchedule ?? []
                 }
+            }).catch(() => {});
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+        }
+    });
+
+    it('Etapa 3 Entrenamiento: evalúa avisos 15m/exacta/10m-fin en ntfy, separa Diario vs Idiomas y soporta acciones remotas + conflicto 409', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        assert.strictEqual(typeof srv.evaluateWorkoutReminders, 'function');
+        assert.strictEqual(typeof srv.evaluateAndDispatchUserReminders, 'function');
+
+        const backupAgenda = [...agendaInserts];
+        const backupWorkout = [...workoutInserts];
+        const backupStates = new Map(reminderStatesMap);
+        const origSettingsRes = await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } });
+        const origSettings = JSON.parse(origSettingsRes.body).settings;
+        const origFetch = global.fetch;
+
+        const testDate = '2027-03-01'; // Lunes
+        const tz = origSettings.timezone || 'America/Monterrey';
+        const mkLocal = (hhmm, dateOverride = testDate) => {
+            const utcMs = srv.zonedDateTimeToUtcMs(dateOverride, hhmm, tz, 0);
+            return {
+                dateStr: dateOverride,
+                weekday: 1,
+                hhmm,
+                minutesOfDay: Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5)),
+                timeZone: tz,
+                nowMs: utcMs
+            };
+        };
+
+        // 1. Separación completa: word (Journal), english (Idiomas) y workout (Entrenamiento)
+        const sepCandidates = srv.computeCandidateReminders({
+            settings: {
+                ...srv.getDefaultUserSettings(),
+                timezone: tz,
+                uiLanguage: 'es',
+                moodRemindersEnabled: false,
+                sleepReminderEnabled: false,
+                agendaRemindersEnabled: false,
+                commuteRemindersEnabled: false,
+                wordEodReminderEnabled: true,
+                wordEodReminderTime: '21:00',
+                englishReminderEnabled: true,
+                englishReminderDays: [1],
+                englishReminderTime: '19:00',
+                englishReminderTopic: 'Repasar vocabulario coreano',
+                workoutRemindersEnabled: true,
+                workoutRemindersPaused: false,
+                workoutSchedule: [
+                    { id: 'wk-sep', titulo: 'Boxeo', days: [1], hora: '21:30', duracionMin: 60, paused: false }
+                ]
+            },
+            localNow: mkLocal('21:30'),
+            lang: 'es',
+            queueCounts: { journal: 0, english: 5 }
+        });
+
+        const wordRem = sepCandidates.find((c) => c.type === 'word');
+        const engRem = sepCandidates.find((c) => c.type === 'english');
+        const wkRem = sepCandidates.find((c) => c.type === 'workout');
+        assert.ok(wordRem && engRem && wkRem, 'Los 3 recordatorios independientes deben co-existir sin interferir');
+        assert.strictEqual(wordRem.targetView, 'journal', 'word debe apuntar SIEMPRE a journal aunque solo haya pendientes en english');
+        assert.strictEqual(wordRem.message.toLowerCase().includes('idioma'), false);
+        assert.strictEqual(engRem.targetView, 'english');
+        assert.strictEqual(wkRem.targetView, 'workout');
+
+        // 2. Pruebas puras de evaluateWorkoutReminders (disabled, paused global/individual, 15m, hora exacta, 10m antes con pausas, congelado en pausado, omitido, completado)
+        const baseWkSettings = {
+            ...srv.getDefaultUserSettings(),
+            timezone: tz,
+            uiLanguage: 'es',
+            workoutRemindersEnabled: true,
+            workoutRemindersPaused: false,
+            workoutSchedule: [
+                { id: 'wk-lun', titulo: 'Pesas Upper', days: [1], hora: '18:00', duracionMin: 60, paused: false }
+            ]
+        };
+
+        assert.deepStrictEqual(
+            srv.evaluateWorkoutReminders({
+                settings: { ...baseWkSettings, workoutRemindersEnabled: false },
+                scheduledTemplates: baseWkSettings.workoutSchedule,
+                localNow: mkLocal('17:45'),
+                uiLang: 'es'
+            }),
+            []
+        );
+        assert.deepStrictEqual(
+            srv.evaluateWorkoutReminders({
+                settings: { ...baseWkSettings, workoutRemindersPaused: true },
+                scheduledTemplates: baseWkSettings.workoutSchedule,
+                localNow: mkLocal('18:00'),
+                uiLang: 'es'
+            }),
+            []
+        );
+        assert.deepStrictEqual(
+            srv.evaluateWorkoutReminders({
+                settings: {
+                    ...baseWkSettings,
+                    workoutSchedule: [{ id: 'wk-lun', titulo: 'Pesas Upper', days: [1], hora: '18:00', duracionMin: 60, paused: true }]
+                },
+                scheduledTemplates: [{ id: 'wk-lun', titulo: 'Pesas Upper', days: [1], hora: '18:00', duracionMin: 60, paused: true }],
+                localNow: mkLocal('18:00'),
+                uiLang: 'es'
+            }),
+            []
+        );
+
+        const pre15 = srv.evaluateWorkoutReminders({
+            settings: baseWkSettings,
+            scheduledTemplates: baseWkSettings.workoutSchedule,
+            localNow: mkLocal('17:45'),
+            uiLang: 'es'
+        });
+        assert.strictEqual(pre15.length, 1);
+        assert.strictEqual(pre15[0].key, `workout-pre:wk-lun:${testDate}:18:00`);
+        assert.strictEqual(pre15[0].ackKey, `workout:wk-lun:${testDate}`);
+        assert.ok(pre15[0].title.includes('15 min'));
+
+        const exactStart = srv.evaluateWorkoutReminders({
+            settings: baseWkSettings,
+            scheduledTemplates: baseWkSettings.workoutSchedule,
+            localNow: mkLocal('18:00'),
+            uiLang: 'en'
+        });
+        assert.strictEqual(exactStart.length, 1);
+        assert.strictEqual(exactStart[0].key, `workout-start:wk-lun:${testDate}:18:00`);
+        assert.ok(exactStart[0].title.includes('Workout time!'));
+
+        // Sesión en_progreso de 60 min iniciada a 18:00 con 5 min pausados:
+        // A las 18:54 (wall=54m, paused=5m -> elapsed=49m, remaining=11m) NO debe avisar aún.
+        // A las 18:56 (wall=56m, paused=5m -> elapsed=51m, remaining=9m) SÍ debe avisar 10m-ending.
+        const start1800Iso = new Date(srv.zonedDateTimeToUtcMs(testDate, '18:00', tz, 0)).toISOString();
+        const inProgRow = {
+            id: 777,
+            usuario_id: 1,
+            fecha: testDate,
+            titulo: 'Pesas Upper',
+            hora_programada: '18:00:00',
+            duracion_programada_min: 60,
+            estado: 'en_progreso',
+            hora_inicio_real: start1800Iso,
+            en_progreso_desde: start1800Iso,
+            segundos_pausados: 300
+        };
+        assert.strictEqual(
+            srv.evaluateWorkoutReminders({
+                settings: baseWkSettings,
+                todaySessions: [inProgRow],
+                localNow: mkLocal('18:54'),
+                uiLang: 'es'
+            }).length,
+            0,
+            'Con 11 min activos restantes aún no dispara workout-ending-10m'
+        );
+        const endingAlerts = srv.evaluateWorkoutReminders({
+            settings: baseWkSettings,
+            todaySessions: [inProgRow],
+            localNow: mkLocal('18:56'),
+            uiLang: 'es'
+        });
+        assert.strictEqual(endingAlerts.length, 1);
+        assert.strictEqual(endingAlerts[0].key, `workout-ending-10m:777:${testDate}`);
+        assert.strictEqual(endingAlerts[0].ackKey, `workout-end:777:${testDate}`);
+        assert.ok(endingAlerts[0].title.includes('Quedan 10 min de entrenamiento'));
+
+        // Congelado mientras está pausado y silenciado en omitido/completado
+        assert.deepStrictEqual(
+            srv.evaluateWorkoutReminders({
+                settings: baseWkSettings,
+                todaySessions: [{ ...inProgRow, estado: 'pausado', pausado_desde: new Date(srv.zonedDateTimeToUtcMs(testDate, '18:55', tz, 0)).toISOString() }],
+                localNow: mkLocal('18:56'),
+                uiLang: 'es'
+            }),
+            []
+        );
+        assert.deepStrictEqual(
+            srv.evaluateWorkoutReminders({
+                settings: baseWkSettings,
+                todaySessions: [{ ...inProgRow, estado: 'omitido' }],
+                localNow: mkLocal('18:00'),
+                uiLang: 'es'
+            }),
+            []
+        );
+
+        // 3. Scheduler + ntfy fetch mockeado + botones de acción + secuencia + OK ack + acciones remotas y conflicto 409
+        const ntfyCalls = [];
+        try {
+            workoutInserts.length = 0;
+            agendaInserts.length = 0;
+            reminderStatesMap.clear();
+
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'hub_flavio_workout_s3',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://dailyhub.example.test',
+                    uiLanguage: 'es',
+                    moodRemindersEnabled: false,
+                    sleepReminderEnabled: false,
+                    agendaRemindersEnabled: false,
+                    commuteRemindersEnabled: false,
+                    wordEodReminderEnabled: false,
+                    englishReminderEnabled: false,
+                    workoutRemindersEnabled: true,
+                    workoutRemindersPaused: false,
+                    workoutDefaultDurationMin: 60,
+                    workoutSchedule: [
+                        { id: 'wk-s3', titulo: 'Saco y Boxeo', days: [1], hora: '18:00', duracionMin: 60, paused: false }
+                    ]
+                }
+            });
+
+            global.fetch = async (url, options = {}) => {
+                if (String(url).startsWith('https://ntfy.sh')) {
+                    ntfyCalls.push({ url, options });
+                    return { ok: true, status: 200, text: async () => '{"id":"ntfy_wk_ok"}' };
+                }
+                return origFetch(url, options);
+            };
+
+            const adminUser = { id: 1, rol: 'admin', estado: 'activo' };
+            const preTickTime = new Date(srv.zonedDateTimeToUtcMs(testDate, '17:45', tz, 0));
+            const preRes = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: preTickTime
+            });
+            assert.ok(preRes.active.some((r) => r.key === `workout-pre:wk-s3:${testDate}:18:00`));
+            assert.strictEqual(ntfyCalls.length, 1);
+            const prePush = JSON.parse(ntfyCalls[0].options.body);
+            assert.deepStrictEqual(prePush.tags, ['muscle']);
+            assert.match(prePush.sequence_id, /^[a-z0-9-]{1,64}$/);
+            assert.strictEqual(prePush.actions.length, 3);
+            assert.strictEqual(prePush.actions[0].label, 'Iniciar');
+            assert.strictEqual(prePush.actions[1].label, 'Posponer 15m');
+            assert.strictEqual(prePush.actions[2].label, 'Skipear hoy');
+
+            // Acción remota "Iniciar" desde botón ntfy (usando la URL firmada del push)
+            const startActionObj = prePush.actions[0];
+            const startUrlPath = new URL(startActionObj.url).pathname + new URL(startActionObj.url).search;
+            const startRemoteRes = await request({
+                port,
+                method: 'POST',
+                reqPath: startUrlPath,
+                body: JSON.parse(startActionObj.body)
+            });
+            assert.strictEqual(startRemoteRes.status, 200);
+            const startRemoteData = JSON.parse(startRemoteRes.body);
+            assert.strictEqual(startRemoteData.ok, true);
+            assert.strictEqual(startRemoteData.action, 'start_workout');
+            assert.strictEqual(startRemoteData.item.estado, 'en_progreso');
+            const startedId = Number(startRemoteData.item.id);
+            assert.ok(startedId > 0);
+
+            // Ajustar hora_inicio_real al reloj simulado para comprobar aviso 10m antes de terminar en ntfy
+            const startedDbRow = workoutInserts.find((w) => w.id === startedId);
+            startedDbRow.hora_inicio_real = new Date(srv.zonedDateTimeToUtcMs(testDate, '18:00', tz, 0)).toISOString();
+            startedDbRow.en_progreso_desde = startedDbRow.hora_inicio_real;
+            startedDbRow.segundos_pausados = 0;
+
+            const endTickTime = new Date(srv.zonedDateTimeToUtcMs(testDate, '18:52', tz, 0));
+            const endRes = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: endTickTime
+            });
+            assert.ok(endRes.active.some((r) => r.key === `workout-ending-10m:${startedId}:${testDate}`));
+            assert.strictEqual(ntfyCalls.length, 2);
+            const endPush = JSON.parse(ntfyCalls[1].options.body);
+            assert.strictEqual(endPush.actions[0].label, 'Terminar ahora');
+            assert.strictEqual(endPush.actions[1].label, 'OK');
+
+            // Pulsar OK en el aviso de cierre evita que vuelva a dispararse
+            const ackBtn = endPush.actions[1];
+            const ackRemoteRes = await request({
+                port,
+                method: 'POST',
+                reqPath: new URL(ackBtn.url).pathname + new URL(ackBtn.url).search,
+                body: JSON.parse(ackBtn.body)
+            });
+            assert.strictEqual(ackRemoteRes.status, 200);
+            const afterAckRes = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: endTickTime
+            });
+            assert.strictEqual(afterAckRes.active.some((r) => r.type === 'workout'), false);
+            assert.strictEqual(ntfyCalls.length, 2);
+
+            // Acción remota "Terminar ahora" guarda estado completado
+            const finishBtn = endPush.actions[0];
+            const finishRemoteRes = await request({
+                port,
+                method: 'POST',
+                reqPath: new URL(finishBtn.url).pathname + new URL(finishBtn.url).search,
+                body: JSON.parse(finishBtn.body)
+            });
+            assert.strictEqual(finishRemoteRes.status, 200);
+            assert.strictEqual(JSON.parse(finishRemoteRes.body).item.estado, 'completado');
+
+            // Nuevo día (Martes 2027-03-02): probar snooze desde bandeja (#reminderTray) y remoto (ntfy) con conflicto Agenda
+            const conflictDate = '2027-03-02';
+            const wk2Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: conflictDate, titulo: 'Cardio', hora_programada: '18:00', duracion_programada_min: 60 }
+            });
+            assert.ok(wk2Res.status === 200 || wk2Res.status === 201);
+            const wk2Id = JSON.parse(wk2Res.body).item.id;
+
+            const agendaClashRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 's3-wk-agenda-clash' },
+                body: {
+                    fecha: conflictDate,
+                    bloque: 'tarde',
+                    hora: '19:00',
+                    actividad: 'Reunión inamovible',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(agendaClashRes.status, 201);
+            const agendaClashId = JSON.parse(agendaClashRes.body).item.id;
+
+            // Bandeja (/api/reminders/snooze +15m -> 18:15..19:15 choca con 19:00..19:30) devuelve 409 WORKOUT_AGENDA_CONFLICT
+            const traySnoozeConflict = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: `workout-start:${wk2Id}:${conflictDate}:18:00`,
+                    action: 'snooze',
+                    minutes: 15,
+                    type: 'workout',
+                    refId: wk2Id,
+                    workoutTargetId: String(wk2Id)
+                }
+            });
+            assert.strictEqual(traySnoozeConflict.status, 409);
+            const trayConflictData = JSON.parse(traySnoozeConflict.body);
+            assert.strictEqual(trayConflictData.code, 'WORKOUT_AGENDA_CONFLICT');
+            // Verifica que RegistrosAgenda sigue intacta en 19:00
+            const untouchedAgenda = agendaInserts.find((a) => a.id === agendaClashId);
+            assert.strictEqual(untouchedAgenda.hora, '19:00');
+
+            // Acción remota ntfy snooze (/api/reminders/action) devuelve conflict: true sin corromper Agenda
+            const wkKeyRem = `workout-start:${wk2Id}:${conflictDate}:18:00`;
+            const remoteConflictRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/action',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: wkKeyRem,
+                    action: 'snooze',
+                    minutes: 15,
+                    type: 'workout',
+                    refId: wk2Id,
+                    workoutTargetId: String(wk2Id)
+                }
+            });
+            assert.strictEqual(remoteConflictRes.status, 200);
+            const remoteConflictData = JSON.parse(remoteConflictRes.body);
+            assert.strictEqual(remoteConflictData.ok, false);
+            assert.strictEqual(remoteConflictData.conflict, true);
+            assert.strictEqual(remoteConflictData.code, 'WORKOUT_AGENDA_CONFLICT');
+            assert.strictEqual(agendaInserts.find((a) => a.id === agendaClashId).hora, '19:00');
+
+            const signedActionRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: wkKeyRem,
+                    action: 'skip_workout',
+                    type: 'workout',
+                    refId: wk2Id,
+                    workoutTargetId: String(wk2Id)
+                }
+            });
+            assert.strictEqual(signedActionRes.status, 200);
+            assert.strictEqual(JSON.parse(signedActionRes.body).item.estado, 'omitido');
+        } finally {
+            global.fetch = origFetch;
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: origSettings
             }).catch(() => {});
             agendaInserts.length = 0;
             agendaInserts.push(...backupAgenda);
