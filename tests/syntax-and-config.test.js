@@ -3758,3 +3758,131 @@ describe('Módulo de Entrenamiento (#view-workout): Etapa 2 Frontend, Cronómetr
         assert.match(weekWin.end, /^\d{4}-\d{2}-\d{2}$/);
     });
 });
+
+describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #view-inicio', () => {
+    it('expone sidebar admin-only-nav debajo de workout, #view-meals, #mealBreakConflictModal, tarjetas en #view-inicio, preserva #view-sueno intacto, CSS e i18n EN/ES', () => {
+        const indexHtml = readText('public/index.html');
+        const styleCss = readText('public/style.css');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        // 1. Botón de navegación en sidebar debajo de workout y restringido a admin
+        const workoutNavIdx = indexHtml.indexOf('data-view="workout"');
+        const mealsNavIdx = indexHtml.indexOf('data-view="meals"');
+        const journalNavIdx = indexHtml.indexOf('data-view="journal"');
+        assert.ok(workoutNavIdx > 0 && mealsNavIdx > workoutNavIdx && journalNavIdx > mealsNavIdx,
+            'El botón data-view="meals" debe ubicarse justo debajo de data-view="workout"');
+        const mealsBtnMatch = indexHtml.match(/<button[^>]*data-view="meals"[^>]*>/);
+        assert.ok(mealsBtnMatch && mealsBtnMatch[0].includes('admin-only-nav'),
+            'El botón de navegación de Comidas y Breaks debe llevar la clase admin-only-nav');
+
+        // 2. Elementos de #view-meals, #mealBreakConflictModal, #settingsMealsRulesBlock e integración en #view-inicio
+        for (const requiredId of [
+            'id="view-meals"',
+            'id="mealsTodayCard"',
+            'id="mealsMandatoryProgressBadge"',
+            'id="mealsBreaksSummaryBadge"',
+            'id="mealsMandatoryTodayList"',
+            'id="mealsBreaksTodayList"',
+            'id="mealBreakPostponeControls"',
+            'id="mealBreakTodayForm"',
+            'id="mealsScheduleCard"',
+            'id="mandatoryMealsScheduleForm"',
+            'id="btnSaveMandatoryMeals"',
+            'id="breakNapScheduleForm"',
+            'id="breakNapScheduleList"',
+            'id="mealBreakConflictModal"',
+            'id="btnMealBreakConflictKeepAgenda"',
+            'id="btnMealBreakConflictShiftBlock"',
+            'id="btnMealBreakConflictCancel"',
+            'id="settingsMealsRulesBlock"',
+            'id="setMealRemindersEnabled"',
+            'id="setMealRemindersPaused"',
+            'id="btnSettingsGoMealsSchedule"',
+            'id="homeWorkoutSummary"',
+            'id="homeMealsSummary"'
+        ]) {
+            assert.ok(indexHtml.includes(requiredId), `public/index.html debe incluir ${requiredId}`);
+        }
+
+        // Accesos directos en #view-inicio hacia workout y meals
+        const inicioStart = indexHtml.indexOf('id="view-inicio"');
+        const inicioEnd = indexHtml.indexOf('id="view-mood"', inicioStart);
+        assert.ok(inicioStart > 0 && inicioEnd > inicioStart);
+        const inicioHtml = indexHtml.slice(inicioStart, inicioEnd);
+        assert.ok(inicioHtml.includes('id="homeWorkoutSummary"') && inicioHtml.includes('id="homeMealsSummary"'));
+        assert.match(inicioHtml, /class="shortcut-card admin-only-nav"[^>]*data-go-view="workout"/);
+        assert.match(inicioHtml, /class="shortcut-card admin-only-nav"[^>]*data-go-view="meals"/);
+
+        // 3. Cero IDs duplicados y cero scripts inline en public/index.html
+        const allIds = [...indexHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+        const dupIds = allIds.filter((v, i) => allIds.indexOf(v) !== i);
+        assert.deepEqual(dupIds, [], `IDs duplicados en public/index.html: ${dupIds.join(', ')}`);
+        assert.equal(/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(indexHtml), false);
+
+        // 4. Preservación total de #view-sueno (sueño nocturno / desvelos intactos)
+        const suenoStart = indexHtml.indexOf('id="view-sueno"');
+        const suenoEnd = indexHtml.indexOf('id="view-workout"', suenoStart);
+        assert.ok(suenoStart > 0 && suenoEnd > suenoStart);
+        const suenoHtml = indexHtml.slice(suenoStart, suenoEnd);
+        for (const sleepToken of [
+            'id="sleepForm"',
+            'id="sleepTipoRegistro"',
+            'id="sleepModePills"',
+            'id="sleepDate"',
+            'id="sleepTime"',
+            'id="wakeupTime"',
+            'id="sleepEsDesvelo"',
+            'id="sleepStillAwake"',
+            'id="quality-sleep"',
+            'id="sleepMotivoDesvelo"',
+            'id="btn-save-sleep"',
+            'id="sleepTodaySummary"'
+        ]) {
+            assert.ok(suenoHtml.includes(sleepToken), `#view-sueno debe conservar intacto ${sleepToken}`);
+        }
+
+        // 5. CSS responsivo y llaves balanceadas
+        for (const cssTok of ['.meals-top-grid', '.meals-kpi-strip', '.mandatory-meals-edit-grid', '.meal-mandatory-badge', '.meal-nap-break-badge', '.meals-sleep-isolation-note']) {
+            assert.ok(styleCss.includes(cssTok), `public/style.css debe definir ${cssTok}`);
+        }
+
+        // 6. Integración en frontend.js (VALID_VIEWS, SSE, cargarInicioResumen, initMealsHandlers)
+        assert.match(frontendJs, /VALID_VIEWS\s*=\s*new Set\(\[[^\]]*'meals'/);
+        assert.match(frontendJs, /REALTIME_SYNC_SCOPES\s*=\s*\[[^\]]*'meals'/);
+        assert.ok(frontendJs.includes('initMealsHandlers();'), 'initApp debe invocar initMealsHandlers()');
+        for (const fnName of [
+            'cargarMealsVista',
+            'renderMealsTodayCard',
+            'renderMealsScheduleCardUI',
+            'openMealBreakConflictModal',
+            'submitMealBreakMutation',
+            'initMealsHandlers',
+            'runMealBreakTrayAction',
+            'hhmmToMinutes'
+        ]) {
+            assert.match(frontendJs, new RegExp(`function\\s+${fnName}\\s*\\(`), `frontend.js debe declarar ${fnName}`);
+        }
+
+        // 7. Claves bilingües EN/ES en public/i18n.js y lib/server-i18n.js
+        assert.ok(i18nJs.includes("['Meals, Breaks & Naps', 'Comer, Breaks y Siestas']"));
+        assert.ok(i18nJs.includes("['🍽️ Meals & Breaks', '🍽️ Comidas y Breaks']"));
+        for (const key of [
+            'category.meals',
+            'action.complete_meal',
+            'action.open_meals',
+            'meals.meal_pre_title',
+            'meals.meal_start_title',
+            'meals.break_start_title',
+            'meals.nap_pre_title',
+            'meals.nap_start_title',
+            'reminder.meal_completed',
+            'reminder.meal_ack_success',
+            'reminder.meal_conflict'
+        ]) {
+            assert.ok(serverI18n.DICTIONARIES.en[key], `Falta clave EN en server-i18n: ${key}`);
+            assert.ok(serverI18n.DICTIONARIES.es[key], `Falta clave ES en server-i18n: ${key}`);
+        }
+    });
+});

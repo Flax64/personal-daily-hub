@@ -56,6 +56,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
     const agendaInserts = [];
     const workoutInserts = [];
     let workoutIdSeq = 1;
+    const mealBreakInserts = [];
+    let mealBreakIdSeq = 1;
     const syncRevisions = {
         mood: 1,
         sleep: 1,
@@ -65,7 +67,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         settings: 1,
         music: 1,
         journal: 1,
-        workout: 1
+        workout: 1,
+        meals: 1
     };
     const userSettingsMap = new Map();
     const reminderStatesMap = new Map();
@@ -563,7 +566,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
                 if (normalized.startsWith("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ?")) {
                     const targetRefId = Number(params[0]);
-                    const targetTipo = normalized.includes("tipo = 'workout'") ? 'workout' : 'agenda';
+                    const targetTipo = normalized.includes("tipo = 'workout'")
+                        ? 'workout'
+                        : (normalized.includes("tipo = 'meals'") ? 'meals' : 'agenda');
                     for (const val of reminderStatesMap.values()) {
                         if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             val.estado = 'dismissed';
@@ -574,7 +579,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
                 if (normalized.startsWith('DELETE FROM RecordatoriosEstado WHERE ref_id = ?')) {
                     const targetRefId = Number(params[0]);
-                    const targetTipo = normalized.includes("tipo = 'workout'") ? 'workout' : 'agenda';
+                    const targetTipo = normalized.includes("tipo = 'workout'")
+                        ? 'workout'
+                        : (normalized.includes("tipo = 'meals'") ? 'meals' : 'agenda');
                     for (const [k, val] of reminderStatesMap.entries()) {
                         if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             reminderStatesMap.delete(k);
@@ -637,6 +644,72 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     const [uid, begin, end] = params;
                     const rows = workoutInserts
                         .filter((w) => w.usuario_id === Number(uid) && w.fecha >= begin && w.fecha <= end)
+                        .sort((a, b) =>
+                            String(a.fecha).localeCompare(String(b.fecha)) ||
+                            String(a.hora_programada).localeCompare(String(b.hora_programada)) ||
+                            a.id - b.id
+                        );
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO RegistrosMealBreak')) {
+                    const newRow = {
+                        id: mealBreakIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        fecha: params[1],
+                        tipo: params[2] || 'break',
+                        slot_clave: params[3] ?? null,
+                        titulo: params[4] || 'Break',
+                        hora_programada: params[5],
+                        duracion_min: Number(params[6]) || 20,
+                        estado: params[7] || 'programado',
+                        hora_inicio_real: params[8] ?? null,
+                        hora_fin_real: params[9] ?? null,
+                        notas: params[10] ?? null,
+                        creado_en: '2026-12-02 10:00:00',
+                        actualizado_en: '2026-12-02 10:00:00'
+                    };
+                    mealBreakInserts.push(newRow);
+                    return finish(null, { insertId: newRow.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE RegistrosMealBreak SET')) {
+                    const id = Number(params[10]);
+                    const uid = Number(params[11]);
+                    const row = mealBreakInserts.find((m) => m.id === id && m.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.fecha = params[0];
+                    row.tipo = params[1];
+                    row.slot_clave = params[2] ?? null;
+                    row.titulo = params[3];
+                    row.hora_programada = params[4];
+                    row.duracion_min = Number(params[5]) || 20;
+                    row.estado = params[6];
+                    row.hora_inicio_real = params[7] ?? null;
+                    row.hora_fin_real = params[8] ?? null;
+                    row.notas = params[9] ?? null;
+                    row.actualizado_en = '2026-12-02 10:05:00';
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM RegistrosMealBreak WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = mealBreakInserts.findIndex((m) => m.id === Number(id) && m.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    mealBreakInserts.splice(idx, 1);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosMealBreak') && normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const row = mealBreakInserts.find((m) => m.id === Number(id) && m.usuario_id === Number(uid));
+                    return finish(null, row ? [{ ...row }] : []);
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosMealBreak') && normalized.includes('WHERE usuario_id = ? AND fecha BETWEEN ? AND ?')) {
+                    const [uid, begin, end] = params;
+                    const rows = mealBreakInserts
+                        .filter((m) => m.usuario_id === Number(uid) && m.fecha >= begin && m.fecha <= end)
                         .sort((a, b) =>
                             String(a.fecha).localeCompare(String(b.fecha)) ||
                             String(a.hora_programada).localeCompare(String(b.hora_programada)) ||
@@ -10606,6 +10679,287 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     workoutSchedule: origSettings.workoutSchedule ?? []
                 }
             }).catch(() => {});
+        }
+    });
+
+    it('Módulo Comer, Breaks y Siestas (meals): RBAC, 3 comidas obligatorias, siestas como break, anti-empalmes 3 vías y ntfy EN/ES', async () => {
+        const srv = require('../server.js');
+        const origFetch = global.fetch;
+        const backupAgenda = agendaInserts.map((x) => ({ ...x }));
+        const backupWorkout = workoutInserts.map((x) => ({ ...x }));
+        const backupMealBreak = mealBreakInserts.map((x) => ({ ...x }));
+        const backupStates = new Map([...reminderStatesMap.entries()].map(([k, v]) => [k, { ...v }]));
+        const origSettingsRes = await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } });
+        assert.strictEqual(origSettingsRes.status, 200);
+        const origSettings = JSON.parse(origSettingsRes.body);
+
+        try {
+            // 1. RBAC: psiquiatra recibe 403 en todos los endpoints de meals y sync/revisions oculta meals
+            const psychChecks = [
+                { method: 'GET', reqPath: '/api/get-meals-breaks?begin=2027-04-05&end=2027-04-05' },
+                { method: 'POST', reqPath: '/api/meals-breaks/save-day', body: { fecha: '2027-04-05', tipo: 'break', hora_programada: '16:00' } },
+                { method: 'POST', reqPath: '/api/meals-breaks/1/start', body: {} },
+                { method: 'POST', reqPath: '/api/meals-breaks/1/complete', body: {} },
+                { method: 'POST', reqPath: '/api/meals-breaks/1/postpone', body: { offsetMinutes: 15 } },
+                { method: 'POST', reqPath: '/api/meals-breaks/1/skip', body: {} },
+                { method: 'DELETE', reqPath: '/api/meals-breaks/1' }
+            ];
+            for (const chk of psychChecks) {
+                const forb = await request({ port, method: chk.method, reqPath: chk.reqPath, headers: { Cookie: medicoCookie }, body: chk.body ?? null });
+                assert.strictEqual(forb.status, 403, `Psiquiatra debe recibir 403 en ${chk.method} ${chk.reqPath}`);
+            }
+            const adminRevs = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+            const psychRevs = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: medicoCookie } })).body).revisions;
+            assert.strictEqual(typeof adminRevs.meals, 'number');
+            assert.strictEqual(psychRevs.meals, undefined, 'Psiquiatra no debe recibir scope meals');
+
+            // 2. Obligatoriedad de 3 comidas diarias: rechazar < 3 comidas o comidas empalmadas
+            const lessThan3Res = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    mandatoryMealsSchedule: [
+                        { slot: 'breakfast', titulo: 'Desayuno', hora: '08:00', duracionMin: 40 },
+                        { slot: 'lunch', titulo: 'Comida', hora: '14:00', duracionMin: 50 }
+                    ]
+                }
+            });
+            assert.strictEqual(lessThan3Res.status, 400);
+
+            const overlapMealsRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    mandatoryMealsSchedule: [
+                        { slot: 'breakfast', titulo: 'Desayuno', hora: '08:30', duracionMin: 60 },
+                        { slot: 'lunch', titulo: 'Comida', hora: '09:00', duracionMin: 45 },
+                        { slot: 'dinner', titulo: 'Cena', hora: '20:30', duracionMin: 40 }
+                    ]
+                }
+            });
+            assert.strictEqual(overlapMealsRes.status, 400);
+
+            // Guardar 3 comidas obligatorias + 1 break (YouTube) + 1 siesta (nap, cuenta como break)
+            const saveCfgRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    mealRemindersEnabled: true,
+                    mealRemindersPaused: false,
+                    mandatoryMealsSchedule: [
+                        { slot: 'breakfast', titulo: 'Desayuno', hora: '08:30', duracionMin: 40 },
+                        { slot: 'lunch', titulo: 'Comida', hora: '14:00', duracionMin: 50 },
+                        { slot: 'dinner', titulo: 'Cena', hora: '20:30', duracionMin: 40 }
+                    ],
+                    breakAndNapSchedule: [
+                        { id: 'brk-yt', tipo: 'break', titulo: 'Ver YouTube / Despeje', days: [1, 3, 5], hora: '16:30', duracionMin: 20, paused: false },
+                        { id: 'nap-pm', tipo: 'nap', titulo: 'Siesta breve', days: [1], hora: '15:30', duracionMin: 25, paused: false }
+                    ]
+                }
+            });
+            assert.strictEqual(saveCfgRes.status, 200);
+            const savedCfg = JSON.parse(saveCfgRes.body).settings;
+            assert.strictEqual(savedCfg.mandatoryMealsSchedule.length, 3);
+            assert.strictEqual(savedCfg.breakAndNapSchedule.length, 2);
+            assert.strictEqual(savedCfg.breakAndNapSchedule[1].tipo, 'nap');
+            assert.strictEqual(savedCfg.breakAndNapSchedule[1].countsAsBreak, true);
+
+            // Lunes 2027-04-05: 3 comidas + 1 siesta (25m) + 1 break (20m) => breaksCount=2, totalBreakMinutes=45
+            const testMonday = '2027-04-05';
+            const getDayRes = await request({
+                port,
+                reqPath: `/api/get-meals-breaks?begin=${testMonday}&end=${testMonday}`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(getDayRes.status, 200);
+            const getDayJson = JSON.parse(getDayRes.body);
+            assert.strictEqual(getDayJson.summary.mealsTotal, 3);
+            assert.strictEqual(getDayJson.summary.breaksOnlyCount, 1);
+            assert.strictEqual(getDayJson.summary.napsCount, 1);
+            assert.strictEqual(getDayJson.summary.breaksCount, 2);
+            assert.strictEqual(getDayJson.summary.totalBreakMinutes, 45);
+
+            // Prohibido skipear o eliminar comidas obligatorias (400), permitido para break y nap (200)
+            const skipMealRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/meal:${testMonday}:lunch/skip`,
+                headers: { Cookie: adminCookie },
+                body: {}
+            });
+            assert.strictEqual(skipMealRes.status, 400);
+
+            const delMealRes = await request({
+                port,
+                method: 'DELETE',
+                reqPath: `/api/meals-breaks/meal:${testMonday}:breakfast`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(delMealRes.status, 400);
+
+            const startLunchRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/meal:${testMonday}:lunch/start`,
+                headers: { Cookie: adminCookie },
+                body: {}
+            });
+            assert.strictEqual(startLunchRes.status, 200);
+            const lunchRowId = JSON.parse(startLunchRes.body).item.id;
+            assert.ok(lunchRowId > 0);
+            assert.strictEqual((await request({ port, method: 'DELETE', reqPath: `/api/meals-breaks/${lunchRowId}`, headers: { Cookie: adminCookie } })).status, 400);
+
+            // 3. Anti-empalmes de 3 vías (Agenda ↔ Workout ↔ Meal/Break/Nap)
+            // 3a. Agenda sobre comida obligatoria (08:40), break (16:35) y siesta (15:40) => 409 AGENDA_TIME_CONFLICT
+            for (const clashHora of ['08:40', '16:35', '15:40']) {
+                const agClash = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/insert-agenda',
+                    headers: { Cookie: adminCookie, 'X-Idempotency-Key': `ag-mb-${clashHora}` },
+                    body: { fecha: testMonday, hora: clashHora, actividad: 'Reunión choque', duracion_min: 20 }
+                });
+                assert.strictEqual(agClash.status, 409, `Agenda a las ${clashHora} debe devolver 409`);
+                assert.strictEqual(JSON.parse(agClash.body).code, 'AGENDA_TIME_CONFLICT');
+            }
+
+            // 3b. Workout sobre comida (14:15), break (16:30) y siesta (15:30) => 409 WORKOUT_MEAL_BREAK_CONFLICT
+            for (const wkHora of ['14:15', '16:30', '15:30']) {
+                const wkClash = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/workout/save-day',
+                    headers: { Cookie: adminCookie },
+                    body: { fecha: testMonday, titulo: 'Cardio', hora_programada: wkHora, duracion_programada_min: 45 }
+                });
+                assert.strictEqual(wkClash.status, 409, `Workout a las ${wkHora} debe devolver 409`);
+                assert.strictEqual(JSON.parse(wkClash.body).code, 'WORKOUT_MEAL_BREAK_CONFLICT');
+            }
+
+            // 3c. Skip + Delete válidos para break/nap puntuales
+            const saveAdHocBreak = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: testMonday, tipo: 'break', titulo: 'Café breve', hora_programada: '11:00', duracion_min: 15 }
+            });
+            assert.strictEqual(saveAdHocBreak.status, 201);
+            const adHocId = JSON.parse(saveAdHocBreak.body).item.id;
+            assert.strictEqual((await request({ port, method: 'POST', reqPath: `/api/meals-breaks/${adHocId}/skip`, headers: { Cookie: adminCookie }, body: {} })).status, 200);
+            assert.strictEqual((await request({ port, method: 'DELETE', reqPath: `/api/meals-breaks/${adHocId}`, headers: { Cookie: adminCookie } })).status, 200);
+
+            // 3d. Posponer cena (20:30 -> 21:00, 40m) choca con Agenda 21:15 -> 409 MEAL_BREAK_AGENDA_CONFLICT; shift_agenda_block recorre Agenda
+            const agNightRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'ag-night-meal-shift' },
+                body: { fecha: testMonday, bloque: 'noche', hora: '21:15', actividad: 'Lectura noche', duracion_min: 30 }
+            });
+            assert.strictEqual(agNightRes.status, 201);
+            const agNightId = JSON.parse(agNightRes.body).item.id;
+
+            const dinnerPostponeConflict = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/meal:${testMonday}:dinner/postpone`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 30 }
+            });
+            assert.strictEqual(dinnerPostponeConflict.status, 409);
+            assert.strictEqual(JSON.parse(dinnerPostponeConflict.body).code, 'MEAL_BREAK_AGENDA_CONFLICT');
+
+            const dinnerPostponeShift = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/meal:${testMonday}:dinner/postpone`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 30, conflictResolution: 'shift_agenda_block' }
+            });
+            assert.strictEqual(dinnerPostponeShift.status, 201);
+            const shiftBody = JSON.parse(dinnerPostponeShift.body);
+            assert.strictEqual(shiftBody.action, 'shifted_agenda_block');
+            assert.strictEqual(shiftBody.item.hora, '21:00');
+            assert.strictEqual(agendaInserts.find((a) => a.id === agNightId).hora, '21:40');
+
+            // 4. Recordatorios evaluateMealBreakReminders + ntfy sequence_id válido en EN y ES
+            const ntfyCalls = [];
+            global.fetch = async (url, options = {}) => {
+                if (String(url).startsWith('https://ntfy.sh')) {
+                    ntfyCalls.push({ url, options });
+                    return { ok: true, status: 200, text: async () => '{"id":"ntfy_meal_ok"}' };
+                }
+                return origFetch(url, options);
+            };
+
+            const tz = 'America/Monterrey';
+            const enCands = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false },
+                todayItems: mealBreakInserts.filter((m) => m.fecha === testMonday),
+                nowMs: srv.zonedDateTimeToUtcMs(testMonday, '15:15', tz, 0),
+                uiLang: 'en'
+            });
+            assert.ok(enCands.some((c) => c.mealKind === 'nap' && c.mealStage === 'pre' && c.title.includes('Nap')));
+
+            const esCands = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false },
+                todayItems: mealBreakInserts.filter((m) => m.fecha === testMonday),
+                nowMs: srv.zonedDateTimeToUtcMs(testMonday, '16:30', tz, 0),
+                uiLang: 'es'
+            });
+            assert.ok(esCands.some((c) => c.mealKind === 'break' && c.mealStage === 'start' && c.title.includes('Break')));
+
+            await srv.sendPhonePushViaNtfy({
+                settings: {
+                    ...savedCfg,
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'dailyhub_test_meals_topic_2027',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://dailyhub.example.test'
+                },
+                reminder: { ...esCands[0], lang: 'es' },
+                baseUrl: 'https://dailyhub.example.test',
+                userId: 1,
+                lang: 'es'
+            });
+            assert.strictEqual(ntfyCalls.length, 1);
+            const mealPush = JSON.parse(ntfyCalls[0].options.body);
+            assert.match(mealPush.sequence_id, /^[a-z0-9-]{1,64}$/);
+            assert.strictEqual(mealPush.actions[0].label, 'Completar');
+        } finally {
+            global.fetch = origFetch;
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    ...origSettings,
+                    mealRemindersEnabled: origSettings.mealRemindersEnabled ?? false,
+                    mealRemindersPaused: origSettings.mealRemindersPaused ?? false,
+                    mandatoryMealsConfigured: origSettings.mandatoryMealsConfigured ?? false,
+                    mandatoryMealsSchedule: origSettings.mandatoryMealsSchedule,
+                    breakAndNapSchedule: origSettings.breakAndNapSchedule ?? []
+                }
+            }).catch(() => {});
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
         }
     });
 

@@ -14103,3 +14103,220 @@ body.agenda-dragging-active {
         font-size: 2rem;
     }
 }
+
+/* ==========================================
+   MÓDULO DE COMER, BREAKS Y SIESTAS (#view-meals)
+   ========================================== */
+.meals-top-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 18px;
+    align-items: start;
+}
+
+.meals-today-card,
+.meals-schedule-card {
+    min-width: 0;
+}
+
+.meals-kpi-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.sleep-kpi-pill.is-mandatory {
+    border-color: var(--brand-primary);
+    color: var(--brand-primary);
+}
+
+.meals-subsection {
+    margin-top: 12px;
+}
+
+.meals-subsection-title {
+    margin: 0 0 8px;
+    font-size: 0.95rem;
+    color: var(--text-primary);
+}
+
+.meals-subsection-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 14px 0 8px;
+    flex-wrap: wrap;
+}
+
+.meals-subsection-head h4 {
+    margin: 0;
+    font-size: 0.95rem;
+}
+
+.meals-today-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.meal-item-card {
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 12px 14px;
+    background: var(--bg-soft, #f9fafb);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.meal-item-card.is-completado {
+    border-color: rgba(34, 197, 94, 0.45);
+}
+
+.meal-item-card.is-omitido {
+    opacity: 0.65;
+}
+
+.meal-item-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.meal-item-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.meal-mandatory-badge,
+.meal-nap-break-badge,
+.meal-break-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.meal-mandatory-badge {
+    background: color-mix(in srgb, var(--brand-primary) 14%, transparent);
+    color: var(--brand-primary);
+    border: 1px solid color-mix(in srgb, var(--brand-primary) 35%, transparent);
+}
+
+.meal-nap-break-badge {
+    background: rgba(139, 92, 246, 0.14);
+    color: #6d28d9;
+    border: 1px solid rgba(139, 92, 246, 0.35);
+}
+
+.meal-break-badge {
+    background: rgba(14, 165, 233, 0.12);
+    color: #0369a1;
+    border: 1px solid rgba(14, 165, 233, 0.3);
+}
+
+[data-theme="dark"] .meal-item-card {
+    background: rgba(255, 255, 255, 0.03);
+}
+
+[data-theme="dark"] .meal-nap-break-badge {
+    color: #c4b5fd;
+}
+
+[data-theme="dark"] .meal-break-badge {
+    color: #7dd3fc;
+}
+
+.meal-item-meta {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.meal-item-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.meals-sleep-isolation-note {
+    margin: 10px 0 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px dashed color-mix(in srgb, var(--brand-primary) 45%, transparent);
+    background: color-mix(in srgb, var(--brand-primary) 8%, transparent);
+    font-size: 0.84rem;
+    color: var(--text-primary);
+}
+
+.mandatory-meals-edit-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.mandatory-meal-row {
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.mandatory-meal-row-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.mandatory-meal-inputs {
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.7fr);
+    gap: 8px;
+}
+
+.mandatory-meal-inputs input {
+    min-width: 0;
+}
+
+.home-workout-meta,
+.home-meals-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+@media (max-width: 960px) {
+    .meals-top-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 640px) {
+    .mandatory-meal-inputs {
+        grid-template-columns: 1fr;
+    }
+
+    .meal-item-actions {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .meal-item-actions button {
+        width: 100%;
+    }
+}
