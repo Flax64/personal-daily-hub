@@ -3557,14 +3557,16 @@ describe('Módulo de Entrenamiento (#view-workout): Etapa 2 Frontend, Cronómetr
         const i18n = sandboxWin.DailyHubI18n;
 
         i18n.setLang('es', { silent: true });
-        assert.strictEqual(i18n.translateText('🏋️ Workout'), '🏋️ Entrenamiento');
+        assert.strictEqual(i18n.translateText('Workout'), 'Entrenamiento');
+        assert.strictEqual(i18n.translateText('Meals & Breaks'), 'Comidas y Breaks');
         assert.strictEqual(i18n.translateText('▶ Start (In Progress)'), '▶ Iniciar (En progreso)');
         assert.strictEqual(i18n.translateText('📅 Do Scheduled Agenda Activity'), '📅 Hacer la actividad de la agenda');
         assert.strictEqual(i18n.translateText('⏩ Shift Activities in This Block'), '⏩ Recorrer actividades de este bloque');
         assert.strictEqual(i18n.workoutStatusLabel('en_progreso'), 'En progreso');
 
         i18n.setLang('en', { silent: true });
-        assert.strictEqual(i18n.translateText('🏋️ Entrenamiento'), '🏋️ Workout');
+        assert.strictEqual(i18n.translateText('Entrenamiento'), 'Workout');
+        assert.strictEqual(i18n.translateText('Comidas y Breaks'), 'Meals & Breaks');
         assert.strictEqual(i18n.translateText('⚠️ Empalme de Entrenamiento con Agenda'), '⚠️ Schedule Conflict with Agenda');
         assert.strictEqual(i18n.workoutStatusLabel('completado'), 'Completed');
 
@@ -3796,6 +3798,17 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
         assert.ok(mealsBtnMatch && mealsBtnMatch[0].includes('admin-only-nav'),
             'El botón de navegación de Comidas y Breaks debe llevar la clase admin-only-nav');
 
+        // 1b. Ningún .nav-label del sidebar debe duplicar emojis junto a su .nav-icon SVG (especialmente workout y meals)
+        const navBlockMatch = indexHtml.match(/<nav class="sidebar-nav">[\s\S]*?<\/nav>/);
+        assert.ok(navBlockMatch, 'public/index.html debe contener <nav class="sidebar-nav">');
+        const workoutNavSection = indexHtml.match(/<button[^>]*data-view="workout"[^>]*>[\s\S]*?<span class="nav-label">([^<]*)<\/span>/);
+        const mealsNavSection = indexHtml.match(/<button[^>]*data-view="meals"[^>]*>[\s\S]*?<span class="nav-label">([^<]*)<\/span>/);
+        assert.strictEqual(workoutNavSection?.[1], 'Workout', 'data-view="workout" no debe duplicar 🏋️ en .nav-label');
+        assert.strictEqual(mealsNavSection?.[1], 'Meals &amp; Breaks', 'data-view="meals" no debe duplicar 🍽️ en .nav-label');
+        for (const lblMatch of navBlockMatch[0].matchAll(/<span class="nav-label">([^<]*)<\/span>/g)) {
+            assert.equal(/[🏋️🍽️]/.test(lblMatch[1]), false, `Sidebar .nav-label no debe incluir emojis duplicados: ${lblMatch[1]}`);
+        }
+
         // 2. Elementos de #view-meals, #mealBreakConflictModal, #settingsMealsRulesBlock e integración en #view-inicio
         for (const requiredId of [
             'id="view-meals"',
@@ -3879,6 +3892,11 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
         for (const cssTok of ['.meals-top-grid', '.meals-kpi-strip', '.mandatory-meals-edit-grid', '.meal-mandatory-badge', '.meal-nap-break-badge', '.meals-sleep-isolation-note']) {
             assert.ok(styleCss.includes(cssTok), `public/style.css debe definir ${cssTok}`);
         }
+        assert.match(styleCss, /\.mandatory-meal-time-pair\s*\{[\s\S]*?repeat\(2,\s*minmax\(132px,\s*1fr\)\)/);
+        assert.match(styleCss, /\.meal-item-actions\s*>\s*button[\s\S]*?flex:\s*1\s+1\s+120px/);
+        assert.match(styleCss, /\.meals-ending-lead-controls\s*\{[\s\S]*?flex-wrap:\s*nowrap/);
+        assert.match(styleCss, /@media\s*\(\s*max-width:\s*1024px\s*\)\s*\{[\s\S]*?\.meals-top-grid/);
+        assert.match(styleCss, /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?\.meal-item-actions\s*\{[\s\S]*?grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
 
         // 6. Integración en frontend.js (VALID_VIEWS, SSE, cargarInicioResumen, initMealsHandlers)
         assert.match(frontendJs, /VALID_VIEWS\s*=\s*new Set\(\[[^\]]*'meals'/);
@@ -3898,8 +3916,11 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
         }
 
         // 7. Claves bilingües EN/ES en public/i18n.js y lib/server-i18n.js
+        assert.ok(i18nJs.includes("['Workout', 'Entrenamiento']"));
+        assert.ok(i18nJs.includes("['Meals & Breaks', 'Comidas y Breaks']"));
+        assert.equal(i18nJs.includes("['🏋️ Workout', '🏋️ Entrenamiento']"), false);
+        assert.equal(i18nJs.includes("['🍽️ Meals & Breaks', '🍽️ Comidas y Breaks']"), false);
         assert.ok(i18nJs.includes("['Meals, Breaks & Naps', 'Comer, Breaks y Siestas']"));
-        assert.ok(i18nJs.includes("['🍽️ Meals & Breaks', '🍽️ Comidas y Breaks']"));
         assert.ok(i18nJs.includes("['End Time:', 'Hora de fin:']"));
         assert.ok(i18nJs.includes("['🕒 Now', '🕒 Ahora']"));
         assert.ok(i18nJs.includes("['5 min before ending', '5 min antes de terminar']"));

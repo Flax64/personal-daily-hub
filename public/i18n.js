@@ -2163,7 +2163,7 @@
         ['No Gemini key saved yet (Instant built-in 0-RAM Korean Romanization & EN/KR analyzer active).', 'Aún no hay clave de Gemini guardada (romanizador coreano instantáneo 0-RAM y analizador EN/KR activos).'],
 
         // --- Workout Tracker Module (#view-workout & #workoutConflictModal) ---
-        ['🏋️ Workout', '🏋️ Entrenamiento'],
+        ['Workout', 'Entrenamiento'],
         ['Workout Tracker', 'Entrenamiento'],
         ["Track today's workout with a persistent live timer, configure variable weekly training days, and resolve schedule overlaps with your Weekly Agenda.", 'Lleva tu entrenamiento de hoy con cronómetro en vivo persistente, configura horarios variables por día de la semana y resuelve empalmes con tu Agenda Semanal.'],
         ['Open Weekly Agenda', 'Abrir Agenda Semanal'],
@@ -2234,11 +2234,10 @@
         ['Open Workout', 'Abrir Entrenamiento'],
         ['▶ Start', '▶ Iniciar'],
         ['✅ Finish now', '✅ Terminar ahora'],
-        ['🍽️ Meals & Breaks', '🍽️ Comidas y Breaks'],
+        ['Meals & Breaks', 'Comidas y Breaks'],
         ['Meals, Breaks & Naps', 'Comer, Breaks y Siestas'],
         ['Go to Workout Tracker →', 'Ir a Entrenamiento →'],
         ['Go to Meals & Breaks →', 'Ir a Comer y Breaks →'],
-        ['Workout', 'Entrenamiento'],
         ["Loading today's workout...", 'Cargando entrenamiento de hoy...'],
         ["Loading today's meals & breaks...", 'Cargando comidas y breaks de hoy...'],
         ['Run your live training timer, configure weekly workout days, and avoid Agenda overlaps.', 'Controla tu cronómetro en vivo, configura días de entrenamiento y evita empalmes con Agenda.'],
