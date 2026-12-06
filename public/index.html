@@ -1314,6 +1314,8 @@
                                 <span class="sleep-kpi-pill" id="mealsBreaksSummaryBadge">Breaks / Naps today: 0 (0 min)</span>
                             </div>
 
+                            <div class="meals-carryover-box" id="mealsCarryOverTodayBox" hidden></div>
+
                             <div class="meals-subsection">
                                 <h4 class="meals-subsection-title">🍽️ 3 Daily Mandatory Meals</h4>
                                 <div id="mealsMandatoryTodayList" class="meals-today-list">
@@ -2458,7 +2460,12 @@
                         </div>
                         <div class="agenda-view-controls">
                             <button type="button" class="agenda-chip-btn" id="btnToggleWeekend">Mon - Fri Only</button>
-                            <button type="button" class="agenda-chip-btn" id="btnToggleAgendaLayout">Day View</button>
+                            <div class="agenda-layout-mode-switch" id="agendaLayoutModeSwitch" role="group" aria-label="Agenda view mode">
+                                <button type="button" class="agenda-layout-mode-btn" id="btnAgendaLayoutDay" data-agenda-layout="day">Day View (Split)</button>
+                                <button type="button" class="agenda-layout-mode-btn" id="btnAgendaLayoutUnified" data-agenda-layout="unified">Unified View (All Together)</button>
+                                <button type="button" class="agenda-layout-mode-btn" id="btnAgendaLayoutGrid" data-agenda-layout="grid">Grid View (Week)</button>
+                            </div>
+                            <button type="button" class="agenda-chip-btn" id="btnToggleAgendaLayout" title="Switch agenda layout view">Day View</button>
                         </div>
                     </div>
 
@@ -2496,6 +2503,9 @@
                                 <button type="button" class="agenda-filter-pill active" data-agenda-type="all">Events &amp; Tasks</button>
                                 <button type="button" class="agenda-filter-pill" data-agenda-type="evento">📌 Events</button>
                                 <button type="button" class="agenda-filter-pill" data-agenda-type="tarea">☑ Tasks (Jira)</button>
+                            </div>
+                            <div class="agenda-filter-group" role="group" aria-label="Routine overlay filter">
+                                <button type="button" class="agenda-filter-pill active" id="btnToggleAgendaFixedRoutine" aria-pressed="true" title="Show or hide Meals, Breaks, Naps, and Workouts in Agenda">Routine (Meals, Breaks, Workout)</button>
                             </div>
                             <div class="agenda-filter-group agenda-course-filter-group" id="agendaCourseFilterGroup">
                                 <label class="sr-only" for="agendaCourseFilter">Class filter</label>
@@ -3622,6 +3632,7 @@
                                         <option value="auto">Auto (Grid PC / Day Mobile)</option>
                                         <option value="grid">Weekly Grid View</option>
                                         <option value="day">Day Focus View</option>
+                                        <option value="unified">Unified View (All Together)</option>
                                     </select>
                                 </div>
                             </div>

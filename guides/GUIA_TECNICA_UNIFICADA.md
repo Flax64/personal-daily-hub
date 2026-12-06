@@ -118,7 +118,7 @@ personal-daily-hub/
 ├── Caddyfile                      # Terminación proxy y carga dinámica `/etc/caddy/state/upstream.caddy`
 ├── Dockerfile                     # `node:20-alpine` + Python 3 + `msoffcrypto-tool` + `ffmpeg` + `yt-dlp` + `tzdata`
 ├── docker-compose.yml             # `db` (`mood_db`), `app_blue`, `app_green` y `proxy` (`mood_proxy`)
-├── init.sql                       # Esquema completo de las 15 tablas MySQL
+├── init.sql                       # Esquema completo de las 17 tablas MySQL
 ├── .env.example                   # Plantilla comentada de variables de entorno
 └── server.js                      # Backend Express 5, middlewares de seguridad, schedulers y SSE
 ```
@@ -127,7 +127,7 @@ personal-daily-hub/
 
 ## 3. Modelo de Datos y Esquema MySQL (`init.sql` y Auto-Migraciones)
 
-El archivo [`init.sql`](../init.sql) define **15 tablas**, y al iniciar el servidor, `inicializarTablasSeguridad()` en [`server.js`](../server.js) ejecuta migraciones idempotentes (`CREATE TABLE IF NOT EXISTS` y `SHOW COLUMNS` + `ALTER TABLE`) sobre bases existentes sin pérdida de datos.
+El archivo [`init.sql`](../init.sql) define **17 tablas**, y al iniciar el servidor, `inicializarTablasSeguridad()` en [`server.js`](../server.js) ejecuta migraciones idempotentes (`CREATE TABLE IF NOT EXISTS` y `SHOW COLUMNS` + `ALTER TABLE`) sobre bases existentes sin pérdida de datos.
 
 | # | Tabla | Propósito | Columnas / Restricciones / Índices clave |
 | :---: | :--- | :--- | :--- |
@@ -145,7 +145,9 @@ El archivo [`init.sql`](../init.sql) define **15 tablas**, y al iniciar el servi
 | 12 | `MusicaCanciones` | Metadatos de canciones (0 KB letras en BD) | `album_id FK SET NULL`, `numero_pista`, `yt_music_url`, `yt_video_id`, `estado_estudio` (`to_study`,`in_progress`,`mastered`), `enfoque_corto <= 255` |
 | 13 | `MusicaCancionArtistas` | Relación M:N para `feat` y colaboraciones | `PRIMARY KEY(cancion_id, artista_id)`, `rol ENUM('main','feat','collab','producer')`, `orden` |
 | 14 | `EstudioLecciones` | Progreso secuencial EN/KO (zero-bloat) | `idioma ENUM('en','ko')`, `codigo_leccion`, `nombre_practica`, `orden_secuencia`, `completada`, `UNIQUE(usuario_id, codigo_leccion)` |
-| 15 | `SyncRevisions` | Contadores de revisión para SSE | `scope VARCHAR(40) PK` (`mood`, `sleep`, `crisis`, `agenda`, `planner`, `settings`, `music`, `journal`), `revision BIGINT`, `updated_at` |
+| 15 | `SyncRevisions` | Contadores de revisión para SSE | `scope VARCHAR(40) PK` (`mood`, `sleep`, `crisis`, `agenda`, `planner`, `settings`, `music`, `journal`, `workout`, `meals`), `revision BIGINT`, `updated_at` |
+| 16 | `RegistrosWorkout` | Sesiones de entrenamiento y cronómetro | `fecha`, `titulo`, `hora_programada`, `duracion_programada_min`, `estado` (`programado`, `en_progreso`, `pausado`, `completado`, `saltado`), `elapsed_seconds`, `actual_minutes`, `idx_workout_usuario_fecha` |
+| 17 | `RegistrosMealBreak` | 3 comidas obligatorias, breaks y siestas | `fecha`, `tipo` (`meal`, `break`, `nap`), `slot_clave`, `titulo`, `hora_programada`, `duracion_min`, `estado` (`programado`, `en_progreso`, `completado`, `omitido`), `idx_meal_break_usuario_fecha` |
 
 ---
 
@@ -173,8 +175,10 @@ El archivo [`init.sql`](../init.sql) define **15 tablas**, y al iniciar el servi
 | | `GET /api/journal/local-status` · `GET /api/journal/download` | `requireAdmin` | Reporta existencia/cifrado de `Diario.docx` o descarga copia cifrada OLE2 en crudo. |
 | | `GET` / `POST /api/journal/download-encrypted` | `requireAdmin` | Descifra `Diario.docx` **solo en RAM** (`--mode journal-export-plain`), lo re-cifra con `pdh-j2` binario con salt (contraseña propia) y devuelve sobre para descifrar en navegador. |
 | | `GET /api/journal/daily-status` · `POST /api/journal/verify-days` · `POST /api/journal/nothing-to-report` | `requireAdmin` | Verifica días escritos en `Diario.docx` (`--mode journal-inspect`) o registra días sin novedad. |
-| **Agenda y Recordatorios** | `GET /api/get-agenda` · `POST /api/insert-agenda` · `PUT /api/update-agenda/:id` · `PATCH /api/toggle-agenda/:id` · `PATCH /api/postpone-agenda/:id` · `DELETE /api/delete-agenda/:id` | `requireAdmin` | Flujo tipo Jira (`todo`/`in_progress`/`done`/`skipped`), `en_progreso_desde` (silencio 1h), categorías `universidad`/`personal` y posposición por minutos/horas/días sin cambiar de vista. |
-| | `GET /api/reminders/active` · `/api/reminders/pending` · `POST /api/reminders/snooze` · `POST /api/reminders/ack` · `POST /api/reminders/test-push` | `requireAdmin` | Bandeja activa/pendiente localizada al idioma (`EN`/`ES`), posposición, confirmación `OK` en app y push de prueba vía `lib/server-i18n.js`. |
+| **Agenda y Recordatorios** | `GET /api/get-agenda` · `POST /api/insert-agenda` · `PUT /api/update-agenda/:id` · `PATCH /api/toggle-agenda/:id` · `PATCH /api/postpone-agenda/:id` · `DELETE /api/delete-agenda/:id` | `requireAdmin` | Flujo tipo Jira (`todo`/`in_progress`/`done`/`skipped`), series `serie_id`, Vista Unificada (`day`/`unified`/`grid`), `en_progreso_desde` (silencio 1h), liberación de horarios en `done`/`skipped` y posposición dominó estricta por colisión. |
+| **Entrenamiento (`#view-workout`)** | `GET /api/get-workout` · `POST /api/workout/save-day` · `POST /api/workout/:id/{start,pause,resume,finish,skip,postpone}` · `DELETE /api/workout/:id` | `requireAdmin` | Cronómetro real en BD (`elapsed_seconds`), días variables, anti-empalmes 3 vías (`keep_agenda` / `shift_agenda_block` dominó) y alertas pre/inicio/pre-fin. |
+| **Comidas, Breaks y Siestas (`#view-meals`)** | `GET /api/get-meals-breaks` · `POST /api/meals-breaks/save-day` · `POST /api/meals-breaks/:id/{start,complete,postpone,skip}` · `DELETE /api/meals-breaks/:id` | `requireAdmin` | 3 comidas obligatorias diarias no omitibles/no eliminables, siestas contabilizadas como break sin tocar sueño nocturno, selector `hora_inicio`/`hora_fin`, carry-over `en_progreso` del día anterior (`isCarryOverFromPreviousDay`) y alerta pre-fin configurable (`5/10` min). |
+| | `GET /api/reminders/active` · `/api/reminders/pending` · `POST /api/reminders/snooze` · `POST /api/reminders/ack` · `POST /api/reminders/test-push` | `requireAdmin` | Bandeja activa/pendiente localizada al idioma (`EN`/`ES`), `buildNtfySequenceId`, pre/pos-recordatorios configurables e historial de último envío `ntfy`. |
 | | `GET` / `POST /api/reminders/action` | HMAC SHA-256 o Cookie Admin | Ejecuta acciones desde botones `ntfy` móvil (`snooze`, `dismiss`, `skip`, `complete_agenda` y `ack` = **OK**). |
 | **Planner ITS y GPS** | `GET` / `PUT /api/planner` · `POST /api/planner/sync-agenda` | `requireAdmin` | Horario ITS, campus/salones personalizados (CRUD en settings de planner), vacaciones, residencias/trabajo y sincronía a Agenda. |
 | | `POST /api/planner/location` · `POST /api/planner/resolve-room` | `requireAdmin` | Guarda casa/ubicación origen o resuelve salón (`R11`, `N21`, `A10`, etc.) a campus exacto. |
@@ -213,7 +217,7 @@ El archivo [`init.sql`](../init.sql) define **15 tablas**, y al iniciar el servi
 
 ### 5.2 Sincronización en Tiempo Real SSE (`SyncRevisions`)
 
-* Mantiene **8 scopes** en `SyncRevisions` (`mood`, `sleep`, `crisis`, `agenda`, `planner`, `settings`, `music`, `journal`); las sesiones con rol `psiquiatra` solo reciben los 3 scopes clínicos (`mood`, `sleep`, `crisis`).
+* Mantiene **10 scopes** en `SyncRevisions` (`mood`, `sleep`, `crisis`, `agenda`, `planner`, `settings`, `music`, `journal`, `workout`, `meals`); las sesiones con rol `psiquiatra` solo reciben los 3 scopes clínicos (`mood`, `sleep`, `crisis`).
 * **Cero carga en reposo (`0 queries/seg`):** Cuando no hay clientes SSE conectados (`sseClients.size === 0`), `stopSyncTimersIfIdle()` detiene por completo los temporizadores de polling (`3s`) y heartbeat (`25s`).
 * En el navegador (`public/frontend.js`), al cambiar a segundo plano (`visibilitychange` oculta la pestaña), el cliente pausa/cierra la conexión SSE activa y re-sincroniza inmediatamente vía `/api/sync/revisions` al volver a primer plano.
 
@@ -232,15 +236,16 @@ El archivo [`init.sql`](../init.sql) define **15 tablas**, y al iniciar el servi
 * **Sueño (`RegistrosSleep`):**
   * Soporta **despertar pendiente**: registrar la hora al acostarse (`hora_dormir`) y completar al levantarse mediante `PATCH /api/update-sleep/:id`.
   * Clasificación automática de **desvelo (`desvelo_tarde`)** cuando las horas dormidas son menores a `sleepMinNormalHours` (`7` h por defecto) o la hora de dormir es `>= sleepDesveloBedtimeTime` (`01:00` AM hasta las `05:59` AM), además de **`desvelo_total`** (`0` horas) y **`siesta`** (siesta diurna que no sobreescribe ni distorsiona el sueño nocturno principal).
-* **Crisis (`RegistrosCrisis`):** Selección rápida de intensidad `1–5`, botón `⏱️ Now`, y al elegir **`Otro`**, el campo específico reemplaza directamente el tipo en BD **sin encerrarlo entre corchetes** (ej. `"Saturación sensorial"` en lugar de `"Otro [Saturación sensorial]"`).
-* **Resumen Semanal (`#view-resumen`):** Ventana semanal fija **Lunes a Domingo**, selector de calendario diario/semanal y consulta temporal en RAM de 3/6/12 meses desde Drive.
+* **Crisis (`RegistrosCrisis`):** Selección rápida de intensidad `1–5`, botón `⏱️ Now`, etiquetas clínicas traducidas automáticamente `EN ↔ ES`, edición en modal y al elegir **`Otro`**, el campo específico reemplaza directamente el tipo en BD **sin encerrarlo entre corchetes**.
+* **Resumen Semanal en 3 Pestañas (`#view-resumen`):** Pestañas dedicadas (`Estados de Ánimo`, `Crisis`, `Desvelos y Sueño`), ventana fija **Lunes a Domingo**, calendario visual y consulta temporal en RAM de 3/6/12 meses desde Drive.
+* **Reglas de Horario, Workout y Comidas/Breaks:** Posposición con efecto dominó estricto por colisión (`computeSameDayCascadePostpone`), liberación de horarios al completar/omitir (`done`/`skipped`), 3 comidas obligatorias diarias, siestas contabilizadas como break sin alterar `#view-sueno`, carry-over post-medianoche de bloques `en_progreso` (`isCarryOverFromPreviousDay`), y canales de recordatorios completamente independientes (Diario vs. Idiomas vs. Entreno vs. Comidas).
 
 ### 5.5 UX del Frontend (`public/`)
 
 * **Modo Oscuro Permanente (`data-theme="dark"`)** e internacionalización completa **EN ↔ ES** (`i18n.js` + `X-UI-Lang`).
-* **Navegación nativa sin perder flujo:** Uso de `history.pushState` / `popstate` (botón Atrás del navegador/Android funcional entre vistas) con regreso limpio a **Inicio** al recargar página, **swipe-to-close** táctil en el menú lateral móvil (`initSidebarSwipeGesture`) e íconos adaptativos en barra inferior/cabecera móvil.
+* **Navegación nativa sin perder flujo:** Uso de `history.pushState` / `popstate`, *swipe-to-close* en menú lateral y swipe en Agenda tanto en `Vista Día` como en `Vista Unificada` (00:00–23:59).
 * **Scroll lock global en modales y traductor:** Clase `.modal-scroll-locked` combinada con `overscroll-behavior: contain` impide que el fondo se desplace mientras interactúas con modales o el cajón traductor (`Alt+T`).
-* **Visor simplificado del Cuaderno (`#view-english`):** Búsqueda directa de texto (`#studyViewerSearchInput`), filtro único por sección (`#studyViewerSectionFilter`), actualización con ícono SVG (`#btnRefreshStudyViewer`) y acceso directo desde Learn with Music (`#btnOpenStudyViewerFromMusic`).
+* **Visor Completo del Cuaderno y Pizarra Hangul (`#view-english`):** Lector `Libro Completo` / `Por Páginas` con omisión/marcado de secciones vacías, pizarra offline de 40 Jamo Hangul en RAM sin persistencia (`public/hangul-trace-recognizer.js`) y acceso desde Learn with Music (`#btnOpenStudyViewerFromMusic`).
 
 ---
 
@@ -315,7 +320,7 @@ El código no contiene IPs, contraseñas ni rutas personales fijas:
 1. Antes de apagar el servidor anterior, ejecuta `./scripts/backup.sh --require-drive` y respalda localmente `./data/journal/Diario.docx`.
 2. Prepara cualquier host **Ubuntu 24.04/26.04 LTS** nuevo —sea PC física local, VM **Google Cloud Platform (`GCP` `e2-micro` / `e2-small`)**, AWS EC2 o VPS— instalando **Docker + Compose v2**, **Tailscale** y copiando tu llave SSH pública + `./data/journal/Diario.docx`.
 3. Actualiza únicamente `SERVER_HOST` (o `EC2_HOST`), `SERVER_USER` (si cambió el usuario) y opcionalmente `TS_OAUTH_CLIENT_ID` en GitHub Repository Variables.
-4. Ejecuta el workflow **Deploy (`deploy.yml`)**: el nuevo servidor levantará `mood_db`, descargará automáticamente el respaldo desde Drive (`./scripts/restore.sh --if-empty`), restaurará las **15 tablas** y quedará operativo en Blue-Green sin tocar código.
+4. Ejecuta el workflow **Deploy (`deploy.yml`)**: el nuevo servidor levantará `mood_db`, descargará automáticamente el respaldo desde Drive (`./scripts/restore.sh --if-empty`), restaurará las **17 tablas** y quedará operativo en Blue-Green sin tocar código.
 
 ### 6.7 Guía Paso a Paso para Recrear Todo el Proyecto desde Cero
 

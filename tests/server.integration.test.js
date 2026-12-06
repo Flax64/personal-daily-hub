@@ -730,6 +730,22 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, rows.map((r) => ({ ...r })));
                 }
 
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosMealBreak') && normalized.includes("estado = 'en_progreso'") && normalized.includes('fecha < ?')) {
+                    const [uid, beforeFecha] = params;
+                    const rows = mealBreakInserts
+                        .filter((m) =>
+                            m.usuario_id === Number(uid) &&
+                            String(m.estado || '').toLowerCase() === 'en_progreso' &&
+                            String(m.fecha) < String(beforeFecha)
+                        )
+                        .sort((a, b) =>
+                            String(b.fecha).localeCompare(String(a.fecha)) ||
+                            String(a.hora_programada).localeCompare(String(b.hora_programada)) ||
+                            a.id - b.id
+                        );
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
                 if (normalized.startsWith('SELECT id FROM MusicaArtistas WHERE id = ? AND usuario_id = ?')) {
                     const [artistId, uid] = params;
                     const match = musicArtists.find((a) => a.id === Number(artistId) && a.usuario_id === Number(uid));
@@ -9485,8 +9501,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             const idT1 = JSON.parse(resT1.body).item.id;
             const idN1 = JSON.parse(resN1.body).item.id;
 
-            // 3a. Posponer M1 (manana, 09:00) +30 min vía PATCH /api/postpone-agenda/:id
-            // -> M1=09:30, M2=10:30 (única posterior de manana); universidad (11:00, 12:00), tarde (14:00), noche (20:00), previa (08:00) y completada (09:15) intactas
+            // 3a. Posponer M1 (manana, 09:00–09:15) +30 min vía PATCH /api/postpone-agenda/:id -> 09:30–09:45
+            // Como M2 está en 10:00–10:15 y NO hay colisión, M2 NO debe moverse (cascadedCount === 0)
             const postM1Res = await request({
                 port,
                 method: 'PATCH',
@@ -9497,10 +9513,10 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(postM1Res.status, 200);
             const postM1Json = JSON.parse(postM1Res.body);
             assert.strictEqual(postM1Json.hora, '09:30');
-            assert.strictEqual(postM1Json.cascadedCount, 1);
+            assert.strictEqual(postM1Json.cascadedCount, 0);
 
             assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '09:30');
-            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:30');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:00', 'M2 a las 10:00 no choca con M1 (09:30-09:45) y no debe moverse');
             assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '11:00', 'Universidad 11:00 no debe moverse al posponer mañana');
             assert.strictEqual(agendaInserts.find((x) => x.id === idU2).hora, '12:00', 'Universidad 12:00 no debe moverse al posponer mañana');
             assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00', 'Tarde 14:00 no debe moverse al posponer mañana');
@@ -9508,7 +9524,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(agendaInserts.find((x) => x.id === prevId).hora, '08:00', 'Actividad previa no debe modificarse');
             assert.strictEqual(agendaInserts.find((x) => x.id === doneFixedId).hora, '09:15', 'Actividad completada no debe modificarse');
 
-            // 3b. Posponer M1 otros +15 min vía POST /api/reminders/snooze -> M1=09:45, M2=10:45; otros periodos siguen intactos
+            // 3b. Posponer M1 +30 min vía POST /api/reminders/snooze -> 10:00–10:15 (ahora SÍ choca con M2 10:00–10:15 -> M2=10:15; otros periodos intactos)
             const snoozeM1Res = await request({
                 port,
                 method: 'POST',
@@ -9517,7 +9533,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 body: {
                     key: `agenda:${idM1}:${cascadeDate}:s0`,
                     action: 'snooze',
-                    minutes: 15,
+                    minutes: 30,
                     type: 'agenda',
                     refId: idM1,
                     title: '[Personal Task] 09:30',
@@ -9526,16 +9542,15 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             });
             assert.strictEqual(snoozeM1Res.status, 200);
             const snoozeM1Json = JSON.parse(snoozeM1Res.body);
-            assert.strictEqual(snoozeM1Json.newHora, '09:45');
+            assert.strictEqual(snoozeM1Json.newHora, '10:00');
             assert.strictEqual(snoozeM1Json.cascadedCount, 1);
-            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '09:45');
-            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:45');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '10:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:15');
             assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '11:00');
             assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00');
             assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00');
 
-            // 3c. Posponer U1 (universidad, 11:00) +30 min vía PATCH /api/postpone-agenda/:id
-            // -> U1=11:30, U2=12:30; tareas personales de manana, tarde y noche permanecen intactas
+            // 3c. Posponer U1 (universidad, 11:00–11:30) +30 min -> 11:30–12:00 (toca justo inicio de U2 12:00–12:30 sin empalme -> U2=12:00, cascadedCount === 0)
             const postU1Res = await request({
                 port,
                 method: 'PATCH',
@@ -9547,7 +9562,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             const postU1Json = JSON.parse(postU1Res.body);
             assert.strictEqual(postU1Json.hora, '11:30');
             assert.strictEqual(postU1Json.bloque, 'escuela');
-            assert.strictEqual(postU1Json.cascadedCount, 1);
+            assert.strictEqual(postU1Json.cascadedCount, 0);
 
             const itemU1After = agendaInserts.find((x) => x.id === idU1);
             const itemU2After = agendaInserts.find((x) => x.id === idU2);
@@ -9555,16 +9570,26 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(itemU1After.categoria, 'universidad');
             assert.strictEqual(itemU1After.bloque, 'escuela');
             assert.strictEqual(itemU1After.materia_nombre, 'Ingeniería de Software');
-            assert.strictEqual(itemU2After.hora, '12:30');
+            assert.strictEqual(itemU2After.hora, '12:00');
             assert.strictEqual(itemU2After.categoria, 'universidad');
             assert.strictEqual(itemU2After.bloque, 'escuela');
-            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '09:45');
-            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:45');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM1).hora, '10:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idM2).hora, '10:15');
             assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00');
             assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00');
 
-            // 3d. POST /api/reminders/snooze sobre U1 (+90 min -> desea 13:00; U2 desea 14:00 pero T1 ocupa 14:00-14:45 fijo)
-            // -> U1=13:00, U2 salta a 14:45 sin mover T1 (14:00) ni generar empalme
+            // 3d. Mover U2 a 13:00–13:30 (sin choque) y hacer snooze sobre U1 +105 min -> 13:15–13:45
+            // Choca con U2 (13:00–13:30), recorre U2 a 13:45 que choca con T1 (14:00–14:45 fijo) -> U2 salta a 14:45 sin mover T1
+            const postU2Res = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/postpone-agenda/${idU2}`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 60 }
+            });
+            assert.strictEqual(postU2Res.status, 200);
+            assert.strictEqual(JSON.parse(postU2Res.body).hora, '13:00');
+
             const snoozeU1Res = await request({
                 port,
                 method: 'POST',
@@ -9573,7 +9598,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 body: {
                     key: `agenda:${idU1}:${cascadeDate}:s0`,
                     action: 'snooze',
-                    minutes: 90,
+                    minutes: 105,
                     type: 'agenda',
                     refId: idU1,
                     title: '[University Task] 11:30',
@@ -9582,9 +9607,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             });
             assert.strictEqual(snoozeU1Res.status, 200);
             const snoozeU1Json = JSON.parse(snoozeU1Res.body);
-            assert.strictEqual(snoozeU1Json.newHora, '13:00');
+            assert.strictEqual(snoozeU1Json.newHora, '13:15');
             assert.strictEqual(snoozeU1Json.cascadedCount, 1);
-            assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '13:00');
+            assert.strictEqual(agendaInserts.find((x) => x.id === idU1).hora, '13:15');
             assert.strictEqual(agendaInserts.find((x) => x.id === idU2).hora, '14:45', 'Debe saltar el bloque ocupado de tarde (14:00-14:45) sin empalmarse');
             assert.strictEqual(agendaInserts.find((x) => x.id === idT1).hora, '14:00', 'La tarea fija de tarde no debe moverse');
             assert.strictEqual(agendaInserts.find((x) => x.id === idN1).hora, '20:00', 'La tarea fija de noche no debe moverse');
@@ -10118,8 +10143,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(shiftJson.item.hora, '16:00');
             const biWorkoutId = shiftJson.item.id;
 
-            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde1).hora, '17:00', 'Tarde 1 debe recorrerse después del workout');
-            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde2).hora, '18:00', 'Tarde 2 debe recorrerse en cascada');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde1).hora, '17:00', 'Tarde 1 debe recorrerse después del workout (17:00–17:45)');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idTarde2).hora, '17:45', 'Tarde 2 (17:00) choca con Tarde 1 (17:00–17:45) y se recorre únicamente lo necesario a 17:45');
             assert.strictEqual(agendaInserts.find((a) => a.id === idManana).hora, '09:00', 'Mañana no debe modificarse');
             assert.strictEqual(agendaInserts.find((a) => a.id === idUni).hora, '11:00', 'Universidad no debe modificarse');
             assert.strictEqual(agendaInserts.find((a) => a.id === idNoche).hora, '20:00', 'Noche no debe modificarse');
@@ -11618,5 +11643,203 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         assert.ok(blockedPullRes, 'Debe devolver 429 al exceder el límite de peticiones en /api/pull-text');
         assert.ok(Number(blockedPullRes.headers['retry-after']) >= 1);
         assert.strictEqual(blockedPullRes.headers['x-ratelimit-remaining'], '0');
+    });
+
+    it('mantiene visibles bloques en_progreso del día anterior con isCarryOverFromPreviousDay hasta completarse y respeta cascada estricta por colisión en dominó', async () => {
+        const srv = require('../server');
+        const backupAgenda = agendaInserts.map((x) => ({ ...x }));
+        const backupWorkout = workoutInserts.map((x) => ({ ...x }));
+        const backupMealBreak = mealBreakInserts.map((x) => ({ ...x }));
+
+        const yesterday = '2027-06-10';
+        const today = '2027-06-11';
+        const dominoDate = '2027-06-12';
+
+        try {
+            // =========================================================================
+            // PARTE 1: Bloques en_progreso del día anterior (Meals/Breaks/Siestas)
+            // =========================================================================
+            const saveYesterdayBreak = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: yesterday,
+                    tipo: 'break',
+                    titulo: 'YouTube Nocturno',
+                    hora_programada: '23:45',
+                    hora_fin: '00:10'.length ? undefined : '23:55',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(saveYesterdayBreak.status, 201);
+            const carryBreakId = JSON.parse(saveYesterdayBreak.body).item.id;
+
+            const startYesterdayBreak = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${carryBreakId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: yesterday }
+            });
+            assert.strictEqual(startYesterdayBreak.status, 200);
+            assert.strictEqual(JSON.parse(startYesterdayBreak.body).item.estado, 'en_progreso');
+
+            // Consultar HOY -> debe incluir carry-over en_progreso de ayer sin romper conteo 0/3 de comidas
+            const getTodayRes = await request({
+                port,
+                reqPath: `/api/get-meals-breaks?begin=${today}&end=${today}`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(getTodayRes.status, 200);
+            const todayJson = JSON.parse(getTodayRes.body);
+            assert.strictEqual(todayJson.summary.mealsTotal, 3);
+            assert.strictEqual(todayJson.summary.mealsCompleted, 0);
+            assert.ok(Array.isArray(todayJson.carryOverInProgress));
+            const carryEntry = todayJson.carryOverInProgress.find((i) => Number(i.id) === Number(carryBreakId));
+            assert.ok(carryEntry, 'Debe exponer el bloque en_progreso de ayer en carryOverInProgress');
+            assert.strictEqual(carryEntry.isCarryOverFromPreviousDay, true);
+            assert.strictEqual(carryEntry.fechaOriginal, yesterday);
+            const carryInItems = todayJson.items.find((i) => Number(i.id) === Number(carryBreakId));
+            assert.ok(carryInItems && carryInItems.isCarryOverFromPreviousDay === true);
+
+            // Mientras sigue en_progreso puede posponerse; luego al completarse debe desaparecer de hoy
+            const completeCarry = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${carryBreakId}/complete`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: yesterday }
+            });
+            assert.strictEqual(completeCarry.status, 200);
+            assert.strictEqual(JSON.parse(completeCarry.body).item.estado, 'completado');
+
+            const getTodayAfterRes = await request({
+                port,
+                reqPath: `/api/get-meals-breaks?begin=${today}&end=${today}`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(getTodayAfterRes.status, 200);
+            const todayAfterJson = JSON.parse(getTodayAfterRes.body);
+            assert.strictEqual(todayAfterJson.carryOverInProgress.length, 0, 'Ya completado no debe aparecer como carry-over hoy');
+            assert.strictEqual(
+                todayAfterJson.items.some((i) => Number(i.id) === Number(carryBreakId)),
+                false,
+                'El bloque completado de ayer no debe seguir listado hoy'
+            );
+
+            // Debe conservarse completado en su fecha original
+            const getYesterdayRes = await request({
+                port,
+                method: 'GET',
+                reqPath: `/api/get-meals-breaks?begin=${yesterday}&end=${yesterday}`,
+                headers: { Cookie: adminCookie }
+            });
+            const yJson = JSON.parse(getYesterdayRes.body);
+            const ySaved = yJson.items.find((i) => Number(i.id) === Number(carryBreakId));
+            assert.ok(ySaved && ySaved.estado === 'completado' && ySaved.fecha === yesterday);
+
+            // =========================================================================
+            // PARTE 2: Efecto dominó ESTRICTO por colisión (unit + HTTP + shift_agenda_block)
+            // =========================================================================
+            // 2a. Unit computeSameDayCascadePostpone: A (09:00-09:15) +30m -> 09:30-09:45, B (10:00-10:15) -> NO se mueve
+            const planNoClash = srv.computeSameDayCascadePostpone({
+                targetItem: { id: 901, fecha: dominoDate, hora: '09:00', duracion_min: 15, categoria: 'personal', bloque: 'manana', estado: 'todo' },
+                newStartMin: 9 * 60 + 30,
+                sameDayItems: [
+                    { id: 901, fecha: dominoDate, hora: '09:00', duracion_min: 15, categoria: 'personal', bloque: 'manana', estado: 'todo' },
+                    { id: 902, fecha: dominoDate, hora: '10:00', duracion_min: 15, categoria: 'personal', bloque: 'manana', estado: 'todo' }
+                ]
+            });
+            assert.strictEqual(planNoClash.targetFinalHora, '09:30');
+            assert.strictEqual(planNoClash.cascadedCount, 0);
+
+            // 2b. HTTP PATCH /api/postpone-agenda/:id:
+            // A (09:00-09:30) +30m -> 09:30-10:00 choca B (09:45-10:15) -> 10:00-10:30 choca C (10:20-10:40) -> 10:30-10:50; D (11:00-11:30) NO choca -> queda en 11:00
+            const mkItem = async (key, payload) => {
+                const r = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/insert-agenda',
+                    headers: { Cookie: adminCookie, 'X-Idempotency-Key': key },
+                    body: { fecha: dominoDate, bloque: 'manana', categoria: 'personal', tipo: 'tarea', ...payload }
+                });
+                assert.strictEqual(r.status, 201);
+                return JSON.parse(r.body).item.id;
+            };
+            const idA = await mkItem('domino-A', { hora: '09:00', duracion_min: 30, titulo: 'Domino A' });
+            const idB = await mkItem('domino-B', { hora: '09:45', duracion_min: 30, titulo: 'Domino B' });
+            const idC = await mkItem('domino-C', { hora: '10:20', duracion_min: 20, titulo: 'Domino C' });
+            const idD = await mkItem('domino-D', { hora: '11:00', duracion_min: 30, titulo: 'Domino D' });
+
+            const postponeARes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/postpone-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: { offsetMinutes: 30 }
+            });
+            assert.strictEqual(postponeARes.status, 200);
+            const postponeAJson = JSON.parse(postponeARes.body);
+            assert.strictEqual(postponeAJson.hora, '09:30');
+            assert.strictEqual(postponeAJson.cascadedCount, 2);
+            assert.strictEqual(agendaInserts.find((a) => a.id === idA).hora, '09:30');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idB).hora, '10:00');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idC).hora, '10:30');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idD).hora, '11:00', 'D en 11:00 no choca con C movida a 10:30-10:50 y debe permanecer en 11:00');
+
+            // Verificar también directamente la cadena exacta A(09:00-09:30)->B(09:45-10:15)->C(10:10-10:30)->D(11:00-11:30)
+            const unitDominoPlan = srv.computeSameDayCascadePostpone({
+                targetItem: { id: 911, fecha: dominoDate, hora: '09:00', duracion_min: 30, categoria: 'personal', bloque: 'manana', estado: 'todo' },
+                newStartMin: 9 * 60 + 30,
+                sameDayItems: [
+                    { id: 911, fecha: dominoDate, hora: '09:00', duracion_min: 30, categoria: 'personal', bloque: 'manana', estado: 'todo' },
+                    { id: 912, fecha: dominoDate, hora: '09:45', duracion_min: 30, categoria: 'personal', bloque: 'manana', estado: 'todo' },
+                    { id: 913, fecha: dominoDate, hora: '10:10', duracion_min: 20, categoria: 'personal', bloque: 'manana', estado: 'todo' },
+                    { id: 914, fecha: dominoDate, hora: '11:00', duracion_min: 30, categoria: 'personal', bloque: 'manana', estado: 'todo' }
+                ]
+            });
+            assert.strictEqual(unitDominoPlan.targetFinalHora, '09:30');
+            assert.strictEqual(unitDominoPlan.cascadedCount, 2);
+            assert.strictEqual(unitDominoPlan.cascadedItems.find((x) => x.id === 912)?.newHora, '10:00');
+            assert.strictEqual(unitDominoPlan.cascadedItems.find((x) => x.id === 913)?.newHora, '10:30');
+
+            // 2c. shift_agenda_block solo-por-colisión en Workout (16:00-17:00) y en Comida/Break (21:00-21:40)
+            const idT1 = await mkItem('domino-T1', { bloque: 'tarde', hora: '16:15', duracion_min: 30, titulo: 'Tarde 1' });
+            const idT2 = await mkItem('domino-T2', { bloque: 'tarde', hora: '17:15', duracion_min: 20, titulo: 'Tarde 2 Libre' });
+            const wkDominoRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dominoDate, titulo: 'Workout Domino', hora_programada: '16:00', duracion_programada_min: 60, conflictResolution: 'shift_agenda_block' }
+            });
+            assert.strictEqual(wkDominoRes.status, 201);
+            assert.strictEqual(agendaInserts.find((a) => a.id === idT1).hora, '17:00');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idT2).hora, '17:30', 'Tarde 2 (17:15) chocó con T1 movida a 17:00-17:30 -> pasa a 17:30');
+
+            const idT3Far = await mkItem('domino-T3', { bloque: 'tarde', hora: '18:15', duracion_min: 20, titulo: 'Tarde 3 Sin Choque' });
+            const idN1 = await mkItem('domino-N1', { bloque: 'noche', hora: '21:15', duracion_min: 25, titulo: 'Noche 1 Choca Cena' });
+            const idN2Far = await mkItem('domino-N2', { bloque: 'noche', hora: '22:15', duracion_min: 30, titulo: 'Noche 2 Sin Choque' });
+            const dinnerShiftRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/meal:${dominoDate}:dinner/postpone`,
+                headers: { Cookie: adminCookie },
+                body: { hora_programada: '21:00', duracion_min: 40, conflictResolution: 'shift_agenda_block' }
+            });
+            assert.strictEqual(dinnerShiftRes.status, 201);
+            assert.strictEqual(agendaInserts.find((a) => a.id === idN1).hora, '21:40');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idN2Far).hora, '22:15', 'Noche 2 (22:15) no choca con N1 (21:40-22:05) y queda intacta');
+            assert.strictEqual(agendaInserts.find((a) => a.id === idT3Far).hora, '18:15');
+        } finally {
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+        }
     });
 });
