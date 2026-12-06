@@ -2289,7 +2289,26 @@
         ['Reminds you for your 3 daily mandatory meals, optional breaks, and scheduled naps (counted as breaks, separate from night sleep).', 'Te recuerda tus 3 comidas obligatorias diarias, breaks opcionales y siestas programadas (cuentan como break, aparte del sueño nocturno).'],
         ['🍽️ Configure Meals & Breaks', '🍽️ Configurar Comidas y Breaks'],
         ['Open Meals & Breaks', 'Abrir Comidas y Breaks'],
-        ['✅ Complete', '✅ Listo']
+        ['✅ Complete', '✅ Listo'],
+        ['End Time:', 'Hora de fin:'],
+        ['🕒 Now', '🕒 Ahora'],
+        ['Set start time to current time', 'Usar la hora actual como hora de inicio'],
+        ['Alert before block ends:', 'Aviso antes de terminar el bloque:'],
+        ['Alert before block ends', 'Aviso antes de terminar el bloque'],
+        ['Ending alert margin (0–60 min):', 'Margen de aviso al terminar (0–60 min):'],
+        ['Minutes before meal or break ends', 'Minutos antes de terminar comida o break'],
+        ['5 min before ending', '5 min antes de terminar'],
+        ['10 min before ending', '10 min antes de terminar'],
+        ['15 min before ending', '15 min antes de terminar'],
+        ['Disabled (0 min)', 'Desactivado (0 min)'],
+        ['Custom (1–60 min)', 'Personalizado (1–60 min)'],
+        ['Breakfast end time', 'Hora de fin de desayuno'],
+        ['Lunch end time', 'Hora de fin de comida'],
+        ['Dinner end time', 'Hora de fin de cena'],
+        ['Open reminder settings', 'Abrir ajustes de recordatorios'],
+        ['End time (hora_fin) must use HH:MM format (00:00 - 23:59).', 'La hora de fin (hora_fin) debe usar formato HH:MM (00:00 - 23:59).'],
+        ['End time (hora_fin) must be after start time within the same day.', 'La hora de fin (hora_fin) debe ser posterior a la hora de inicio dentro del mismo día.'],
+        ['Meal/break ending alert margin (mealBreakEndingLeadMinutes) must be an integer between 0 and 60 minutes.', 'El margen de aviso antes de terminar (mealBreakEndingLeadMinutes) debe ser un entero entre 0 y 60 minutos.']
     ];
 
     var EN_FROM_KEY = new Map();
@@ -2990,6 +3009,35 @@
         }
         if ((m = trim.match(/^(?:Resumed reminders for|Avisos reanudados para)\s+"(.+)"\.?$/i))) {
             return pick('Resumed reminders for "' + m[1] + '".', 'Avisos reanudados para "' + m[1] + '".');
+        }
+        if ((m = trim.match(/^Duration for (meal|break|nap) must be an integer between (\d+) and (\d+) minutes\.?$/i))
+            || (m = trim.match(/^La duración para (meal|break|nap) debe ser un entero entre (\d+) y (\d+) minutos\.?$/i))) {
+            return pick(
+                'Duration for ' + m[1] + ' must be an integer between ' + m[2] + ' and ' + m[3] + ' minutes.',
+                'La duración para ' + m[1] + ' debe ser un entero entre ' + m[2] + ' y ' + m[3] + ' minutos.'
+            );
+        }
+        if ((m = trim.match(/^⏱️ (\d+) min left in (meal|break|nap):\s*(.+)$/i))
+            || (m = trim.match(/^⏱️ Quedan (\d+) min de (comida|break|siesta):\s*(.+)$/i))) {
+            var kindMap = {
+                meal: ['meal', 'comida'],
+                comida: ['meal', 'comida'],
+                break: ['break', 'break'],
+                nap: ['nap', 'siesta'],
+                siesta: ['nap', 'siesta']
+            };
+            var kPair = kindMap[String(m[2]).toLowerCase()] || ['break', 'break'];
+            return pick(
+                '⏱️ ' + m[1] + ' min left in ' + kPair[0] + ': ' + m[3],
+                '⏱️ Quedan ' + m[1] + ' min de ' + kPair[1] + ': ' + m[3]
+            );
+        }
+        if ((m = trim.match(/^Your (.+) block ends at (\d{2}:\d{2})\.\s*Get ready to resume your schedule\.?$/i))
+            || (m = trim.match(/^Tu bloque de (.+) termina a las (\d{2}:\d{2})\.\s*Prepárate para retomar tus actividades\.?$/i))) {
+            return pick(
+                'Your ' + m[1] + ' block ends at ' + m[2] + '. Get ready to resume your schedule.',
+                'Tu bloque de ' + m[1] + ' termina a las ' + m[2] + '. Prepárate para retomar tus actividades.'
+            );
         }
         return null;
     }

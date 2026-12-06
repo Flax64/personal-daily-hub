@@ -1368,16 +1368,21 @@
                                             placeholder="e.g. Watch YouTube / Recharge / Afternoon Nap">
                                     </div>
                                 </div>
-                                <div class="form-row-2">
+                                <div class="meal-time-range-grid">
                                     <div class="form-group">
                                         <label for="mealBreakTodayTimeInput">Start Time:</label>
-                                        <input type="time" id="mealBreakTodayTimeInput" class="hour-picker" required>
+                                        <div class="meal-time-input-with-now">
+                                            <input type="time" id="mealBreakTodayTimeInput" class="hour-picker" required>
+                                            <button type="button" class="btn-meal-now" id="btnMealDayUseNow" title="Set start time to current time">🕒 Now</button>
+                                        </div>
                                     </div>
                                     <div class="form-group">
-                                        <label for="mealBreakTodayDurationInput">Duration (min):</label>
-                                        <input type="number" id="mealBreakTodayDurationInput" min="5" max="180" value="20" required>
+                                        <label for="mealBreakTodayEndTimeInput">End Time:</label>
+                                        <input type="time" id="mealBreakTodayEndTimeInput" class="hour-picker" required>
                                     </div>
                                 </div>
+                                <input type="hidden" id="mealBreakTodayDurationInput" value="20">
+                                <div class="meal-time-range-preview" id="mealBreakTodayDurationPreview" data-no-i18n="true" aria-live="polite"></div>
                                 <div class="form-group">
                                     <label for="mealBreakTodayNotesInput">Notes (optional):</label>
                                     <input type="text" id="mealBreakTodayNotesInput" maxlength="250"
@@ -1410,6 +1415,19 @@
                                 </label>
                             </div>
 
+                            <div class="meals-ending-lead-bar" id="mealsEndingLeadQuickBar">
+                                <span class="meals-ending-lead-status" id="mealsEndingLeadBadge" data-no-i18n="true">🔔 Alert 5 min before ending</span>
+                                <div class="meals-ending-lead-controls">
+                                    <select id="mealsQuickEndingLeadSelect" class="select-input select-compact" aria-label="Alert before block ends">
+                                        <option value="5">5 min before ending</option>
+                                        <option value="10">10 min before ending</option>
+                                        <option value="15">15 min before ending</option>
+                                        <option value="0">Disabled (0 min)</option>
+                                    </select>
+                                    <button type="button" class="agenda-chip-btn" id="btnMealsOpenEndingSettings" title="Open reminder settings">⚙️</button>
+                                </div>
+                            </div>
+
                             <div class="meals-sleep-isolation-note" id="mealsSleepIsolationNote">
                                 💤 Naps scheduled here count strictly as break time and never modify your Night Sleep or Desvelo Tracker.
                             </div>
@@ -1426,9 +1444,13 @@
                                         </div>
                                         <div class="mandatory-meal-inputs">
                                             <input type="text" id="mealSlotTitleBreakfast" maxlength="120" value="Desayuno" aria-label="Breakfast title" required>
-                                            <input type="time" id="mealSlotHoraBreakfast" class="hour-picker" value="08:30" aria-label="Breakfast start time" required>
-                                            <input type="number" id="mealSlotDurBreakfast" min="15" max="180" value="40" aria-label="Breakfast duration minutes" required>
+                                            <div class="mandatory-meal-time-pair">
+                                                <input type="time" id="mealSlotHoraBreakfast" class="hour-picker" value="08:30" aria-label="Breakfast start time" required>
+                                                <input type="time" id="mealSlotEndBreakfast" class="hour-picker" value="09:10" aria-label="Breakfast end time" required>
+                                            </div>
+                                            <input type="hidden" id="mealSlotDurBreakfast" value="40">
                                         </div>
+                                        <div class="meal-time-range-preview is-compact" id="mealSlotPreviewBreakfast" data-no-i18n="true"></div>
                                     </div>
                                     <div class="mandatory-meal-row" data-meal-slot="lunch">
                                         <div class="mandatory-meal-row-label">
@@ -1437,9 +1459,13 @@
                                         </div>
                                         <div class="mandatory-meal-inputs">
                                             <input type="text" id="mealSlotTitleLunch" maxlength="120" value="Comida" aria-label="Lunch title" required>
-                                            <input type="time" id="mealSlotHoraLunch" class="hour-picker" value="14:00" aria-label="Lunch start time" required>
-                                            <input type="number" id="mealSlotDurLunch" min="15" max="180" value="50" aria-label="Lunch duration minutes" required>
+                                            <div class="mandatory-meal-time-pair">
+                                                <input type="time" id="mealSlotHoraLunch" class="hour-picker" value="14:00" aria-label="Lunch start time" required>
+                                                <input type="time" id="mealSlotEndLunch" class="hour-picker" value="14:50" aria-label="Lunch end time" required>
+                                            </div>
+                                            <input type="hidden" id="mealSlotDurLunch" value="50">
                                         </div>
+                                        <div class="meal-time-range-preview is-compact" id="mealSlotPreviewLunch" data-no-i18n="true"></div>
                                     </div>
                                     <div class="mandatory-meal-row" data-meal-slot="dinner">
                                         <div class="mandatory-meal-row-label">
@@ -1448,9 +1474,13 @@
                                         </div>
                                         <div class="mandatory-meal-inputs">
                                             <input type="text" id="mealSlotTitleDinner" maxlength="120" value="Cena" aria-label="Dinner title" required>
-                                            <input type="time" id="mealSlotHoraDinner" class="hour-picker" value="20:30" aria-label="Dinner start time" required>
-                                            <input type="number" id="mealSlotDurDinner" min="15" max="180" value="40" aria-label="Dinner duration minutes" required>
+                                            <div class="mandatory-meal-time-pair">
+                                                <input type="time" id="mealSlotHoraDinner" class="hour-picker" value="20:30" aria-label="Dinner start time" required>
+                                                <input type="time" id="mealSlotEndDinner" class="hour-picker" value="21:10" aria-label="Dinner end time" required>
+                                            </div>
+                                            <input type="hidden" id="mealSlotDurDinner" value="40">
                                         </div>
+                                        <div class="meal-time-range-preview is-compact" id="mealSlotPreviewDinner" data-no-i18n="true"></div>
                                     </div>
                                 </div>
                                 <div class="workout-form-actions">
@@ -1494,16 +1524,21 @@
                                         </div>
                                     </div>
 
-                                    <div class="form-row-2">
+                                    <div class="meal-time-range-grid">
                                         <div class="form-group">
                                             <label for="breakNapSlotHoraInput">Start Time:</label>
-                                            <input type="time" id="breakNapSlotHoraInput" class="hour-picker" value="16:00" required>
+                                            <div class="meal-time-input-with-now">
+                                                <input type="time" id="breakNapSlotHoraInput" class="hour-picker" value="16:00" required>
+                                                <button type="button" class="btn-meal-now" id="btnBreakNapSlotUseNow" title="Set start time to current time">🕒 Now</button>
+                                            </div>
                                         </div>
                                         <div class="form-group">
-                                            <label for="breakNapSlotDuracionInput">Duration (min):</label>
-                                            <input type="number" id="breakNapSlotDuracionInput" min="5" max="180" value="20" required>
+                                            <label for="breakNapSlotEndInput">End Time:</label>
+                                            <input type="time" id="breakNapSlotEndInput" class="hour-picker" value="16:20" required>
                                         </div>
                                     </div>
+                                    <input type="hidden" id="breakNapSlotDuracionInput" value="20">
+                                    <div class="meal-time-range-preview" id="breakNapSlotDurationPreview" data-no-i18n="true" aria-live="polite"></div>
 
                                     <div class="workout-form-actions">
                                         <button type="submit" class="btn-submit" id="btnSaveBreakNapSlot">Save Break / Nap Schedule</button>
@@ -3419,6 +3454,22 @@
                                     <input type="checkbox" id="setMealRemindersPaused">
                                     <span>🔕 Pause meal &amp; break reminders temporarily</span>
                                 </label>
+                                <div class="form-row-2 meals-settings-lead-row">
+                                    <div class="form-group">
+                                        <label for="setMealBreakEndingLeadPreset">Alert before block ends:</label>
+                                        <select id="setMealBreakEndingLeadPreset">
+                                            <option value="5" selected>5 min before ending</option>
+                                            <option value="10">10 min before ending</option>
+                                            <option value="15">15 min before ending</option>
+                                            <option value="0">Disabled (0 min)</option>
+                                            <option value="custom">Custom (1–60 min)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="setMealBreakEndingLeadMin">Ending alert margin (0–60 min):</label>
+                                        <input type="number" id="setMealBreakEndingLeadMin" min="0" max="60" step="1" value="5" aria-label="Minutes before meal or break ends">
+                                    </div>
+                                </div>
                                 <p class="form-hint">Reminds you for your 3 daily mandatory meals, optional breaks, and scheduled naps (counted as breaks, separate from night sleep).</p>
                                 <div class="workout-settings-rule-actions">
                                     <button type="button" class="agenda-chip-btn" id="btnSettingsGoMealsSchedule">🍽️ Configure Meals &amp; Breaks</button>

@@ -2629,9 +2629,12 @@ function cargarInicioResumen() {
                         nextP.style.margin = '0';
                         protectUserNode(nextP);
                         const icon = nextPending.tipo === 'meal' ? '🍽️' : (nextPending.tipo === 'nap' ? '💤' : '☕');
+                        const nextStart = String(nextPending.hora || nextPending.hora_programada || '').slice(0, 5);
+                        const nextDur = Number(nextPending.duracion_min) || (nextPending.tipo === 'meal' ? 45 : (nextPending.tipo === 'nap' ? 25 : 20));
+                        const nextEnd = nextPending.hora_fin || nextPending.endHora || formatMealMinutesToHhmm(hhmmToMinutes(nextStart) + nextDur);
                         nextP.textContent = tUi(
-                            `Next: ${icon} ${nextPending.titulo} (${nextPending.hora}–${nextPending.endHora || nextPending.hora})`,
-                            `Siguiente: ${icon} ${nextPending.titulo} (${nextPending.hora}–${nextPending.endHora || nextPending.hora})`
+                            `Next: ${icon} ${nextPending.titulo} (${nextStart} – ${nextEnd} · ${nextDur} min)`,
+                            `Siguiente: ${icon} ${nextPending.titulo} (${nextStart} – ${nextEnd} · ${nextDur} min)`
                         );
                         wrap.appendChild(nextP);
                     }
@@ -18646,6 +18649,9 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (setMealsEn) setMealsEn.checked = settings.mealRemindersEnabled === true;
     const setMealsPause = document.getElementById('setMealRemindersPaused');
     if (setMealsPause) setMealsPause.checked = settings.mealRemindersPaused === true;
+    if (typeof syncSettingsMealEndingLeadUI === 'function') {
+        syncSettingsMealEndingLeadUI(settings.mealBreakEndingLeadMinutes);
+    }
 
     if (syncAgendaDefaults) {
         if (settings.defaultAgendaCategory) {
@@ -19019,6 +19025,9 @@ function populateSettingsForm(settings = {}) {
     setCheck('setWorkoutRemindersPaused', settings.workoutRemindersPaused === true);
     setCheck('setMealRemindersEnabled', settings.mealRemindersEnabled === true);
     setCheck('setMealRemindersPaused', settings.mealRemindersPaused === true);
+    if (typeof syncSettingsMealEndingLeadUI === 'function') {
+        syncSettingsMealEndingLeadUI(settings.mealBreakEndingLeadMinutes);
+    }
 
     setVal('setDefaultCat', settings.defaultAgendaCategory || 'all');
     setVal('setDefaultLayout', settings.defaultAgendaLayout || 'auto');
@@ -19164,6 +19173,11 @@ function collectSettingsFormPayload() {
         workoutRemindersPaused: Boolean(document.getElementById('setWorkoutRemindersPaused')?.checked),
         mealRemindersEnabled: Boolean(document.getElementById('setMealRemindersEnabled')?.checked),
         mealRemindersPaused: Boolean(document.getElementById('setMealRemindersPaused')?.checked),
+        mealBreakEndingLeadMinutes: (() => {
+            const rawVal = document.getElementById('setMealBreakEndingLeadMin')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 0 && parsed <= 60 ? parsed : 5;
+        })(),
 
         preferredStudyLanguage: document.getElementById('setPreferredStudyLang')?.value || 'en_ko',
         geminiMode: resolvedGeminiMode,
@@ -19392,6 +19406,23 @@ function initSettingsHandlers() {
             if (cardEl && typeof cardEl.scrollIntoView === 'function') {
                 setTimeout(() => cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
             }
+        });
+    }
+
+    const setMealLeadPresetEl = document.getElementById('setMealBreakEndingLeadPreset');
+    const setMealLeadMinEl = document.getElementById('setMealBreakEndingLeadMin');
+    if (setMealLeadPresetEl && setMealLeadMinEl) {
+        setMealLeadPresetEl.addEventListener('change', () => {
+            const v = setMealLeadPresetEl.value;
+            if (v === 'custom') {
+                setMealLeadMinEl.focus();
+                return;
+            }
+            setMealLeadMinEl.value = v;
+        });
+        setMealLeadMinEl.addEventListener('input', () => {
+            const raw = String(setMealLeadMinEl.value || '').trim();
+            setMealLeadPresetEl.value = ['0', '5', '10', '15'].includes(raw) ? raw : 'custom';
         });
     }
 
@@ -26652,9 +26683,140 @@ const mealsState = {
     selectedBreakDays: new Set([1, 2, 3, 4, 5]),
     postponeTargetItem: null,
     pendingConflict: null,
+    dayFormPreferredDur: 20,
+    slotFormPreferredDur: 20,
+    mandatoryPreferredDur: { breakfast: 40, lunch: 50, dinner: 40 },
     loading: false
 };
 let mealsHandlersInitialized = false;
+
+function getMealTypeDurationBounds(tipo = 'break') {
+    const clean = String(tipo || 'break').trim().toLowerCase();
+    if (clean === 'meal') return { min: 15, max: 180, suggested: 45 };
+    if (clean === 'nap') return { min: 10, max: 120, suggested: 30 };
+    return { min: 5, max: 180, suggested: 20 };
+}
+
+function getMealBreakEndingLeadValue(settings = currentSettings) {
+    const raw = settings?.mealBreakEndingLeadMinutes;
+    if (raw === undefined || raw === null || raw === '') return 5;
+    const num = Number(raw);
+    return Number.isInteger(num) && num >= 0 && num <= 60 ? num : 5;
+}
+
+function syncSettingsMealEndingLeadUI(rawLead) {
+    const leadVal = getMealBreakEndingLeadValue({ mealBreakEndingLeadMinutes: rawLead });
+    const minEl = document.getElementById('setMealBreakEndingLeadMin');
+    const presetEl = document.getElementById('setMealBreakEndingLeadPreset');
+    if (minEl && document.activeElement !== minEl) {
+        minEl.value = String(leadVal);
+    }
+    if (presetEl && document.activeElement !== presetEl) {
+        presetEl.value = ['0', '5', '10', '15'].includes(String(leadVal)) ? String(leadVal) : 'custom';
+    }
+}
+
+function formatMealMinutesToHhmm(totalMins) {
+    const safe = ((Math.round(Number(totalMins) || 0) % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(safe / 60)).padStart(2, '0');
+    const mm = String(safe % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+}
+
+function clampSameDayEndHhmm(startMin, durMin) {
+    const clampedEnd = Math.min(1439, Math.max(startMin + 1, startMin + (Number(durMin) || 20)));
+    return formatMealMinutesToHhmm(clampedEnd);
+}
+
+function getLocalCurrentHhmm() {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+function evaluateMealRangeClient(startHhMm, endHhMm, tipo = 'break') {
+    const s = String(startHhMm || '').trim().slice(0, 5);
+    const e = String(endHhMm || '').trim().slice(0, 5);
+    const bounds = getMealTypeDurationBounds(tipo);
+    const hhmmRe = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+    if (!hhmmRe.test(s) || !hhmmRe.test(e)) {
+        return {
+            valid: false,
+            durMin: null,
+            startHhMm: s,
+            endHhMm: e,
+            labelText: tUi(
+                '⚠️ Enter valid Start and End times (HH:MM).',
+                '⚠️ Ingresa una Hora de inicio y Hora de fin válidas.'
+            )
+        };
+    }
+    const startMin = hhmmToMinutes(s);
+    const endMin = hhmmToMinutes(e);
+    if (endMin <= startMin) {
+        return {
+            valid: false,
+            durMin: endMin - startMin,
+            startHhMm: s,
+            endHhMm: e,
+            labelText: tUi(
+                '⚠️ End time must be after start time within the same day.',
+                '⚠️ La hora de fin debe ser posterior a la hora de inicio en el mismo día.'
+            )
+        };
+    }
+    const durMin = endMin - startMin;
+    if (durMin < bounds.min || durMin > bounds.max) {
+        const typeLabel = tipo === 'meal'
+            ? tUi('meal', 'comida')
+            : (tipo === 'nap' ? tUi('nap', 'siesta') : 'break');
+        return {
+            valid: false,
+            durMin,
+            startHhMm: s,
+            endHhMm: e,
+            labelText: tUi(
+                `⚠️ Allowed duration for ${typeLabel}: ${bounds.min}–${bounds.max} min (selected: ${durMin} min).`,
+                `⚠️ Duración permitida para ${typeLabel}: ${bounds.min}–${bounds.max} min (elegida: ${durMin} min).`
+            )
+        };
+    }
+    return {
+        valid: true,
+        durMin,
+        startHhMm: s,
+        endHhMm: e,
+        labelText: tUi(
+            `⏱️ Block duration: ${durMin} min (${formatClockTime12h(s)} – ${formatClockTime12h(e)})`,
+            `⏱️ Duración del bloque: ${durMin} min (${formatClockTime12h(s)} – ${formatClockTime12h(e)})`
+        )
+    };
+}
+
+function renderMealRangePreview(previewId, hiddenDurId, rangeRes) {
+    const previewEl = document.getElementById(previewId);
+    const hiddenEl = hiddenDurId ? document.getElementById(hiddenDurId) : null;
+    if (hiddenEl && rangeRes && rangeRes.valid && Number.isInteger(rangeRes.durMin)) {
+        hiddenEl.value = String(rangeRes.durMin);
+    }
+    if (!previewEl || !rangeRes) return;
+    previewEl.textContent = rangeRes.labelText || '';
+    previewEl.classList.toggle('is-error', !rangeRes.valid);
+}
+
+function syncMealEndInputOnStartChange(startInput, endInput, tipo, preferredDur) {
+    if (!startInput || !endInput) return;
+    const s = String(startInput.value || '').trim().slice(0, 5);
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(s)) return;
+    const startMin = hhmmToMinutes(s);
+    const bounds = getMealTypeDurationBounds(tipo);
+    const safeDur = Math.max(bounds.min, Math.min(bounds.max, Number(preferredDur) || bounds.suggested));
+    const e = String(endInput.value || '').trim().slice(0, 5);
+    const endMin = /^([01]\d|2[0-3]):([0-5]\d)$/.test(e) ? hhmmToMinutes(e) : NaN;
+    if (!Number.isFinite(endMin) || endMin <= startMin || (endMin - startMin) > bounds.max) {
+        endInput.value = clampSameDayEndHhmm(startMin, safeDur);
+    }
+}
 
 function getMealsStatusBadgeLabel(estado) {
     const clean = String(estado || 'programado').toLowerCase();
@@ -26750,8 +26912,8 @@ function renderMealsTodayCard() {
         const meta = document.createElement('div');
         meta.className = 'meal-item-meta';
         const startClock = String(item.hora || item.hora_programada || '').slice(0, 5);
-        const endClock = item.endHora || startClock;
         const durMin = Number(item.duracion_min) || 45;
+        const endClock = item.hora_fin || item.endHora || formatMealMinutesToHhmm(hhmmToMinutes(startClock) + durMin);
         meta.textContent = `${startClock} – ${endClock} · ${durMin} min`;
 
         card.append(head, meta);
@@ -26885,6 +27047,30 @@ function renderMealsScheduleCardUI() {
     if (chkPaused) chkPaused.checked = Boolean(currentSettings?.mealRemindersPaused);
     if (chkEnabled) chkEnabled.checked = Boolean(currentSettings?.mealRemindersEnabled);
 
+    const leadMin = getMealBreakEndingLeadValue(currentSettings);
+    const leadBadge = document.getElementById('mealsEndingLeadBadge');
+    const quickLeadSel = document.getElementById('mealsQuickEndingLeadSelect');
+    if (leadBadge) {
+        leadBadge.textContent = leadMin > 0
+            ? tUi(`🔔 Alert ${leadMin} min before ending`, `🔔 Aviso ${leadMin} min antes de terminar`)
+            : tUi('🔕 Ending alert disabled (0 min)', '🔕 Aviso antes de terminar desactivado (0 min)');
+    }
+    if (quickLeadSel && document.activeElement !== quickLeadSel) {
+        const existingOpt = Array.from(quickLeadSel.options).find((o) => o.value === String(leadMin));
+        const prevCustomOpt = quickLeadSel.querySelector('option[data-custom-lead="1"]');
+        if (prevCustomOpt && prevCustomOpt.value !== String(leadMin)) {
+            prevCustomOpt.remove();
+        }
+        if (!existingOpt) {
+            const customOpt = document.createElement('option');
+            customOpt.value = String(leadMin);
+            customOpt.dataset.customLead = '1';
+            customOpt.textContent = tUi(`${leadMin} min before ending`, `${leadMin} min antes de terminar`);
+            quickLeadSel.appendChild(customOpt);
+        }
+        quickLeadSel.value = String(leadMin);
+    }
+
     const mandatory = Array.isArray(currentSettings?.mandatoryMealsSchedule) && currentSettings.mandatoryMealsSchedule.length === 3
         ? currentSettings.mandatoryMealsSchedule
         : getDefaultMandatoryMealsClient();
@@ -26897,17 +27083,26 @@ function renderMealsScheduleCardUI() {
         const el = document.getElementById(id);
         if (el && document.activeElement !== el) el.value = val;
     };
-    setField('mealSlotTitleBreakfast', bf.titulo || 'Desayuno');
-    setField('mealSlotHoraBreakfast', bf.hora || '08:30');
-    setField('mealSlotDurBreakfast', String(bf.duracionMin || 40));
-
-    setField('mealSlotTitleLunch', ln.titulo || 'Comida');
-    setField('mealSlotHoraLunch', ln.hora || '14:00');
-    setField('mealSlotDurLunch', String(ln.duracionMin || 50));
-
-    setField('mealSlotTitleDinner', dn.titulo || 'Cena');
-    setField('mealSlotHoraDinner', dn.hora || '20:30');
-    setField('mealSlotDurDinner', String(dn.duracionMin || 40));
+    const syncMandatorySlotFields = (slotKey, capKey, entry, fallbackHora, fallbackDur) => {
+        const startHora = String(entry.hora || fallbackHora).slice(0, 5);
+        const durMin = Number(entry.duracionMin) || fallbackDur;
+        const endHora = entry.horaFin || clampSameDayEndHhmm(hhmmToMinutes(startHora), durMin);
+        mealsState.mandatoryPreferredDur[slotKey] = durMin;
+        setField(`mealSlotTitle${capKey}`, entry.titulo || fallbackHora);
+        setField(`mealSlotHora${capKey}`, startHora);
+        setField(`mealSlotEnd${capKey}`, endHora);
+        setField(`mealSlotDur${capKey}`, String(durMin));
+        const curStart = document.getElementById(`mealSlotHora${capKey}`)?.value || startHora;
+        const curEnd = document.getElementById(`mealSlotEnd${capKey}`)?.value || endHora;
+        renderMealRangePreview(
+            `mealSlotPreview${capKey}`,
+            `mealSlotDur${capKey}`,
+            evaluateMealRangeClient(curStart, curEnd, 'meal')
+        );
+    };
+    syncMandatorySlotFields('breakfast', 'Breakfast', { ...bf, titulo: bf.titulo || 'Desayuno' }, '08:30', 40);
+    syncMandatorySlotFields('lunch', 'Lunch', { ...ln, titulo: ln.titulo || 'Comida' }, '14:00', 50);
+    syncMandatorySlotFields('dinner', 'Dinner', { ...dn, titulo: dn.titulo || 'Cena' }, '20:30', 40);
 
     const breaks = Array.isArray(currentSettings?.breakAndNapSchedule) ? currentSettings.breakAndNapSchedule : [];
     if (countBadge) {
@@ -26960,9 +27155,8 @@ function renderMealsScheduleCardUI() {
         const dur = Number(slot.duracionMin) || 20;
         const rawStart = hhmmToMinutes(slot.hora || '16:00');
         const startMin = Number.isFinite(rawStart) ? rawStart : (16 * 60);
-        const endHh = String(Math.floor(((startMin + dur) % 1440) / 60)).padStart(2, '0');
-        const endMm = String(((startMin + dur) % 1440) % 60).padStart(2, '0');
-        meta.textContent = `${daysLabel} · ${slot.hora} – ${endHh}:${endMm} (${dur} min)`;
+        const endClock = formatMealMinutesToHhmm(startMin + dur);
+        meta.textContent = `${daysLabel} · ${slot.hora} – ${endClock} · ${dur} min`;
 
         info.append(titleRow, meta);
 
@@ -27247,6 +27441,7 @@ function openMealBreakTodayForm({ mode = 'new', item = null } = {}) {
     const tipoEl = document.getElementById('mealBreakTodayTipoInput');
     const titleEl = document.getElementById('mealBreakTodayTitleInput');
     const timeEl = document.getElementById('mealBreakTodayTimeInput');
+    const endEl = document.getElementById('mealBreakTodayEndTimeInput');
     const durEl = document.getElementById('mealBreakTodayDurationInput');
     const notesEl = document.getElementById('mealBreakTodayNotesInput');
     if (!form) return;
@@ -27254,6 +27449,16 @@ function openMealBreakTodayForm({ mode = 'new', item = null } = {}) {
     const target = mode === 'edit' ? item : null;
     const isNumericId = target && /^\d+$/.test(String(target.id || ''));
     const isMeal = target && target.tipo === 'meal';
+    const effTipo = isMeal ? 'meal' : (target?.tipo === 'nap' ? 'nap' : 'break');
+    const bounds = getMealTypeDurationBounds(effTipo);
+    const startHora = String(target?.hora || target?.hora_programada || '16:00').slice(0, 5);
+    const startMin = /^([01]\d|2[0-3]):([0-5]\d)$/.test(startHora) ? hhmmToMinutes(startHora) : 16 * 60;
+    const durMin = Number(target?.duracion_min) || bounds.suggested;
+    const endHora = (target?.hora_fin && target.hora_fin > startHora)
+        ? String(target.hora_fin).slice(0, 5)
+        : clampSameDayEndHhmm(startMin, durMin);
+
+    mealsState.dayFormPreferredDur = durMin;
     if (idEl) idEl.value = isNumericId ? String(target.id) : '';
     if (slotEl) slotEl.value = target?.slot_clave || '';
     if (tipoGroup) tipoGroup.hidden = Boolean(isMeal);
@@ -27262,9 +27467,15 @@ function openMealBreakTodayForm({ mode = 'new', item = null } = {}) {
         tipoEl.disabled = Boolean(isMeal);
     }
     if (titleEl) titleEl.value = target?.titulo || '';
-    if (timeEl) timeEl.value = String(target?.hora || target?.hora_programada || '16:00').slice(0, 5);
-    if (durEl) durEl.value = String(target?.duracion_min || (target?.tipo === 'nap' ? 25 : 20));
+    if (timeEl) timeEl.value = startHora;
+    if (endEl) endEl.value = endHora;
+    if (durEl) durEl.value = String(durMin);
     if (notesEl) notesEl.value = target?.notas || '';
+    renderMealRangePreview(
+        'mealBreakTodayDurationPreview',
+        'mealBreakTodayDurationInput',
+        evaluateMealRangeClient(startHora, endHora, effTipo)
+    );
     form.hidden = false;
     if (timeEl) timeEl.focus();
 }
@@ -27282,25 +27493,39 @@ function openBreakNapSlotFormForEdit(slot = null) {
     const tipoEl = document.getElementById('breakNapSlotTipoInput');
     const titleEl = document.getElementById('breakNapSlotTitleInput');
     const horaEl = document.getElementById('breakNapSlotHoraInput');
+    const endEl = document.getElementById('breakNapSlotEndInput');
     const durEl = document.getElementById('breakNapSlotDuracionInput');
     if (!form) return;
 
+    const effTipo = slot ? (slot.tipo === 'nap' ? 'nap' : 'break') : 'break';
+    const startHora = slot ? String(slot.hora || '16:00').slice(0, 5) : '16:00';
+    const durMin = slot ? (Number(slot.duracionMin) || 20) : 20;
+    const endHora = slot?.horaFin || clampSameDayEndHhmm(hhmmToMinutes(startHora), durMin);
+    mealsState.slotFormPreferredDur = durMin;
+
     if (slot) {
         if (idEl) idEl.value = slot.id || '';
-        if (tipoEl) tipoEl.value = slot.tipo === 'nap' ? 'nap' : 'break';
+        if (tipoEl) tipoEl.value = effTipo;
         if (titleEl) titleEl.value = slot.titulo || '';
-        if (horaEl) horaEl.value = slot.hora || '16:00';
-        if (durEl) durEl.value = String(slot.duracionMin || 20);
+        if (horaEl) horaEl.value = startHora;
+        if (endEl) endEl.value = endHora;
+        if (durEl) durEl.value = String(durMin);
         mealsState.selectedBreakDays = new Set(Array.isArray(slot.days) ? slot.days.map(Number) : [1, 2, 3, 4, 5]);
     } else {
         if (idEl) idEl.value = '';
         if (tipoEl) tipoEl.value = 'break';
         if (titleEl) titleEl.value = '';
-        if (horaEl) horaEl.value = '16:00';
-        if (durEl) durEl.value = '20';
+        if (horaEl) horaEl.value = startHora;
+        if (endEl) endEl.value = endHora;
+        if (durEl) durEl.value = String(durMin);
         mealsState.selectedBreakDays = new Set([1, 2, 3, 4, 5]);
     }
     syncBreakNapSlotDaysPillsUI();
+    renderMealRangePreview(
+        'breakNapSlotDurationPreview',
+        'breakNapSlotDuracionInput',
+        evaluateMealRangeClient(startHora, endHora, effTipo)
+    );
     form.hidden = false;
     if (titleEl) titleEl.focus();
 }
@@ -27341,6 +27566,63 @@ function initMealsHandlers() {
         btnCancelToday.addEventListener('click', () => { todayForm.hidden = true; });
     }
 
+    const dayStartEl = document.getElementById('mealBreakTodayTimeInput');
+    const dayEndEl = document.getElementById('mealBreakTodayEndTimeInput');
+    const dayTipoEl = document.getElementById('mealBreakTodayTipoInput');
+    const btnDayNow = document.getElementById('btnMealDayUseNow');
+    const resolveDayFormTipo = () => {
+        const sc = document.getElementById('mealBreakTodaySlotClave')?.value || '';
+        if (sc === 'breakfast' || sc === 'lunch' || sc === 'dinner') return 'meal';
+        return dayTipoEl?.value === 'nap' ? 'nap' : 'break';
+    };
+    const refreshDayPreview = () => {
+        const res = evaluateMealRangeClient(dayStartEl?.value, dayEndEl?.value, resolveDayFormTipo());
+        renderMealRangePreview('mealBreakTodayDurationPreview', 'mealBreakTodayDurationInput', res);
+        return res;
+    };
+    if (dayStartEl && dayEndEl) {
+        const onStartUpdate = () => {
+            const tp = resolveDayFormTipo();
+            syncMealEndInputOnStartChange(dayStartEl, dayEndEl, tp, mealsState.dayFormPreferredDur);
+            const r = refreshDayPreview();
+            if (r.valid) mealsState.dayFormPreferredDur = r.durMin;
+        };
+        const onEndUpdate = () => {
+            const r = refreshDayPreview();
+            if (r.valid) mealsState.dayFormPreferredDur = r.durMin;
+        };
+        dayStartEl.addEventListener('input', onStartUpdate);
+        dayStartEl.addEventListener('change', onStartUpdate);
+        dayEndEl.addEventListener('input', onEndUpdate);
+        dayEndEl.addEventListener('change', onEndUpdate);
+    }
+    if (dayTipoEl && dayStartEl && dayEndEl) {
+        dayTipoEl.addEventListener('change', () => {
+            const tp = resolveDayFormTipo();
+            const bounds = getMealTypeDurationBounds(tp);
+            if (!mealsState.dayFormPreferredDur || mealsState.dayFormPreferredDur === 20 || mealsState.dayFormPreferredDur === 30 || mealsState.dayFormPreferredDur < bounds.min || mealsState.dayFormPreferredDur > bounds.max) {
+                mealsState.dayFormPreferredDur = bounds.suggested;
+            }
+            const s = String(dayStartEl.value || '').trim().slice(0, 5);
+            if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(s)) {
+                dayEndEl.value = clampSameDayEndHhmm(hhmmToMinutes(s), mealsState.dayFormPreferredDur);
+            }
+            refreshDayPreview();
+        });
+    }
+    if (btnDayNow && dayStartEl && dayEndEl) {
+        btnDayNow.addEventListener('click', () => {
+            const tp = resolveDayFormTipo();
+            const bounds = getMealTypeDurationBounds(tp);
+            const nowHhMm = getLocalCurrentHhmm();
+            const dur = Math.max(bounds.min, Math.min(bounds.max, Number(mealsState.dayFormPreferredDur) || bounds.suggested));
+            dayStartEl.value = nowHhMm;
+            dayEndEl.value = clampSameDayEndHhmm(hhmmToMinutes(nowHhMm), dur);
+            const r = refreshDayPreview();
+            if (r.valid) mealsState.dayFormPreferredDur = r.durMin;
+        });
+    }
+
     if (todayForm) {
         todayForm.addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -27351,8 +27633,15 @@ function initMealsHandlers() {
             const tipo = isMeal ? 'meal' : (document.getElementById('mealBreakTodayTipoInput')?.value || 'break');
             const titulo = String(document.getElementById('mealBreakTodayTitleInput')?.value || '').trim()
                 || (tipo === 'nap' ? 'Siesta' : (tipo === 'meal' ? 'Comida' : 'Break'));
-            const horaProgramada = String(document.getElementById('mealBreakTodayTimeInput')?.value || '').trim();
-            const duracionMin = Number.parseInt(document.getElementById('mealBreakTodayDurationInput')?.value || '20', 10);
+            const horaProgramada = String(dayStartEl?.value || '').trim();
+            const horaFin = String(dayEndEl?.value || '').trim();
+            const rangeRes = evaluateMealRangeClient(horaProgramada, horaFin, tipo);
+            renderMealRangePreview('mealBreakTodayDurationPreview', 'mealBreakTodayDurationInput', rangeRes);
+            if (!rangeRes.valid) {
+                showToast('err', rangeRes.labelText);
+                if (dayEndEl) dayEndEl.focus();
+                return;
+            }
             const notas = String(document.getElementById('mealBreakTodayNotesInput')?.value || '').trim();
 
             await submitMealBreakMutation({
@@ -27363,8 +27652,9 @@ function initMealsHandlers() {
                     ...(slotClave ? { slot_clave: slotClave } : {}),
                     ...(editId ? { id: Number(editId) } : {}),
                     titulo,
-                    hora_programada: horaProgramada,
-                    duracion_min: duracionMin,
+                    hora_programada: rangeRes.startHhMm,
+                    hora_fin: rangeRes.endHhMm,
+                    duracion_min: rangeRes.durMin,
                     notas: notas || null
                 },
                 btnEl: btnSave,
@@ -27441,31 +27731,88 @@ function initMealsHandlers() {
         });
     }
 
+    const quickLeadSel = document.getElementById('mealsQuickEndingLeadSelect');
+    if (quickLeadSel) {
+        quickLeadSel.addEventListener('change', () => {
+            const leadNum = Number(quickLeadSel.value);
+            if (!Number.isInteger(leadNum) || leadNum < 0 || leadNum > 60) return;
+            persistMealBreakSettingsPatch(
+                { mealBreakEndingLeadMinutes: leadNum },
+                null,
+                leadNum > 0
+                    ? tUi(`Ending alert set to ${leadNum} min before block ends.`, `Aviso configurado ${leadNum} min antes de terminar el bloque.`)
+                    : tUi('Pre-end meal/break alert disabled.', 'Aviso antes de terminar desactivado.')
+            );
+        });
+    }
+
+    const btnOpenEndingSettings = document.getElementById('btnMealsOpenEndingSettings');
+    if (btnOpenEndingSettings) {
+        btnOpenEndingSettings.addEventListener('click', () => {
+            if (typeof showView === 'function') {
+                showView('settings', true);
+            }
+            const blockEl = document.getElementById('settingsMealsRulesBlock');
+            if (blockEl && typeof blockEl.scrollIntoView === 'function') {
+                setTimeout(() => blockEl.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+            }
+        });
+    }
+
+    [
+        { slot: 'breakfast', cap: 'Breakfast' },
+        { slot: 'lunch', cap: 'Lunch' },
+        { slot: 'dinner', cap: 'Dinner' }
+    ].forEach(({ slot, cap }) => {
+        const sEl = document.getElementById(`mealSlotHora${cap}`);
+        const eEl = document.getElementById(`mealSlotEnd${cap}`);
+        if (!sEl || !eEl) return;
+        const refreshSlotPreview = () => {
+            const r = evaluateMealRangeClient(sEl.value, eEl.value, 'meal');
+            renderMealRangePreview(`mealSlotPreview${cap}`, `mealSlotDur${cap}`, r);
+            if (r.valid) mealsState.mandatoryPreferredDur[slot] = r.durMin;
+            return r;
+        };
+        const onSlotStart = () => {
+            syncMealEndInputOnStartChange(sEl, eEl, 'meal', mealsState.mandatoryPreferredDur[slot] || 45);
+            refreshSlotPreview();
+        };
+        sEl.addEventListener('input', onSlotStart);
+        sEl.addEventListener('change', onSlotStart);
+        eEl.addEventListener('input', refreshSlotPreview);
+        eEl.addEventListener('change', refreshSlotPreview);
+    });
+
     const mandatoryForm = document.getElementById('mandatoryMealsScheduleForm');
     if (mandatoryForm) {
         mandatoryForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const btnSave = document.getElementById('btnSaveMandatoryMeals');
-            const payloadMeals = [
-                {
-                    slot: 'breakfast',
-                    titulo: String(document.getElementById('mealSlotTitleBreakfast')?.value || 'Desayuno').trim() || 'Desayuno',
-                    hora: String(document.getElementById('mealSlotHoraBreakfast')?.value || '08:30').trim(),
-                    duracionMin: Number.parseInt(document.getElementById('mealSlotDurBreakfast')?.value || '40', 10)
-                },
-                {
-                    slot: 'lunch',
-                    titulo: String(document.getElementById('mealSlotTitleLunch')?.value || 'Comida').trim() || 'Comida',
-                    hora: String(document.getElementById('mealSlotHoraLunch')?.value || '14:00').trim(),
-                    duracionMin: Number.parseInt(document.getElementById('mealSlotDurLunch')?.value || '50', 10)
-                },
-                {
-                    slot: 'dinner',
-                    titulo: String(document.getElementById('mealSlotTitleDinner')?.value || 'Cena').trim() || 'Cena',
-                    hora: String(document.getElementById('mealSlotHoraDinner')?.value || '20:30').trim(),
-                    duracionMin: Number.parseInt(document.getElementById('mealSlotDurDinner')?.value || '40', 10)
-                }
+            const slotsMeta = [
+                { slot: 'breakfast', cap: 'Breakfast', defTitle: 'Desayuno', defHora: '08:30', defEnd: '09:10' },
+                { slot: 'lunch', cap: 'Lunch', defTitle: 'Comida', defHora: '14:00', defEnd: '14:50' },
+                { slot: 'dinner', cap: 'Dinner', defTitle: 'Cena', defHora: '20:30', defEnd: '21:10' }
             ];
+            const payloadMeals = [];
+            for (const m of slotsMeta) {
+                const startVal = String(document.getElementById(`mealSlotHora${m.cap}`)?.value || m.defHora).trim();
+                const endInput = document.getElementById(`mealSlotEnd${m.cap}`);
+                const endVal = String(endInput?.value || m.defEnd).trim();
+                const rangeRes = evaluateMealRangeClient(startVal, endVal, 'meal');
+                renderMealRangePreview(`mealSlotPreview${m.cap}`, `mealSlotDur${m.cap}`, rangeRes);
+                if (!rangeRes.valid) {
+                    showToast('err', rangeRes.labelText);
+                    if (endInput) endInput.focus();
+                    return;
+                }
+                payloadMeals.push({
+                    slot: m.slot,
+                    titulo: String(document.getElementById(`mealSlotTitle${m.cap}`)?.value || m.defTitle).trim() || m.defTitle,
+                    hora: rangeRes.startHhMm,
+                    horaFin: rangeRes.endHhMm,
+                    duracionMin: rangeRes.durMin
+                });
+            }
             await persistMealBreakSettingsPatch(
                 { mandatoryMealsSchedule: payloadMeals, mandatoryMealsConfigured: true },
                 btnSave,
@@ -27480,6 +27827,58 @@ function initMealsHandlers() {
     if (btnOpenBreakSlot) btnOpenBreakSlot.addEventListener('click', () => openBreakNapSlotFormForEdit(null));
     if (btnCancelBreakSlot && breakSlotForm) {
         btnCancelBreakSlot.addEventListener('click', () => { breakSlotForm.hidden = true; });
+    }
+
+    const slotStartEl = document.getElementById('breakNapSlotHoraInput');
+    const slotEndEl = document.getElementById('breakNapSlotEndInput');
+    const slotTipoEl = document.getElementById('breakNapSlotTipoInput');
+    const btnSlotNow = document.getElementById('btnBreakNapSlotUseNow');
+    const resolveSlotTipo = () => (slotTipoEl?.value === 'nap' ? 'nap' : 'break');
+    const refreshSlotFormPreview = () => {
+        const res = evaluateMealRangeClient(slotStartEl?.value, slotEndEl?.value, resolveSlotTipo());
+        renderMealRangePreview('breakNapSlotDurationPreview', 'breakNapSlotDuracionInput', res);
+        return res;
+    };
+    if (slotStartEl && slotEndEl) {
+        const onSlotStart = () => {
+            syncMealEndInputOnStartChange(slotStartEl, slotEndEl, resolveSlotTipo(), mealsState.slotFormPreferredDur);
+            const r = refreshSlotFormPreview();
+            if (r.valid) mealsState.slotFormPreferredDur = r.durMin;
+        };
+        const onSlotEnd = () => {
+            const r = refreshSlotFormPreview();
+            if (r.valid) mealsState.slotFormPreferredDur = r.durMin;
+        };
+        slotStartEl.addEventListener('input', onSlotStart);
+        slotStartEl.addEventListener('change', onSlotStart);
+        slotEndEl.addEventListener('input', onSlotEnd);
+        slotEndEl.addEventListener('change', onSlotEnd);
+    }
+    if (slotTipoEl && slotStartEl && slotEndEl) {
+        slotTipoEl.addEventListener('change', () => {
+            const tp = resolveSlotTipo();
+            const bounds = getMealTypeDurationBounds(tp);
+            if (!mealsState.slotFormPreferredDur || mealsState.slotFormPreferredDur === 20 || mealsState.slotFormPreferredDur === 30 || mealsState.slotFormPreferredDur < bounds.min || mealsState.slotFormPreferredDur > bounds.max) {
+                mealsState.slotFormPreferredDur = bounds.suggested;
+            }
+            const s = String(slotStartEl.value || '').trim().slice(0, 5);
+            if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(s)) {
+                slotEndEl.value = clampSameDayEndHhmm(hhmmToMinutes(s), mealsState.slotFormPreferredDur);
+            }
+            refreshSlotFormPreview();
+        });
+    }
+    if (btnSlotNow && slotStartEl && slotEndEl) {
+        btnSlotNow.addEventListener('click', () => {
+            const tp = resolveSlotTipo();
+            const bounds = getMealTypeDurationBounds(tp);
+            const nowHhMm = getLocalCurrentHhmm();
+            const dur = Math.max(bounds.min, Math.min(bounds.max, Number(mealsState.slotFormPreferredDur) || bounds.suggested));
+            slotStartEl.value = nowHhMm;
+            slotEndEl.value = clampSameDayEndHhmm(hhmmToMinutes(nowHhMm), dur);
+            const r = refreshSlotFormPreview();
+            if (r.valid) mealsState.slotFormPreferredDur = r.durMin;
+        });
     }
 
     document.querySelectorAll('#breakNapSlotDaysPills .workout-day-pill').forEach((btn) => {
@@ -27503,12 +27902,19 @@ function initMealsHandlers() {
                 showToast('err', tUi('Select at least one day of the week.', 'Selecciona al menos un día de la semana.'));
                 return;
             }
-            const tipo = document.getElementById('breakNapSlotTipoInput')?.value === 'nap' ? 'nap' : 'break';
+            const tipo = resolveSlotTipo();
             const slotId = document.getElementById('breakNapSlotIdInput')?.value || `${tipo}-${Date.now()}`;
             const titulo = String(document.getElementById('breakNapSlotTitleInput')?.value || '').trim()
                 || (tipo === 'nap' ? 'Siesta' : 'Break');
-            const hora = String(document.getElementById('breakNapSlotHoraInput')?.value || '16:00').trim();
-            const duracionMin = Number.parseInt(document.getElementById('breakNapSlotDuracionInput')?.value || '20', 10);
+            const hora = String(slotStartEl?.value || '16:00').trim();
+            const horaFin = String(slotEndEl?.value || '16:20').trim();
+            const rangeRes = evaluateMealRangeClient(hora, horaFin, tipo);
+            renderMealRangePreview('breakNapSlotDurationPreview', 'breakNapSlotDuracionInput', rangeRes);
+            if (!rangeRes.valid) {
+                showToast('err', rangeRes.labelText);
+                if (slotEndEl) slotEndEl.focus();
+                return;
+            }
 
             const currentList = Array.isArray(currentSettings?.breakAndNapSchedule) ? [...currentSettings.breakAndNapSchedule] : [];
             const existingIdx = currentList.findIndex((s) => s.id === slotId);
@@ -27517,8 +27923,9 @@ function initMealsHandlers() {
                 tipo,
                 titulo,
                 days,
-                hora,
-                duracionMin,
+                hora: rangeRes.startHhMm,
+                horaFin: rangeRes.endHhMm,
+                duracionMin: rangeRes.durMin,
                 paused: existingIdx !== -1 ? Boolean(currentList[existingIdx].paused) : false
             };
 

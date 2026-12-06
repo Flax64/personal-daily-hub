@@ -3806,10 +3806,21 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
             'id="mealsBreaksTodayList"',
             'id="mealBreakPostponeControls"',
             'id="mealBreakTodayForm"',
+            'id="mealBreakTodayEndTimeInput"',
+            'id="btnMealDayUseNow"',
+            'id="mealBreakTodayDurationPreview"',
             'id="mealsScheduleCard"',
+            'id="mealsEndingLeadQuickBar"',
+            'id="mealsQuickEndingLeadSelect"',
             'id="mandatoryMealsScheduleForm"',
+            'id="mealSlotEndBreakfast"',
+            'id="mealSlotEndLunch"',
+            'id="mealSlotEndDinner"',
             'id="btnSaveMandatoryMeals"',
             'id="breakNapScheduleForm"',
+            'id="breakNapSlotEndInput"',
+            'id="btnBreakNapSlotUseNow"',
+            'id="breakNapSlotDurationPreview"',
             'id="breakNapScheduleList"',
             'id="mealBreakConflictModal"',
             'id="btnMealBreakConflictKeepAgenda"',
@@ -3818,6 +3829,8 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
             'id="settingsMealsRulesBlock"',
             'id="setMealRemindersEnabled"',
             'id="setMealRemindersPaused"',
+            'id="setMealBreakEndingLeadPreset"',
+            'id="setMealBreakEndingLeadMin"',
             'id="btnSettingsGoMealsSchedule"',
             'id="homeWorkoutSummary"',
             'id="homeMealsSummary"'
@@ -3887,15 +3900,25 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
         // 7. Claves bilingües EN/ES en public/i18n.js y lib/server-i18n.js
         assert.ok(i18nJs.includes("['Meals, Breaks & Naps', 'Comer, Breaks y Siestas']"));
         assert.ok(i18nJs.includes("['🍽️ Meals & Breaks', '🍽️ Comidas y Breaks']"));
+        assert.ok(i18nJs.includes("['End Time:', 'Hora de fin:']"));
+        assert.ok(i18nJs.includes("['🕒 Now', '🕒 Ahora']"));
+        assert.ok(i18nJs.includes("['5 min before ending', '5 min antes de terminar']"));
+        assert.ok(i18nJs.includes("['10 min before ending', '10 min antes de terminar']"));
         for (const key of [
             'category.meals',
             'action.complete_meal',
             'action.open_meals',
+            'meals.kind.meal',
+            'meals.kind.break',
+            'meals.kind.nap',
             'meals.meal_pre_title',
             'meals.meal_start_title',
             'meals.break_start_title',
             'meals.nap_pre_title',
             'meals.nap_start_title',
+            'meals.ending_title',
+            'meals.ending_message',
+            'meals.error_end_not_after_start',
             'reminder.meal_completed',
             'reminder.meal_ack_success',
             'reminder.meal_conflict'

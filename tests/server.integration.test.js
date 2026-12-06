@@ -577,6 +577,18 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, { affectedRows: 1 });
                 }
 
+                if (normalized.startsWith('DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = \'meals\' AND clave_unica LIKE ?')) {
+                    const targetUid = Number(params[0]);
+                    const rawPattern = String(params[1] || '');
+                    const prefix = rawPattern.endsWith('%') ? rawPattern.slice(0, -1) : rawPattern;
+                    for (const [k, val] of Array.from(reminderStatesMap.entries())) {
+                        if (Number(val.usuario_id) === targetUid && val.tipo === 'meals' && String(val.clave_unica || '').startsWith(prefix)) {
+                            reminderStatesMap.delete(k);
+                        }
+                    }
+                    return finish(null, { affectedRows: 1 });
+                }
+
                 if (normalized.startsWith('DELETE FROM RecordatoriosEstado WHERE ref_id = ?')) {
                     const targetRefId = Number(params[0]);
                     const targetTipo = normalized.includes("tipo = 'workout'")
@@ -10934,6 +10946,227 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             const mealPush = JSON.parse(ntfyCalls[0].options.body);
             assert.match(mealPush.sequence_id, /^[a-z0-9-]{1,64}$/);
             assert.strictEqual(mealPush.actions[0].label, 'Completar');
+
+            // 5. mealBreakEndingLeadMinutes en settings + hora_fin calculando duracion_min + aviso antes de terminar
+            for (const validLead of [5, 10, 0]) {
+                const leadRes = await request({
+                    port,
+                    method: 'PUT',
+                    reqPath: '/api/settings',
+                    headers: { Cookie: adminCookie },
+                    body: { mealBreakEndingLeadMinutes: validLead }
+                });
+                assert.strictEqual(leadRes.status, 200);
+                assert.strictEqual(JSON.parse(leadRes.body).settings.mealBreakEndingLeadMinutes, validLead);
+                const getLeadRes = await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } });
+                assert.strictEqual(JSON.parse(getLeadRes.body).settings.mealBreakEndingLeadMinutes, validLead);
+            }
+            for (const badLead of [99, -5, 'abc']) {
+                const badLeadRes = await request({
+                    port,
+                    method: 'PUT',
+                    reqPath: '/api/settings',
+                    headers: { Cookie: adminCookie },
+                    body: { mealBreakEndingLeadMinutes: badLead }
+                });
+                assert.strictEqual(badLeadRes.status, 400);
+            }
+
+            // 5a. Guardar bloque con hora_programada + hora_fin (sin duracion_min) y validar <= 400 + anti-empalmes
+            const endTimeSaveRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: testMonday, tipo: 'break', titulo: 'Descanso calculado', hora_programada: '17:00', hora_fin: '17:45' }
+            });
+            assert.strictEqual(endTimeSaveRes.status, 201);
+            const endTimeItem = JSON.parse(endTimeSaveRes.body).item;
+            assert.strictEqual(endTimeItem.duracion_min, 45);
+            assert.strictEqual(endTimeItem.hora_fin, '17:45');
+
+            for (const badEnd of ['17:00', '16:30']) {
+                const badSave = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/meals-breaks/save-day',
+                    headers: { Cookie: adminCookie },
+                    body: { fecha: testMonday, tipo: 'break', titulo: 'Rango invalido', hora_programada: '17:00', hora_fin: badEnd }
+                });
+                assert.strictEqual(badSave.status, 400);
+            }
+
+            // Anti-empalmes de 3 vías usando hora_programada + hora_fin (choca con Agenda a las 17:30)
+            const agSlotCheck = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'ag-mb-endtime-clash' },
+                body: { fecha: testMonday, hora: '17:30', actividad: 'Choque con break endTime', duracion_min: 15 }
+            });
+            assert.strictEqual(agSlotCheck.status, 409);
+            assert.strictEqual(JSON.parse(agSlotCheck.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // 5b. evaluateMealBreakReminders + ntfy para aviso configurable antes de terminar el bloque
+            const endingMonday = '2027-04-12';
+            const evalItems = [
+                {
+                    id: 901,
+                    usuario_id: 1,
+                    fecha: endingMonday,
+                    tipo: 'break',
+                    slot_clave: 'brk-end-test',
+                    titulo: 'YouTube Break',
+                    hora_programada: '16:00:00',
+                    duracion_min: 20,
+                    estado: 'programado'
+                },
+                {
+                    id: 902,
+                    usuario_id: 1,
+                    fecha: endingMonday,
+                    tipo: 'meal',
+                    slot_clave: 'lunch',
+                    titulo: 'Comida',
+                    hora_programada: '14:00:00',
+                    duracion_min: 45,
+                    estado: 'programado'
+                },
+                {
+                    id: 903,
+                    usuario_id: 1,
+                    fecha: endingMonday,
+                    tipo: 'break',
+                    slot_clave: 'brk-short-10',
+                    titulo: 'Break corto',
+                    hora_programada: '18:00:00',
+                    duracion_min: 10,
+                    estado: 'programado'
+                },
+                {
+                    id: 904,
+                    usuario_id: 1,
+                    fecha: endingMonday,
+                    tipo: 'break',
+                    slot_clave: 'brk-done',
+                    titulo: 'Break listo',
+                    hora_programada: '19:00:00',
+                    duracion_min: 20,
+                    estado: 'completado'
+                }
+            ];
+
+            // Con lead = 5 y break 16:00-16:20: a 16:10 no dispara; a 16:15 y 16:16 sí dispara en EN y ES
+            const at1610 = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 5 },
+                todayItems: evalItems,
+                nowMs: srv.zonedDateTimeToUtcMs(endingMonday, '16:10', tz, 0),
+                uiLang: 'en'
+            });
+            assert.strictEqual(at1610.some((c) => c.mealStage === 'ending'), false);
+
+            for (const hhmmCheck of ['16:15', '16:16']) {
+                const endingEn = srv.evaluateMealBreakReminders({
+                    settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 5 },
+                    todayItems: evalItems,
+                    nowMs: srv.zonedDateTimeToUtcMs(endingMonday, hhmmCheck, tz, 0),
+                    uiLang: 'en'
+                });
+                const candEn = endingEn.find((c) => c.mealStage === 'ending' && c.refId === 901);
+                assert.ok(candEn, `Debe disparar meal-ending EN a las ${hhmmCheck}`);
+                assert.match(candEn.title, /5 min left in break: YouTube Break/);
+                assert.match(candEn.message, /16:20/);
+
+                const endingEs = srv.evaluateMealBreakReminders({
+                    settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 5 },
+                    todayItems: evalItems,
+                    nowMs: srv.zonedDateTimeToUtcMs(endingMonday, hhmmCheck, tz, 0),
+                    uiLang: 'es'
+                });
+                const candEs = endingEs.find((c) => c.mealStage === 'ending' && c.refId === 901);
+                assert.ok(candEs, `Debe disparar meal-ending ES a las ${hhmmCheck}`);
+                assert.match(candEs.title, /Quedan 5 min de break: YouTube Break/);
+                assert.match(candEs.message, /16:20/);
+
+                ntfyCalls.length = 0;
+                await srv.sendPhonePushViaNtfy({
+                    settings: {
+                        ...savedCfg,
+                        phoneNotificationsEnabled: true,
+                        ntfyServerUrl: 'https://ntfy.sh',
+                        ntfyTopic: 'dailyhub_test_meals_topic_2027',
+                        ntfyPriority: 4,
+                        publicBaseUrl: 'https://dailyhub.example.test'
+                    },
+                    reminder: { ...candEs, lang: 'es' },
+                    baseUrl: 'https://dailyhub.example.test',
+                    userId: 1,
+                    lang: 'es'
+                });
+                assert.strictEqual(ntfyCalls.length, 1);
+                const endPush = JSON.parse(ntfyCalls[0].options.body);
+                assert.match(endPush.sequence_id, /^[a-z0-9-]{1,64}$/);
+                assert.deepStrictEqual(endPush.actions.map((a) => a.label), ['Completar', 'Posponer 15m', 'OK']);
+            }
+
+            // Con lead = 10 y comida 14:00-14:45: dispara a las 14:35
+            const lunchEnding = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 10 },
+                todayItems: evalItems,
+                nowMs: srv.zonedDateTimeToUtcMs(endingMonday, '14:35', tz, 0),
+                uiLang: 'es'
+            });
+            assert.ok(lunchEnding.some((c) => c.mealStage === 'ending' && c.refId === 902 && /10 min/.test(c.title)));
+
+            // Break de 10 min con leadMin = 10 NO dispara (duracion_min <= leadMin)
+            const shortNoFire = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 10 },
+                todayItems: evalItems,
+                nowMs: srv.zonedDateTimeToUtcMs(endingMonday, '18:05', tz, 0),
+                uiLang: 'en'
+            });
+            assert.strictEqual(shortNoFire.some((c) => c.mealStage === 'ending' && c.refId === 903), false);
+
+            // lead = 0 o bloque completado NO dispara
+            const disabledFire = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 0 },
+                todayItems: evalItems,
+                nowMs: srv.zonedDateTimeToUtcMs(endingMonday, '16:15', tz, 0),
+                uiLang: 'en'
+            });
+            assert.strictEqual(disabledFire.some((c) => c.mealStage === 'ending'), false);
+
+            const completedNoFire = srv.evaluateMealBreakReminders({
+                settings: { ...savedCfg, timezone: tz, mealRemindersEnabled: true, mealRemindersPaused: false, mealBreakEndingLeadMinutes: 5 },
+                todayItems: evalItems,
+                nowMs: srv.zonedDateTimeToUtcMs(endingMonday, '19:16', tz, 0),
+                uiLang: 'en'
+            });
+            assert.strictEqual(completedNoFire.some((c) => c.mealStage === 'ending' && c.refId === 904), false);
+
+            // Al editar/posponer un bloque con nueva hora_fin, limpia claves previas meal-end:* / meal-ending:*
+            const staleEndKey = `1:meal-end:${endTimeItem.id}:${testMonday}:17:45`;
+            reminderStatesMap.set(staleEndKey, {
+                usuario_id: 1,
+                clave_unica: `meal-end:${endTimeItem.id}:${testMonday}:17:45`,
+                tipo: 'meals',
+                ref_id: endTimeItem.id,
+                titulo: 'Descanso calculado',
+                mensaje: '',
+                estado: 'dismissed',
+                snooze_hasta: null,
+                enviado_push_en: null
+            });
+            const updateEndRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { id: endTimeItem.id, fecha: testMonday, tipo: 'break', titulo: 'Descanso ajustado', hora_programada: '17:00', hora_fin: '17:55' }
+            });
+            assert.strictEqual(updateEndRes.status, 200);
+            assert.strictEqual(JSON.parse(updateEndRes.body).item.duracion_min, 55);
+            assert.strictEqual(reminderStatesMap.has(staleEndKey), false);
         } finally {
             global.fetch = origFetch;
             await request({
@@ -10945,6 +11178,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     ...origSettings,
                     mealRemindersEnabled: origSettings.mealRemindersEnabled ?? false,
                     mealRemindersPaused: origSettings.mealRemindersPaused ?? false,
+                    mealBreakEndingLeadMinutes: origSettings.mealBreakEndingLeadMinutes ?? 5,
                     mandatoryMealsConfigured: origSettings.mandatoryMealsConfigured ?? false,
                     mandatoryMealsSchedule: origSettings.mandatoryMealsSchedule,
                     breakAndNapSchedule: origSettings.breakAndNapSchedule ?? []

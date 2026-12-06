@@ -14285,12 +14285,131 @@ body.agenda-dragging-active {
 
 .mandatory-meal-inputs {
     display: grid;
-    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.7fr);
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.85fr);
     gap: 8px;
+    align-items: center;
 }
 
 .mandatory-meal-inputs input {
     min-width: 0;
+}
+
+.mandatory-meal-time-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    align-items: center;
+    min-width: 0;
+}
+
+.mandatory-meal-time-pair .hour-picker,
+.meal-time-range-grid .hour-picker,
+.meal-time-input-with-now .hour-picker {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    max-width: none;
+    box-sizing: border-box;
+}
+
+.meal-time-range-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 12px;
+    align-items: end;
+    margin-bottom: 6px;
+}
+
+.meal-time-range-grid .form-group {
+    min-width: 0;
+    margin-bottom: 0;
+}
+
+.meal-time-input-with-now {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    flex-wrap: nowrap;
+}
+
+.btn-meal-now {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    min-height: 40px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--brand-primary) 45%, var(--border-color));
+    background: color-mix(in srgb, var(--brand-primary) 12%, var(--bg-soft, #ffffff));
+    color: var(--brand-primary);
+    font-size: 0.84rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-meal-now:hover,
+.btn-meal-now:focus-visible {
+    background: color-mix(in srgb, var(--brand-primary) 22%, var(--bg-soft, #ffffff));
+    border-color: var(--brand-primary);
+}
+
+.meal-time-range-preview {
+    margin: 4px 0 12px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--brand-primary) 30%, var(--border-color));
+    background: color-mix(in srgb, var(--brand-primary) 8%, transparent);
+    color: var(--text-primary);
+    font-size: 0.83rem;
+    font-weight: 600;
+}
+
+.meal-time-range-preview.is-compact {
+    margin: 4px 0 0;
+    padding: 5px 9px;
+    font-size: 0.79rem;
+}
+
+.meal-time-range-preview.is-error {
+    border-color: rgba(239, 68, 68, 0.55);
+    background: rgba(239, 68, 68, 0.1);
+    color: #fca5a5;
+}
+
+[data-theme="light"] .meal-time-range-preview.is-error {
+    color: #b91c1c;
+}
+
+.meals-ending-lead-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    margin: 8px 0 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color);
+    background: color-mix(in srgb, var(--brand-primary) 6%, transparent);
+}
+
+.meals-ending-lead-status {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.meals-ending-lead-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.meals-settings-lead-row {
+    margin-top: 8px;
 }
 
 .home-workout-meta,
@@ -14311,6 +14430,20 @@ body.agenda-dragging-active {
         grid-template-columns: 1fr;
     }
 
+    .mandatory-meal-time-pair {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .meal-time-input-with-now {
+        flex-direction: row;
+        flex-wrap: nowrap;
+        min-width: 0;
+    }
+
+    .meals-ending-lead-bar {
+        align-items: flex-start;
+    }
+
     .meal-item-actions {
         flex-direction: column;
         align-items: stretch;
@@ -14318,5 +14451,18 @@ body.agenda-dragging-active {
 
     .meal-item-actions button {
         width: 100%;
+    }
+}
+
+@media (max-width: 520px) {
+    .meal-time-range-grid {
+        grid-template-columns: 1fr;
+        gap: 10px;
+    }
+}
+
+@media (max-width: 340px) {
+    .mandatory-meal-time-pair {
+        grid-template-columns: 1fr;
     }
 }
