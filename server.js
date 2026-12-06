@@ -4883,6 +4883,74 @@ function normalizeMealBreakDurationMin(rawVal, tipo = 'break', fallback = null) 
     return Number.isInteger(num) && num >= minDur && num <= maxDur ? num : defDur;
 }
 
+function normalizeMealBreakEndingLeadMinutes(rawVal, fallback = 5) {
+    if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
+        return fallback;
+    }
+    const num = Number(rawVal);
+    return Number.isInteger(num) && num >= 0 && num <= 60 ? num : fallback;
+}
+
+function resolveMealBreakDurationFromTimes({
+    hora_inicio,
+    hora_fin,
+    duracion_min,
+    tipo = 'break',
+    fallbackDur = null,
+    lang = 'en'
+} = {}) {
+    const cleanTipo = MEAL_BREAK_TIPOS_VALIDOS.has(String(tipo || '').trim().toLowerCase())
+        ? String(tipo).trim().toLowerCase()
+        : 'break';
+    const minDur = cleanTipo === 'meal' ? 15 : (cleanTipo === 'nap' ? 10 : 5);
+    const maxDur = cleanTipo === 'nap' ? 120 : 180;
+    const defDur = fallbackDur !== null ? fallbackDur : (cleanTipo === 'meal' ? 45 : (cleanTipo === 'nap' ? 25 : 20));
+    const uiLang = normalizeUiLang(lang, 'en');
+
+    const startInfo = normalizeWorkoutTimeInput(hora_inicio);
+    if (!startInfo) {
+        return { error: 'hora_programada must use HH:MM or HH:MM:SS format.' };
+    }
+    const startMin = hhmmToMinutes(startInfo.hhmm);
+
+    if (hora_fin !== undefined && hora_fin !== null && String(hora_fin).trim() !== '') {
+        if (typeof hora_fin === 'boolean') {
+            return { error: tServer(uiLang, 'meals.error_invalid_end_time') };
+        }
+        const endInfo = normalizeWorkoutTimeInput(hora_fin);
+        if (!endInfo) {
+            return { error: tServer(uiLang, 'meals.error_invalid_end_time') };
+        }
+        const endMin = hhmmToMinutes(endInfo.hhmm);
+        if (endMin <= startMin) {
+            return { error: tServer(uiLang, 'meals.error_end_not_after_start') };
+        }
+        const calcDur = endMin - startMin;
+        if (!Number.isInteger(calcDur) || calcDur < minDur || calcDur > maxDur) {
+            return { error: tServer(uiLang, 'meals.error_duration_range', { tipo: cleanTipo, minDur, maxDur }) };
+        }
+        return { duracion_min: calcDur, hora_inicio: startInfo.hhmm, hora_fin: endInfo.hhmm };
+    }
+
+    if (duracion_min !== undefined && duracion_min !== null && String(duracion_min).trim() !== '') {
+        if (typeof duracion_min === 'boolean' || !Number.isInteger(Number(duracion_min)) || Number(duracion_min) < minDur || Number(duracion_min) > maxDur) {
+            return { error: tServer(uiLang, 'meals.error_duration_range', { tipo: cleanTipo, minDur, maxDur }) };
+        }
+        const dur = Number(duracion_min);
+        return {
+            duracion_min: dur,
+            hora_inicio: startInfo.hhmm,
+            hora_fin: formatClockMinutesModServer(startMin + dur)
+        };
+    }
+
+    return {
+        duracion_min: defDur,
+        hora_inicio: startInfo.hhmm,
+        hora_fin: formatClockMinutesModServer(startMin + defDur)
+    };
+}
+
 function enrichMealBreakRow(row, _settings = null) {
     if (!row || typeof row !== 'object') return row;
     const tipo = MEAL_BREAK_TIPOS_VALIDOS.has(String(row.tipo || '').trim().toLowerCase())
@@ -4917,6 +4985,7 @@ function enrichMealBreakRow(row, _settings = null) {
         hora_programada: horaProgramada,
         hora,
         endHora,
+        hora_fin: endHora,
         duracion_min: durMin,
         estado,
         hora_inicio_real: serializeAgendaDateTime(row.hora_inicio_real),
@@ -8240,7 +8309,12 @@ app.post('/api/workout/:id/postpone', apiWriteLimiter.middleware, requireAdmin, 
     }
 
     const hasOffset = body.offsetMinutes !== undefined && body.offsetMinutes !== null && String(body.offsetMinutes).trim() !== '';
-    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const rawHora = body.hora_programada !== undefined
+        ? body.hora_programada
+        : (body.hora !== undefined ? body.hora : body.startTime);
+    const rawHoraFin = body.hora_fin !== undefined
+        ? body.hora_fin
+        : (body.horaFin !== undefined ? body.horaFin : body.endTime);
     const hasExplicitHora = rawHora !== undefined && rawHora !== null && String(rawHora).trim() !== '';
 
     if (!hasOffset && !hasExplicitHora) {
@@ -8415,9 +8489,14 @@ async function dismissMealBreakReminders(queryFn, userId, mealId, fecha, titulo 
     const cleanTitle = String(titulo || 'Meal/Break').slice(0, 140);
     const numId = mealId ? Number(mealId) : null;
     const keys = [`meals:${numId || fecha}:${fecha}`];
+    const tokens = [];
+    if (numId) tokens.push(String(numId));
     if (extraSlotKey) {
         const cleanSlot = String(extraSlotKey).replace(/[^a-zA-Z0-9_-]/g, '-');
-        if (cleanSlot) keys.push(`meals:${cleanSlot}:${fecha}`);
+        if (cleanSlot) {
+            keys.push(`meals:${cleanSlot}:${fecha}`);
+            tokens.push(cleanSlot);
+        }
     }
     for (const k of Array.from(new Set(keys))) {
         await queryFn(
@@ -8430,11 +8509,48 @@ async function dismissMealBreakReminders(queryFn, userId, mealId, fecha, titulo 
     if (numId) {
         await queryFn("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'meals'", [numId]);
     }
+    if (isValidIsoCalendarDate(fecha)) {
+        for (const tok of Array.from(new Set(tokens))) {
+            await queryFn(
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                [uid, `meal-end:${tok}:${fecha}:%`]
+            );
+            await queryFn(
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                [uid, `meal-ending:${tok}:${fecha}:%`]
+            );
+        }
+    }
 }
 
-async function clearMealBreakReminders(queryFn, mealId) {
-    if (!mealId) return;
-    await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'meals'", [Number(mealId)]);
+async function clearMealBreakReminders(queryFn, mealId, { userId = 1, fecha = null, extraSlotKey = null } = {}) {
+    const uid = Number(userId) || 1;
+    const numId = mealId ? Number(mealId) : null;
+    if (numId) {
+        await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'meals'", [numId]);
+    }
+    const tokens = [];
+    if (numId) tokens.push(String(numId));
+    if (extraSlotKey) {
+        const cleanSlot = String(extraSlotKey).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (cleanSlot) tokens.push(cleanSlot);
+    }
+    if (fecha && isValidIsoCalendarDate(fecha)) {
+        for (const tok of Array.from(new Set(tokens))) {
+            for (const pattern of [
+                `meal-end:${tok}:${fecha}:%`,
+                `meal-ending:${tok}:${fecha}:%`,
+                `meal-pre:${tok}:${fecha}:%`,
+                `meal-start:${tok}:${fecha}:%`,
+                `meals:${tok}:${fecha}%`
+            ]) {
+                await queryFn(
+                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                    [uid, pattern]
+                );
+            }
+        }
+    }
 }
 
 async function resolveMealBreakTargetForAction(queryFn, { rawIdParam, body = {}, userId, settings }) {
@@ -8850,7 +8966,11 @@ async function executeMealBreakSaveOrPostpone({
             } else {
                 savedId = await insertMealBreakRow(queryTx, payloadData);
             }
-            await clearMealBreakReminders(queryTx, savedId);
+            await clearMealBreakReminders(queryTx, savedId, {
+                userId,
+                fecha: targetFecha,
+                extraSlotKey: cleanSlotClave
+            });
             const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
             const enrichedItem = enrichMealBreakRow(savedRows[0] || { id: savedId, ...payloadData }, settings);
 
@@ -8887,7 +9007,11 @@ async function executeMealBreakSaveOrPostpone({
         } else {
             savedId = await insertMealBreakRow(queryTx, payloadData);
         }
-        await clearMealBreakReminders(queryTx, savedId);
+        await clearMealBreakReminders(queryTx, savedId, {
+            userId,
+            fecha: targetFecha,
+            extraSlotKey: cleanSlotClave
+        });
         const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
         const enrichedItem = enrichMealBreakRow(savedRows[0] || { id: savedId, ...payloadData }, settings);
 
@@ -8965,7 +9089,9 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
     if (!MEAL_BREAK_TIPOS_VALIDOS.has(rawTipo)) {
         return res.status(400).send('tipo must be meal, break, or nap.');
     }
-    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const rawHora = body.hora_programada !== undefined
+        ? body.hora_programada
+        : (body.hora !== undefined ? body.hora : body.startTime);
     const timeInfo = normalizeWorkoutTimeInput(rawHora);
     if (!timeInfo) {
         return res.status(400).send('hora_programada must use HH:MM or HH:MM:SS format.');
@@ -8977,17 +9103,10 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
         return res.status(400).send('Invalid conflictResolution (allowed: ask, keep_agenda, shift_agenda_block).');
     }
 
-    const minDur = rawTipo === 'meal' ? 15 : (rawTipo === 'nap' ? 10 : 5);
-    const maxDur = rawTipo === 'nap' ? 120 : 180;
-    const defaultDur = rawTipo === 'meal' ? 45 : (rawTipo === 'nap' ? 25 : 20);
+    const rawHoraFin = body.hora_fin !== undefined
+        ? body.hora_fin
+        : (body.horaFin !== undefined ? body.horaFin : body.endTime);
     const rawDur = body.duracion_min !== undefined ? body.duracion_min : body.duracionMin;
-    let duracionMin = defaultDur;
-    if (rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== '') {
-        if (typeof rawDur === 'boolean' || !Number.isInteger(Number(rawDur)) || Number(rawDur) < minDur || Number(rawDur) > maxDur) {
-            return res.status(400).send(`duracion_min for ${rawTipo} must be an integer between ${minDur} and ${maxDur}.`);
-        }
-        duracionMin = Number(rawDur);
-    }
 
     let slotClave = typeof body.slot_clave === 'string' && body.slot_clave.trim()
         ? body.slot_clave.trim().slice(0, 48)
@@ -9020,6 +9139,18 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
 
     try {
         const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const durRes = resolveMealBreakDurationFromTimes({
+            hora_inicio: timeInfo.hhmm,
+            hora_fin: rawHoraFin,
+            duracion_min: rawDur,
+            tipo: rawTipo,
+            lang: uiLang
+        });
+        if (durRes.error) {
+            return res.status(400).send(durRes.error);
+        }
+        const duracionMin = durRes.duracion_min;
         let existingRow = null;
         if (body.id !== undefined && body.id !== null && String(body.id).trim() !== '') {
             const explicitId = parseAgendaId(body.id);
@@ -9147,7 +9278,12 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
     }
 
     const hasOffset = body.offsetMinutes !== undefined && body.offsetMinutes !== null && String(body.offsetMinutes).trim() !== '';
-    const rawHora = body.hora_programada !== undefined ? body.hora_programada : body.hora;
+    const rawHora = body.hora_programada !== undefined
+        ? body.hora_programada
+        : (body.hora !== undefined ? body.hora : body.startTime);
+    const rawHoraFin = body.hora_fin !== undefined
+        ? body.hora_fin
+        : (body.horaFin !== undefined ? body.horaFin : body.endTime);
     const hasExplicitHora = rawHora !== undefined && rawHora !== null && String(rawHora).trim() !== '';
 
     if (!hasOffset && !hasExplicitHora) {
@@ -9214,10 +9350,24 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
             nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
         }
 
-        const duracionMin = normalizeMealBreakDurationMin(
-            body.duracion_min !== undefined ? body.duracion_min : row.duracion_min,
+        let duracionMin = normalizeMealBreakDurationMin(
+            body.duracion_min !== undefined ? body.duracion_min : (body.duracionMin !== undefined ? body.duracionMin : row.duracion_min),
             row.tipo
         );
+        if (!hasOffset && rawHoraFin !== undefined && rawHoraFin !== null && String(rawHoraFin).trim() !== '') {
+            const uiLang = resolveRequestUiLang({ settings, req });
+            const durRes = resolveMealBreakDurationFromTimes({
+                hora_inicio: nextTimeInfo.hhmm,
+                hora_fin: rawHoraFin,
+                duracion_min: body.duracion_min !== undefined ? body.duracion_min : (body.duracionMin !== undefined ? body.duracionMin : row.duracion_min),
+                tipo: row.tipo,
+                lang: uiLang
+            });
+            if (durRes.error) {
+                return res.status(400).send(durRes.error);
+            }
+            duracionMin = durRes.duracion_min;
+        }
         const nextEstado = prevEstado === 'omitido' && row.tipo !== 'meal' ? 'programado' : prevEstado;
 
         const outcome = await executeMealBreakSaveOrPostpone({
@@ -10917,7 +11067,7 @@ function getDefaultMandatoryMealsSchedule() {
     return DEFAULT_MANDATORY_MEALS_SCHEDULE.map((m) => ({ ...m }));
 }
 
-function validateMandatoryMealsScheduleInput(rawMeals) {
+function validateMandatoryMealsScheduleInput(rawMeals, lang = 'en') {
     if (!Array.isArray(rawMeals) || rawMeals.length !== 3) {
         return { error: 'Exactly 3 mandatory daily meals (breakfast, lunch, dinner) are required.' };
     }
@@ -10938,18 +11088,39 @@ function validateMandatoryMealsScheduleInput(rawMeals) {
             ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
             : defEntry.titulo;
 
-        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        const rawHoraVal = item.hora !== undefined
+            ? item.hora
+            : (item.hora_inicio !== undefined ? item.hora_inicio : item.startTime);
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(rawHoraVal || '').trim());
         if (!mHora) {
             return { error: `Mandatory meal (${slot}) hora must use HH:MM format (00:00 - 23:59).` };
         }
         const hora = `${mHora[1]}:${mHora[2]}`;
 
+        const rawEndVal = item.horaFin !== undefined
+            ? item.horaFin
+            : (item.hora_fin !== undefined ? item.hora_fin : item.endTime);
+        const rawDurVal = item.duracionMin !== undefined ? item.duracionMin : item.duracion_min;
+
         let duracionMin = defEntry.duracionMin;
-        if (item.duracionMin !== undefined) {
-            if (typeof item.duracionMin === 'boolean' || item.duracionMin === null || String(item.duracionMin).trim() === '') {
+        if (rawEndVal !== undefined && rawEndVal !== null && String(rawEndVal).trim() !== '') {
+            const durCheck = resolveMealBreakDurationFromTimes({
+                hora_inicio: hora,
+                hora_fin: rawEndVal,
+                duracion_min: rawDurVal,
+                tipo: 'meal',
+                fallbackDur: defEntry.duracionMin,
+                lang
+            });
+            if (durCheck.error) {
+                return { error: durCheck.error };
+            }
+            duracionMin = durCheck.duracion_min;
+        } else if (rawDurVal !== undefined) {
+            if (typeof rawDurVal === 'boolean' || rawDurVal === null || String(rawDurVal).trim() === '') {
                 return { error: `Mandatory meal (${slot}) duracionMin must be an integer between 15 and 180 minutes.` };
             }
-            const parsedDur = Number(item.duracionMin);
+            const parsedDur = Number(rawDurVal);
             if (!Number.isInteger(parsedDur) || parsedDur < 15 || parsedDur > 180) {
                 return { error: `Mandatory meal (${slot}) duracionMin must be an integer between 15 and 180 minutes.` };
             }
@@ -10986,18 +11157,34 @@ function sanitizeMandatoryMealsSchedule(rawMeals) {
         const slot = String(item.slot || item.slot_clave || '').trim().toLowerCase();
         if (!MANDATORY_MEAL_SLOTS.includes(slot) || candidateBySlot.has(slot)) continue;
         const defEntry = DEFAULT_MANDATORY_MEALS_SCHEDULE.find((d) => d.slot === slot);
-        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        const rawHoraVal = item.hora !== undefined
+            ? item.hora
+            : (item.hora_inicio !== undefined ? item.hora_inicio : item.startTime);
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(rawHoraVal || '').trim());
         const hora = mHora ? `${mHora[1]}:${mHora[2]}` : defEntry.hora;
         const titulo = typeof item.titulo === 'string' && item.titulo.trim()
             ? item.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
             : defEntry.titulo;
-        const rawDur = item.duracionMin;
-        const durNum = (typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '')
-            ? defEntry.duracionMin
-            : Number(rawDur);
-        const duracionMin = Number.isInteger(durNum)
-            ? Math.max(15, Math.min(180, durNum))
-            : defEntry.duracionMin;
+        const rawDur = item.duracionMin !== undefined ? item.duracionMin : item.duracion_min;
+        const rawEnd = item.horaFin !== undefined
+            ? item.horaFin
+            : (item.hora_fin !== undefined ? item.hora_fin : item.endTime);
+        const hasDur = !(typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '');
+        let duracionMin = defEntry.duracionMin;
+        if (hasDur) {
+            const durNum = Number(rawDur);
+            duracionMin = Number.isInteger(durNum)
+                ? Math.max(15, Math.min(180, durNum))
+                : defEntry.duracionMin;
+        } else if (rawEnd !== undefined && rawEnd !== null && String(rawEnd).trim() !== '') {
+            const endRes = resolveMealBreakDurationFromTimes({
+                hora_inicio: hora,
+                hora_fin: rawEnd,
+                tipo: 'meal',
+                fallbackDur: defEntry.duracionMin
+            });
+            duracionMin = endRes.duracion_min || defEntry.duracionMin;
+        }
         candidateBySlot.set(slot, { slot, titulo, hora, duracionMin });
     }
     const merged = MANDATORY_MEAL_SLOTS.map((s) => candidateBySlot.get(s) || { ...DEFAULT_MANDATORY_MEALS_SCHEDULE.find((d) => d.slot === s) });
@@ -11005,7 +11192,7 @@ function sanitizeMandatoryMealsSchedule(rawMeals) {
     return checked.schedule || getDefaultMandatoryMealsSchedule();
 }
 
-function validateBreakAndNapScheduleInput(rawList) {
+function validateBreakAndNapScheduleInput(rawList, lang = 'en') {
     if (!Array.isArray(rawList)) {
         return { error: 'Break and nap schedule must be an array.' };
     }
@@ -11056,7 +11243,10 @@ function validateBreakAndNapScheduleInput(rawList) {
             return { error: 'Break/nap days must contain integers from 0 (Sun) to 6 (Sat).' };
         }
 
-        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        const rawHoraVal = item.hora !== undefined
+            ? item.hora
+            : (item.hora_inicio !== undefined ? item.hora_inicio : item.startTime);
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(rawHoraVal || '').trim());
         if (!mHora) {
             return { error: 'Break/nap hora must use HH:MM format (00:00 - 23:59).' };
         }
@@ -11065,12 +11255,30 @@ function validateBreakAndNapScheduleInput(rawList) {
         const minDur = tipo === 'nap' ? 10 : 5;
         const maxDur = tipo === 'nap' ? 120 : 180;
         const fallbackDur = tipo === 'nap' ? 25 : 20;
+        const rawEndVal = item.horaFin !== undefined
+            ? item.horaFin
+            : (item.hora_fin !== undefined ? item.hora_fin : item.endTime);
+        const rawDurVal = item.duracionMin !== undefined ? item.duracionMin : item.duracion_min;
+
         let duracionMin = fallbackDur;
-        if (item.duracionMin !== undefined) {
-            if (typeof item.duracionMin === 'boolean' || item.duracionMin === null || String(item.duracionMin).trim() === '') {
+        if (rawEndVal !== undefined && rawEndVal !== null && String(rawEndVal).trim() !== '') {
+            const durCheck = resolveMealBreakDurationFromTimes({
+                hora_inicio: hora,
+                hora_fin: rawEndVal,
+                duracion_min: rawDurVal,
+                tipo,
+                fallbackDur,
+                lang
+            });
+            if (durCheck.error) {
+                return { error: durCheck.error };
+            }
+            duracionMin = durCheck.duracion_min;
+        } else if (rawDurVal !== undefined) {
+            if (typeof rawDurVal === 'boolean' || rawDurVal === null || String(rawDurVal).trim() === '') {
                 return { error: `Break/nap duracionMin must be an integer between ${minDur} and ${maxDur} minutes.` };
             }
-            const parsedDur = Number(item.duracionMin);
+            const parsedDur = Number(rawDurVal);
             if (!Number.isInteger(parsedDur) || parsedDur < minDur || parsedDur > maxDur) {
                 return { error: `Break/nap duracionMin must be an integer between ${minDur} and ${maxDur} minutes.` };
             }
@@ -11123,8 +11331,12 @@ function sanitizeBreakAndNapSchedule(rawList) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const tipo = String(item.tipo || 'break').trim().toLowerCase();
         if (tipo !== 'break' && tipo !== 'nap') continue;
-        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(item.hora || '').trim());
+        const rawHoraVal = item.hora !== undefined
+            ? item.hora
+            : (item.hora_inicio !== undefined ? item.hora_inicio : item.startTime);
+        const mHora = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(rawHoraVal || '').trim());
         if (!mHora) continue;
+        const hora = `${mHora[1]}:${mHora[2]}`;
         const days = Array.isArray(item.days)
             ? Array.from(new Set(
                 item.days
@@ -11150,20 +11362,33 @@ function sanitizeBreakAndNapSchedule(rawList) {
         const minDur = tipo === 'nap' ? 10 : 5;
         const maxDur = tipo === 'nap' ? 120 : 180;
         const fallbackDur = tipo === 'nap' ? 25 : 20;
-        const rawDur = item.duracionMin;
-        const durNum = (typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '')
-            ? fallbackDur
-            : Number(rawDur);
-        const duracionMin = Number.isInteger(durNum)
-            ? Math.max(minDur, Math.min(maxDur, durNum))
-            : fallbackDur;
+        const rawDur = item.duracionMin !== undefined ? item.duracionMin : item.duracion_min;
+        const rawEnd = item.horaFin !== undefined
+            ? item.horaFin
+            : (item.hora_fin !== undefined ? item.hora_fin : item.endTime);
+        const hasDur = !(typeof rawDur === 'boolean' || rawDur === null || rawDur === undefined || String(rawDur).trim() === '');
+        let duracionMin = fallbackDur;
+        if (hasDur) {
+            const durNum = Number(rawDur);
+            duracionMin = Number.isInteger(durNum)
+                ? Math.max(minDur, Math.min(maxDur, durNum))
+                : fallbackDur;
+        } else if (rawEnd !== undefined && rawEnd !== null && String(rawEnd).trim() !== '') {
+            const endRes = resolveMealBreakDurationFromTimes({
+                hora_inicio: hora,
+                hora_fin: rawEnd,
+                tipo,
+                fallbackDur
+            });
+            duracionMin = endRes.duracion_min || fallbackDur;
+        }
 
         out.push({
             id: slotId,
             tipo,
             titulo,
             days,
-            hora: `${mHora[1]}:${mHora[2]}`,
+            hora,
             duracionMin,
             paused: Boolean(item.paused),
             isBreakLap: true,
@@ -11227,6 +11452,7 @@ function getDefaultUserSettings() {
         workoutSchedule: [],
         mealRemindersEnabled: false,
         mealRemindersPaused: false,
+        mealBreakEndingLeadMinutes: 5,
         mandatoryMealsConfigured: false,
         mandatoryMealsSchedule: getDefaultMandatoryMealsSchedule(),
         breakAndNapSchedule: [],
@@ -11319,6 +11545,7 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
         workoutSchedule: sanitizeWorkoutSchedule(rest.workoutSchedule, workoutDefaultDur),
         mealRemindersEnabled: Boolean(rest.mealRemindersEnabled),
         mealRemindersPaused: Boolean(rest.mealRemindersPaused),
+        mealBreakEndingLeadMinutes: normalizeMealBreakEndingLeadMinutes(rest.mealBreakEndingLeadMinutes, 5),
         mandatoryMealsConfigured: Boolean(rest.mandatoryMealsConfigured),
         mandatoryMealsSchedule: sanitizeMandatoryMealsSchedule(rest.mandatoryMealsSchedule),
         breakAndNapSchedule: sanitizeBreakAndNapSchedule(rest.breakAndNapSchedule),
@@ -11393,6 +11620,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     next.workoutDefaultDurationMin = resolveWorkoutDefaultDuration(base.workoutDefaultDurationMin, 60);
     next.mealRemindersEnabled = Boolean(base.mealRemindersEnabled);
     next.mealRemindersPaused = Boolean(base.mealRemindersPaused);
+    next.mealBreakEndingLeadMinutes = normalizeMealBreakEndingLeadMinutes(base.mealBreakEndingLeadMinutes, 5);
     next.mandatoryMealsConfigured = Boolean(base.mandatoryMealsConfigured);
 
     if (input.uiLanguage !== undefined) {
@@ -11671,8 +11899,22 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         next.workoutSchedule = sanitizeWorkoutSchedule(base.workoutSchedule, next.workoutDefaultDurationMin);
     }
 
+    if (input.mealBreakEndingLeadMinutes !== undefined) {
+        const rawLead = input.mealBreakEndingLeadMinutes;
+        const parsedLead = (typeof rawLead === 'boolean' || rawLead === null || String(rawLead).trim() === '')
+            ? NaN
+            : Number(rawLead);
+        if (!Number.isInteger(parsedLead) || parsedLead < 0 || parsedLead > 60) {
+            if (!options?.fromStoredConfig) {
+                return { error: tServer(next.uiLanguage, 'meals.error_invalid_ending_lead') };
+            }
+        } else {
+            next.mealBreakEndingLeadMinutes = parsedLead;
+        }
+    }
+
     if (input.mandatoryMealsSchedule !== undefined) {
-        const mealRes = validateMandatoryMealsScheduleInput(input.mandatoryMealsSchedule);
+        const mealRes = validateMandatoryMealsScheduleInput(input.mandatoryMealsSchedule, next.uiLanguage);
         if (mealRes.error) {
             return { error: mealRes.error };
         }
@@ -11685,7 +11927,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     }
 
     if (input.breakAndNapSchedule !== undefined) {
-        const brkRes = validateBreakAndNapScheduleInput(input.breakAndNapSchedule);
+        const brkRes = validateBreakAndNapScheduleInput(input.breakAndNapSchedule, next.uiLanguage);
         if (brkRes.error) {
             return { error: brkRes.error };
         }
@@ -12314,20 +12556,24 @@ function evaluateMealBreakReminders({
         includeUnconfiguredMandatoryMeals: true
     });
 
+    const leadMin = settings.mealBreakEndingLeadMinutes !== undefined && settings.mealBreakEndingLeadMinutes !== null
+        ? normalizeMealBreakEndingLeadMinutes(settings.mealBreakEndingLeadMinutes, 5)
+        : 5;
+
     const out = [];
     for (const item of effectiveList) {
         if (!item || typeof item !== 'object') continue;
         if (item.paused === true) continue;
         const estado = String(item.estado || 'programado').trim().toLowerCase();
-        if (estado !== 'programado') continue;
+        if (estado !== 'programado' && estado !== 'en_progreso') continue;
 
         const sFecha = String(item.fecha || dateStr).trim().slice(0, 10);
         if (sFecha !== dateStr) continue;
 
         const hora = String(item.hora || item.hora_programada || '').trim().slice(0, 5);
         if (!/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
-        const startMs = zonedDateTimeToUtcMs(sFecha, hora, tz, 0);
-        if (!Number.isFinite(startMs)) continue;
+        const schedStartMs = zonedDateTimeToUtcMs(sFecha, hora, tz, 0);
+        if (!Number.isFinite(schedStartMs)) continue;
 
         const numericId = Number.isInteger(Number(item.id)) && Number(item.id) > 0
             ? Number(item.id)
@@ -12346,48 +12592,91 @@ function evaluateMealBreakReminders({
         const duracion = normalizeMealBreakDurationMin(item.duracion_min, item.tipo);
         const ackKey = `meals:${idOrSlot}:${sFecha}`;
 
-        if ((item.tipo === 'meal' || item.tipo === 'nap') && effectiveNowMs >= startMs - 15 * 60 * 1000 && effectiveNowMs < startMs) {
-            const titleKey = item.tipo === 'nap' ? 'meals.nap_pre_title' : 'meals.meal_pre_title';
-            const msgKey = item.tipo === 'nap' ? 'meals.nap_pre_message' : 'meals.meal_pre_message';
+        let activeStartMs = schedStartMs;
+        let endHHMM = item.hora_fin || item.endHora || formatClockMinutesModServer(hhmmToMinutes(hora) + duracion);
+        if (estado === 'en_progreso' && item.hora_inicio_real) {
+            const realStartMs = parseServerDateTimeMs(serializeAgendaDateTime(item.hora_inicio_real));
+            if (Number.isFinite(realStartMs)) {
+                activeStartMs = realStartMs;
+                endHHMM = getLocalNowParts(tz, new Date(activeStartMs + duracion * 60 * 1000)).hhmm;
+            }
+        }
+        const activeEndMs = activeStartMs + duracion * 60 * 1000;
+
+        const isEndingWindow = leadMin > 0 &&
+            duracion > leadMin &&
+            Number.isFinite(activeEndMs) &&
+            effectiveNowMs >= (activeEndMs - leadMin * 60 * 1000) &&
+            effectiveNowMs < activeEndMs;
+
+        if (isEndingWindow) {
+            const kindKey = item.tipo === 'meal' ? 'meals.kind.meal' : (item.tipo === 'nap' ? 'meals.kind.nap' : 'meals.kind.break');
             out.push({
-                key: `meal-pre:${idOrSlot}:${sFecha}:${hora}`,
-                ackKey,
+                key: `meal-ending:${idOrSlot}:${sFecha}:${endHHMM}:m${leadMin}`,
+                ackKey: `meal-end:${idOrSlot}:${sFecha}:${endHHMM}`,
                 type: 'meals',
                 mealKind: item.tipo,
-                mealStage: 'pre',
+                mealStage: 'ending',
+                leadMin,
+                endHora: endHHMM,
                 refId: numericId,
                 mealTargetId,
-                title: tServer(lang, titleKey, { titulo, hora }),
-                message: tServer(lang, msgKey, { titulo, hora, duracion }),
+                title: tServer(lang, 'meals.ending_title', {
+                    leadMin,
+                    kind: tServer(lang, kindKey),
+                    titulo
+                }),
+                message: tServer(lang, 'meals.ending_message', { titulo, endHHMM }),
                 targetView: 'meals',
                 targetDate: sFecha,
                 targetTime: hora,
                 canSnooze: true,
-                canComplete: false
+                canComplete: true
             });
-        } else if (effectiveNowMs >= startMs && effectiveNowMs <= startMs + 30 * 60 * 1000) {
-            const titleKey = item.tipo === 'meal'
-                ? 'meals.meal_start_title'
-                : (item.tipo === 'nap' ? 'meals.nap_start_title' : 'meals.break_start_title');
-            const msgKey = item.tipo === 'meal'
-                ? 'meals.meal_start_message'
-                : (item.tipo === 'nap' ? 'meals.nap_start_message' : 'meals.break_start_message');
-            out.push({
-                key: `meal-start:${idOrSlot}:${sFecha}:${hora}`,
-                ackKey,
-                type: 'meals',
-                mealKind: item.tipo,
-                mealStage: 'start',
-                refId: numericId,
-                mealTargetId,
-                title: tServer(lang, titleKey, { titulo, duracion }),
-                message: tServer(lang, msgKey, { titulo, duracion, hora }),
-                targetView: 'meals',
-                targetDate: sFecha,
-                targetTime: hora,
-                canSnooze: true,
-                canComplete: false
-            });
+        } else if (estado === 'programado') {
+            if ((item.tipo === 'meal' || item.tipo === 'nap') && effectiveNowMs >= schedStartMs - 15 * 60 * 1000 && effectiveNowMs < schedStartMs) {
+                const titleKey = item.tipo === 'nap' ? 'meals.nap_pre_title' : 'meals.meal_pre_title';
+                const msgKey = item.tipo === 'nap' ? 'meals.nap_pre_message' : 'meals.meal_pre_message';
+                out.push({
+                    key: `meal-pre:${idOrSlot}:${sFecha}:${hora}`,
+                    ackKey,
+                    type: 'meals',
+                    mealKind: item.tipo,
+                    mealStage: 'pre',
+                    refId: numericId,
+                    mealTargetId,
+                    title: tServer(lang, titleKey, { titulo, hora }),
+                    message: tServer(lang, msgKey, { titulo, hora, duracion }),
+                    targetView: 'meals',
+                    targetDate: sFecha,
+                    targetTime: hora,
+                    canSnooze: true,
+                    canComplete: false
+                });
+            } else if (effectiveNowMs >= schedStartMs && effectiveNowMs <= schedStartMs + 30 * 60 * 1000 && effectiveNowMs < activeEndMs) {
+                const titleKey = item.tipo === 'meal'
+                    ? 'meals.meal_start_title'
+                    : (item.tipo === 'nap' ? 'meals.nap_start_title' : 'meals.break_start_title');
+                const msgKey = item.tipo === 'meal'
+                    ? 'meals.meal_start_message'
+                    : (item.tipo === 'nap' ? 'meals.nap_start_message' : 'meals.break_start_message');
+                out.push({
+                    key: `meal-start:${idOrSlot}:${sFecha}:${hora}`,
+                    ackKey,
+                    type: 'meals',
+                    mealKind: item.tipo,
+                    mealStage: 'start',
+                    refId: numericId,
+                    mealTargetId,
+                    title: tServer(lang, titleKey, { titulo, duracion }),
+                    message: tServer(lang, msgKey, { titulo, duracion, hora }),
+                    targetView: 'meals',
+                    targetDate: sFecha,
+                    targetTime: hora,
+                    canSnooze: true,
+                    canComplete: false
+                });
+            }
         }
     }
     return out;
@@ -14179,6 +14468,7 @@ app.put('/api/settings', apiWriteLimiter.middleware, requireAdmin, requireNonEmp
         if (
             req.body.mealRemindersEnabled !== undefined ||
             req.body.mealRemindersPaused !== undefined ||
+            req.body.mealBreakEndingLeadMinutes !== undefined ||
             req.body.mandatoryMealsConfigured !== undefined ||
             req.body.mandatoryMealsSchedule !== undefined ||
             req.body.breakAndNapSchedule !== undefined
@@ -16226,7 +16516,7 @@ async function executeMealBreakReminderAction({
     allowConflictHttp409 = true
 }) {
     const parseKeyTarget = (rawKey) => {
-        const m = /^meal(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(String(rawKey || '').trim());
+        const m = /^meal(?:s|-(?:pre|start|end|ending)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(String(rawKey || '').trim());
         if (!m) return null;
         return { idOrSlot: m[1], fecha: m[2] };
     };
@@ -16471,6 +16761,18 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
             }
         }
         if (action === 'ack' && type === 'meals') {
+            const mEnding = /^meal-ending:([^:]+):(\d{4}-\d{2}-\d{2}):(\d{2}:\d{2})/.exec(key);
+            if (mEnding) {
+                await applyReminderSnoozeOrDismiss({
+                    userId: req.user.id,
+                    key: `meal-end:${mEnding[1]}:${mEnding[2]}:${mEnding[3]}`,
+                    type: 'meals',
+                    refId,
+                    action: 'ack',
+                    title,
+                    message
+                });
+            }
             const mKey = /^meal(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
             if (mKey) {
                 await applyReminderSnoozeOrDismiss({
@@ -16677,6 +16979,18 @@ const handleReminderExternalAction = async (req, res) => {
                 }
             }
             if (type === 'meals') {
+                const mEnding = /^meal-ending:([^:]+):(\d{4}-\d{2}-\d{2}):(\d{2}:\d{2})/.exec(key);
+                if (mEnding) {
+                    await applyReminderSnoozeOrDismiss({
+                        userId: effectiveUserId,
+                        key: `meal-end:${mEnding[1]}:${mEnding[2]}:${mEnding[3]}`,
+                        type: 'meals',
+                        refId,
+                        action: 'ack',
+                        title,
+                        message
+                    });
+                }
                 const mKey = /^meal(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
                 if (mKey) {
                     await applyReminderSnoozeOrDismiss({
@@ -21389,6 +21703,7 @@ module.exports = {
     validateMandatoryMealsScheduleInput,
     sanitizeBreakAndNapSchedule,
     validateBreakAndNapScheduleInput,
+    resolveMealBreakDurationFromTimes,
     buildEffectiveMealsBreaksForRange,
     buildMealBreakSummaryForDate,
     getDefaultUserSettings,
