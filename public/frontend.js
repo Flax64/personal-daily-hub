@@ -26932,7 +26932,7 @@ function renderMealsTodayCard() {
         if (estado === 'programado') {
             const btnStart = document.createElement('button');
             btnStart.type = 'button';
-            btnStart.className = 'btn-secondary btn-small';
+            btnStart.className = 'btn-secondary btn-small meal-action-btn';
             btnStart.textContent = tUi('▶ Start', '▶ Empezar');
             btnStart.addEventListener('click', () => submitMealBreakMutation({
                 url: `/api/meals-breaks/${encodeURIComponent(item.id)}/start`,
@@ -26946,7 +26946,7 @@ function renderMealsTodayCard() {
         if (estado !== 'completado' && estado !== 'omitido') {
             const btnDone = document.createElement('button');
             btnDone.type = 'button';
-            btnDone.className = 'btn-submit btn-small';
+            btnDone.className = 'btn-submit btn-small meal-action-btn';
             btnDone.textContent = tUi('✅ Done', '✅ Listo');
             btnDone.addEventListener('click', () => submitMealBreakMutation({
                 url: `/api/meals-breaks/${encodeURIComponent(item.id)}/complete`,
@@ -26958,14 +26958,14 @@ function renderMealsTodayCard() {
 
             const btnPostpone = document.createElement('button');
             btnPostpone.type = 'button';
-            btnPostpone.className = 'btn-secondary btn-small';
+            btnPostpone.className = 'btn-secondary btn-small meal-action-btn';
             btnPostpone.textContent = tUi('⏳ Postpone', '⏳ Posponer');
             btnPostpone.addEventListener('click', () => openMealBreakPostponeControls(item));
             actions.appendChild(btnPostpone);
 
             const btnEdit = document.createElement('button');
             btnEdit.type = 'button';
-            btnEdit.className = 'btn-secondary btn-small';
+            btnEdit.className = 'btn-secondary btn-small meal-action-btn';
             btnEdit.textContent = tUi('✏️ Adjust time', '✏️ Ajustar hora');
             btnEdit.addEventListener('click', () => openMealBreakTodayForm({ mode: 'edit', item }));
             actions.appendChild(btnEdit);
@@ -26976,7 +26976,7 @@ function renderMealsTodayCard() {
             if (estado !== 'completado' && estado !== 'omitido') {
                 const btnSkip = document.createElement('button');
                 btnSkip.type = 'button';
-                btnSkip.className = 'btn-secondary btn-small';
+                btnSkip.className = 'btn-secondary btn-small meal-action-btn';
                 btnSkip.textContent = tUi('⏭ Skip today', '⏭ Omitir hoy');
                 btnSkip.addEventListener('click', () => submitMealBreakMutation({
                     url: `/api/meals-breaks/${encodeURIComponent(item.id)}/skip`,
@@ -26989,7 +26989,7 @@ function renderMealsTodayCard() {
             if (/^\d+$/.test(String(item.id || ''))) {
                 const btnDel = document.createElement('button');
                 btnDel.type = 'button';
-                btnDel.className = 'btn-secondary btn-small btn-danger-outline';
+                btnDel.className = 'btn-secondary btn-small btn-danger-outline meal-action-btn';
                 btnDel.textContent = tUi('Remove', 'Quitar');
                 btnDel.addEventListener('click', () => submitMealBreakMutation({
                     url: `/api/meals-breaks/${encodeURIComponent(item.id)}`,

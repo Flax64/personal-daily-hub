@@ -313,13 +313,13 @@
                             <span class="nav-icon" aria-hidden="true">
                                 <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11"/><rect x="3" y="8.5" width="3.5" height="7" rx="1" fill="currentColor" fill-opacity="0.16"/><rect x="17.5" y="8.5" width="3.5" height="7" rx="1" fill="currentColor" fill-opacity="0.16"/><path d="M6.5 12h11"/></svg>
                             </span>
-                            <span class="nav-label">🏋️ Workout</span>
+                            <span class="nav-label">Workout</span>
                         </button>
                         <button type="button" class="nav-item admin-only-nav" data-view="meals" title="Meals, Breaks &amp; Naps">
                             <span class="nav-icon" aria-hidden="true">
                                 <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v7a2.5 2.5 0 0 0 5 0V3M7.5 3v18"/><path d="M16 3v18M16 3c2.5 0 4 2.2 4 5.5S18.5 13 16 13"/></svg>
                             </span>
-                            <span class="nav-label">🍽️ Meals &amp; Breaks</span>
+                            <span class="nav-label">Meals &amp; Breaks</span>
                         </button>
                         <button type="button" class="nav-item" data-view="journal" title="Journal Notes">
                             <span class="nav-icon" aria-hidden="true">
@@ -1445,8 +1445,14 @@
                                         <div class="mandatory-meal-inputs">
                                             <input type="text" id="mealSlotTitleBreakfast" maxlength="120" value="Desayuno" aria-label="Breakfast title" required>
                                             <div class="mandatory-meal-time-pair">
-                                                <input type="time" id="mealSlotHoraBreakfast" class="hour-picker" value="08:30" aria-label="Breakfast start time" required>
-                                                <input type="time" id="mealSlotEndBreakfast" class="hour-picker" value="09:10" aria-label="Breakfast end time" required>
+                                                <div class="mandatory-meal-time-field">
+                                                    <label for="mealSlotHoraBreakfast">Start Time:</label>
+                                                    <input type="time" id="mealSlotHoraBreakfast" class="hour-picker" value="08:30" aria-label="Breakfast start time" required>
+                                                </div>
+                                                <div class="mandatory-meal-time-field">
+                                                    <label for="mealSlotEndBreakfast">End Time:</label>
+                                                    <input type="time" id="mealSlotEndBreakfast" class="hour-picker" value="09:10" aria-label="Breakfast end time" required>
+                                                </div>
                                             </div>
                                             <input type="hidden" id="mealSlotDurBreakfast" value="40">
                                         </div>
@@ -1460,8 +1466,14 @@
                                         <div class="mandatory-meal-inputs">
                                             <input type="text" id="mealSlotTitleLunch" maxlength="120" value="Comida" aria-label="Lunch title" required>
                                             <div class="mandatory-meal-time-pair">
-                                                <input type="time" id="mealSlotHoraLunch" class="hour-picker" value="14:00" aria-label="Lunch start time" required>
-                                                <input type="time" id="mealSlotEndLunch" class="hour-picker" value="14:50" aria-label="Lunch end time" required>
+                                                <div class="mandatory-meal-time-field">
+                                                    <label for="mealSlotHoraLunch">Start Time:</label>
+                                                    <input type="time" id="mealSlotHoraLunch" class="hour-picker" value="14:00" aria-label="Lunch start time" required>
+                                                </div>
+                                                <div class="mandatory-meal-time-field">
+                                                    <label for="mealSlotEndLunch">End Time:</label>
+                                                    <input type="time" id="mealSlotEndLunch" class="hour-picker" value="14:50" aria-label="Lunch end time" required>
+                                                </div>
                                             </div>
                                             <input type="hidden" id="mealSlotDurLunch" value="50">
                                         </div>
@@ -1475,8 +1487,14 @@
                                         <div class="mandatory-meal-inputs">
                                             <input type="text" id="mealSlotTitleDinner" maxlength="120" value="Cena" aria-label="Dinner title" required>
                                             <div class="mandatory-meal-time-pair">
-                                                <input type="time" id="mealSlotHoraDinner" class="hour-picker" value="20:30" aria-label="Dinner start time" required>
-                                                <input type="time" id="mealSlotEndDinner" class="hour-picker" value="21:10" aria-label="Dinner end time" required>
+                                                <div class="mandatory-meal-time-field">
+                                                    <label for="mealSlotHoraDinner">Start Time:</label>
+                                                    <input type="time" id="mealSlotHoraDinner" class="hour-picker" value="20:30" aria-label="Dinner start time" required>
+                                                </div>
+                                                <div class="mandatory-meal-time-field">
+                                                    <label for="mealSlotEndDinner">End Time:</label>
+                                                    <input type="time" id="mealSlotEndDinner" class="hour-picker" value="21:10" aria-label="Dinner end time" required>
+                                                </div>
                                             </div>
                                             <input type="hidden" id="mealSlotDurDinner" value="40">
                                         </div>

@@ -998,11 +998,19 @@ body {
     font-weight: 700;
 }
 
+#view-inicio,
+#view-inicio .home-container {
+    overflow-x: hidden;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
 .home-summary-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
     gap: 16px;
     margin-bottom: 28px;
+    min-width: 0;
 }
 
 .summary-card {
@@ -1015,6 +1023,9 @@ body {
     justify-content: space-between;
     gap: 14px;
     border: 1px solid #eceef2;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
 }
 
 .summary-card-header {
@@ -1116,8 +1127,9 @@ body {
 
 .home-shortcuts-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
     gap: 14px;
+    min-width: 0;
 }
 
 .shortcut-card {
@@ -1132,6 +1144,13 @@ body {
     cursor: pointer;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.04);
     transition: transform 0.16s, border-color 0.16s, box-shadow 0.16s;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.shortcut-card > div {
+    min-width: 0;
 }
 
 .shortcut-card:hover {
@@ -13804,8 +13823,10 @@ body.agenda-dragging-active {
 
 .workout-today-form input[type="time"],
 .workout-slot-form input[type="time"] {
-    min-width: 150px;
+    min-width: 0;
     width: 100%;
+    max-width: none;
+    box-sizing: border-box;
 }
 
 .workout-duration-chips {
@@ -14062,6 +14083,15 @@ body.agenda-dragging-active {
     min-height: 40px;
 }
 
+@media (max-width: 1024px) {
+    .workout-top-grid,
+    .meals-top-grid,
+    #view-workout .view-grid-2,
+    #view-meals .view-grid-2 {
+        grid-template-columns: 1fr;
+    }
+}
+
 @media (max-width: 960px) {
     .workout-top-grid {
         grid-template-columns: 1fr;
@@ -14247,7 +14277,22 @@ body.agenda-dragging-active {
 .meal-item-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    align-items: center;
+    gap: 8px;
+}
+
+.meal-item-actions > button,
+.meal-item-actions .btn-submit {
+    flex: 1 1 120px;
+    width: auto;
+    min-width: 0;
+    min-height: 38px;
+    padding: 8px 12px;
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
 }
 
 .meals-sleep-isolation-note {
@@ -14274,6 +14319,7 @@ body.agenda-dragging-active {
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
 }
 
 .mandatory-meal-row-label {
@@ -14284,31 +14330,56 @@ body.agenda-dragging-active {
 }
 
 .mandatory-meal-inputs {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.85fr);
+    display: flex;
+    flex-direction: column;
     gap: 8px;
-    align-items: center;
+    width: 100%;
+    min-width: 0;
 }
 
 .mandatory-meal-inputs input {
     min-width: 0;
 }
 
+.mandatory-meal-inputs > input[type="text"] {
+    width: 100%;
+    box-sizing: border-box;
+}
+
 .mandatory-meal-time-pair {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    align-items: center;
+    grid-template-columns: repeat(2, minmax(132px, 1fr));
+    gap: 10px;
+    align-items: end;
+    width: 100%;
     min-width: 0;
 }
 
+.mandatory-meal-time-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.mandatory-meal-time-field label {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin: 0;
+}
+
 .mandatory-meal-time-pair .hour-picker,
+.mandatory-meal-time-pair input[type="time"],
 .meal-time-range-grid .hour-picker,
-.meal-time-input-with-now .hour-picker {
+.meal-time-range-grid input[type="time"],
+.meal-time-input-with-now .hour-picker,
+.meal-time-input-with-now input[type="time"] {
     flex: 1 1 auto;
     min-width: 0;
     width: 100%;
     max-width: none;
+    padding: 8px 10px;
     box-sizing: border-box;
 }
 
@@ -14384,11 +14455,10 @@ body.agenda-dragging-active {
 
 .meals-ending-lead-bar {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 9px 12px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
     margin: 8px 0 10px;
     border-radius: 10px;
     border: 1px solid var(--border-color);
@@ -14404,8 +14474,28 @@ body.agenda-dragging-active {
 .meals-ending-lead-controls {
     display: flex;
     align-items: center;
+    flex-wrap: nowrap;
     gap: 8px;
-    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+}
+
+.meals-ending-lead-controls select,
+#mealsQuickEndingLeadSelect {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+}
+
+#btnMealsOpenEndingSettings {
+    flex: 0 0 auto;
+    width: auto;
+    min-height: 38px;
+    padding: 6px 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 
 .meals-settings-lead-row {
@@ -14419,6 +14509,13 @@ body.agenda-dragging-active {
     gap: 6px;
 }
 
+@media (min-width: 1025px) and (max-width: 1380px) {
+    .meals-top-grid .meal-time-range-grid {
+        grid-template-columns: 1fr;
+        gap: 10px;
+    }
+}
+
 @media (max-width: 960px) {
     .meals-top-grid {
         grid-template-columns: 1fr;
@@ -14426,12 +14523,8 @@ body.agenda-dragging-active {
 }
 
 @media (max-width: 640px) {
-    .mandatory-meal-inputs {
-        grid-template-columns: 1fr;
-    }
-
     .mandatory-meal-time-pair {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: repeat(2, minmax(132px, 1fr));
     }
 
     .meal-time-input-with-now {
@@ -14440,29 +14533,35 @@ body.agenda-dragging-active {
         min-width: 0;
     }
 
-    .meals-ending-lead-bar {
-        align-items: flex-start;
-    }
-
     .meal-item-actions {
-        flex-direction: column;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
         align-items: stretch;
     }
 
-    .meal-item-actions button {
+    .meal-item-actions > button,
+    .meal-item-actions .btn-submit {
         width: 100%;
+        min-width: 0;
     }
 }
 
-@media (max-width: 520px) {
+@media (max-width: 560px) {
     .meal-time-range-grid {
         grid-template-columns: 1fr;
         gap: 10px;
     }
 }
 
-@media (max-width: 340px) {
+@media (max-width: 380px) {
     .mandatory-meal-time-pair {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 359px) {
+    .meal-item-actions {
         grid-template-columns: 1fr;
     }
 }
