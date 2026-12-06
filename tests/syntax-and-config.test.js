@@ -3949,3 +3949,119 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
         }
     });
 });
+
+describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía Visual Completa', () => {
+    it('integra Vista Unificada, Comidas/Breaks/Workout en #view-agenda, carry-over en_progreso y documentación sincronizada', () => {
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const styleCss = readText('public/style.css');
+        const i18nJs = readText('public/i18n.js');
+
+        // 1. Markup en public/index.html
+        for (const token of [
+            'id="agendaLayoutModeSwitch"',
+            'id="btnAgendaLayoutDay"',
+            'id="btnAgendaLayoutUnified"',
+            'data-agenda-layout="unified"',
+            'id="btnAgendaLayoutGrid"',
+            'id="btnToggleAgendaLayout"',
+            'id="btnToggleAgendaFixedRoutine"',
+            'id="mealsCarryOverTodayBox"',
+            '<option value="unified">'
+        ]) {
+            assert.ok(indexHtml.includes(token), `public/index.html debe incluir ${token}`);
+        }
+
+        // 2. Lógica en public/frontend.js
+        for (const token of [
+            'normalizeAgendaFixedRoutineEntriesForDate',
+            'crearElementoRutinaFijaAgenda',
+            'triggerAgendaFixedRoutineAction',
+            '/api/get-workout',
+            '/api/get-meals-breaks',
+            'isCarryOverFromPreviousDay',
+            'mealsCarryOverTodayBox',
+            'home-meals-carryover-pill',
+            "scopeSet.has('workout')",
+            "scopeSet.has('meals')",
+            "agendaState.layoutMode === 'unified'"
+        ]) {
+            assert.ok(frontendJs.includes(token), `public/frontend.js debe incluir ${token}`);
+        }
+
+        // Proteger Drag & Drop: tarjetas de rutina fija deben llevar data-no-drag="1" y clases separadas
+        assert.ok(frontendJs.includes("card.setAttribute('data-no-drag', '1')"));
+        assert.ok(styleCss.includes('.agenda-routine-card') && styleCss.includes('.agenda-layout-mode-switch'));
+        assert.ok(i18nJs.includes("['In progress (from yesterday)', 'En progreso (desde ayer)']"));
+        assert.ok(i18nJs.includes("['Unified View (All Together)', 'Vista Unificada (Todo junto)']"));
+        assert.ok(i18nJs.includes("['Routine (Meals, Breaks, Workout)', 'Rutina fija (Comidas, Breaks, Entreno)']"));
+    });
+
+    it('ejecuta public/guia-visual.js en VM con cobertura completa EN/ES de Workout, Meals, Agenda Unificada, Hangul y Resumen', () => {
+        const i18nCode = readText('public/i18n.js');
+        const guideCode = readText('public/guia-visual.js');
+        const store = new Map();
+        const sandboxWindow = {
+            localStorage: {
+                getItem: (k) => (store.has(k) ? store.get(k) : null),
+                setItem: (k, v) => store.set(k, String(v)),
+                removeItem: (k) => store.delete(k)
+            },
+            document: {
+                readyState: 'complete',
+                documentElement: { lang: 'en', style: {}, setAttribute: () => {}, classList: { add: () => {}, remove: () => {} } },
+                body: null,
+                getElementById: () => null,
+                querySelectorAll: () => [],
+                createTreeWalker: () => ({ nextNode: () => null }),
+                addEventListener: () => {}
+            },
+            addEventListener: () => {}
+        };
+        sandboxWindow.window = sandboxWindow;
+        const ctx = vm.createContext({
+            window: sandboxWindow,
+            document: sandboxWindow.document,
+            localStorage: sandboxWindow.localStorage,
+            NodeFilter: { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+            MutationObserver: class { observe() {} },
+            console
+        });
+
+        vm.runInContext(i18nCode, ctx, { filename: 'public/i18n.js' });
+        vm.runInContext(guideCode, ctx, { filename: 'public/guia-visual.js' });
+
+        const guide = sandboxWindow.DailyHubVisualGuide;
+        assert.ok(guide && Array.isArray(guide.SECTIONS) && guide.SECTIONS.length >= 6);
+
+        const allTextEn = [];
+        const allTextEs = [];
+        const validViews = new Set(['inicio', 'mood', 'sueno', 'crisis', 'journal', 'english', 'agenda', 'horario', 'workout', 'meals', 'resumen', 'medico', 'settings']);
+        for (const sec of guide.SECTIONS) {
+            assert.ok(sec.id && sec.badgeEn && sec.badgeEs && Array.isArray(sec.cards) && sec.cards.length >= 2);
+            allTextEn.push(sec.badgeEn);
+            allTextEs.push(sec.badgeEs);
+            for (const card of sec.cards) {
+                assert.ok(card.titleEn && card.titleEs, `Card sin título bilingüe en sección ${sec.id}`);
+                assert.ok(Array.isArray(card.flowEn) && card.flowEn.length >= 3, `Card ${card.titleEn} debe tener >=3 pasos EN`);
+                assert.ok(Array.isArray(card.flowEs) && card.flowEs.length >= 3, `Card ${card.titleEn} debe tener >=3 pasos ES`);
+                assert.ok(card.keyRuleEn && card.keyRuleEs, `Card ${card.titleEn} debe incluir keyRuleEn y keyRuleEs`);
+                assert.ok(card.tagEn && card.tagEs, `Card ${card.titleEn} debe incluir tagEn y tagEs`);
+                if (card.targetView) {
+                    assert.ok(validViews.has(card.targetView), `targetView inválido: ${card.targetView}`);
+                }
+                allTextEn.push(card.titleEn, ...card.flowEn, card.keyRuleEn, card.tagEn);
+                allTextEs.push(card.titleEs, ...card.flowEs, card.keyRuleEs, card.tagEs);
+            }
+        }
+
+        const joinedEn = allTextEn.join(' ');
+        const joinedEs = allTextEs.join(' ');
+        for (const kw of ['Unified View', 'domino', 'Done or Skipped', 'Workout', 'Mandatory Daily Meals', 'en_progreso', 'Hangul', '3-Tab', 'buildNtfySequenceId']) {
+            assert.ok(joinedEn.includes(kw), `Guía EN debe documentar "${kw}"`);
+        }
+        for (const kw of ['Vista Unificada', 'dominó', 'Comidas Obligatorias', 'En progreso', 'Hangul', '3 Pestañas', 'Entrenamiento']) {
+            assert.ok(joinedEs.includes(kw), `Guía ES debe documentar "${kw}"`);
+        }
+    });
+});

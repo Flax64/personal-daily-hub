@@ -2307,7 +2307,23 @@
         ['Open reminder settings', 'Abrir ajustes de recordatorios'],
         ['End time (hora_fin) must use HH:MM format (00:00 - 23:59).', 'La hora de fin (hora_fin) debe usar formato HH:MM (00:00 - 23:59).'],
         ['End time (hora_fin) must be after start time within the same day.', 'La hora de fin (hora_fin) debe ser posterior a la hora de inicio dentro del mismo día.'],
-        ['Meal/break ending alert margin (mealBreakEndingLeadMinutes) must be an integer between 0 and 60 minutes.', 'El margen de aviso antes de terminar (mealBreakEndingLeadMinutes) debe ser un entero entre 0 y 60 minutos.']
+        ['Meal/break ending alert margin (mealBreakEndingLeadMinutes) must be an integer between 0 and 60 minutes.', 'El margen de aviso antes de terminar (mealBreakEndingLeadMinutes) debe ser un entero entre 0 y 60 minutos.'],
+        ['In progress (from yesterday)', 'En progreso (desde ayer)'],
+        ['Routine (Meals, Breaks, Workout)', 'Rutina fija (Comidas, Breaks, Entreno)'],
+        ['Show or hide Meals, Breaks, Naps, and Workouts in Agenda', 'Mostrar u ocultar Comidas, Breaks, Siestas y Entrenamientos en Agenda'],
+        ['Day View (Split)', 'Vista Día (Separada)'],
+        ['Unified View (All Together)', 'Vista Unificada (Todo junto)'],
+        ['Unified View', 'Vista Unificada'],
+        ['Grid View (Week)', 'Vista Rejilla (Semana)'],
+        ['🍽️ Meal · Mandatory', '🍽️ Comida · Obligatoria'],
+        ['Meal · Mandatory', 'Comida · Obligatoria'],
+        ['Open module →', 'Abrir módulo →'],
+        ['Switch agenda layout view', 'Cambiar modo de vista de Agenda'],
+        ['Agenda view mode', 'Modo de vista de Agenda'],
+        ['Routine overlay filter', 'Filtro de rutina fija'],
+        ['No activities or routine blocks scheduled for this day.', 'Sin actividades ni bloques de rutina programados para este día.'],
+        ['Original date:', 'Fecha original:'],
+        ['🗓️ Unified Day Timeline (00:00 – 23:59)', '🗓️ Línea de Tiempo Unificada (00:00 – 23:59)']
     ];
 
     var EN_FROM_KEY = new Map();

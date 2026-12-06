@@ -5107,6 +5107,17 @@ async function queryMealBreakRangeRows(queryFn, usuarioId, beginDate, endDate) {
     return Array.isArray(rows) ? rows : [];
 }
 
+async function queryMealBreakCarryOverInProgressRows(queryFn, usuarioId, beforeDate) {
+    const rows = await queryFn(
+        `SELECT ${MEAL_BREAK_SELECT_COLUMNS}
+         FROM RegistrosMealBreak
+         WHERE usuario_id = ? AND estado = 'en_progreso' AND fecha < ?
+         ORDER BY fecha DESC, hora_programada ASC, id ASC`,
+        [Number(usuarioId) || 1, beforeDate]
+    );
+    return Array.isArray(rows) ? rows : [];
+}
+
 async function queryEffectiveMealBreakWindow(
     queryFn,
     usuarioId,
@@ -5130,7 +5141,12 @@ async function queryEffectiveMealBreakWindow(
 
 function buildMealBreakSummaryForDate(items = [], fecha = '') {
     const cleanDate = String(fecha || '').trim().slice(0, 10);
-    const dayItems = (Array.isArray(items) ? items : []).filter((i) => i && (!cleanDate || i.fecha === cleanDate));
+    const dayItems = (Array.isArray(items) ? items : []).filter((i) => {
+        if (!i) return false;
+        if (!cleanDate) return true;
+        if (i.isCarryOverFromPreviousDay === true && (i.fechaOriginal || i.fecha) !== cleanDate) return false;
+        return i.fecha === cleanDate;
+    });
     const mealItems = dayItems.filter((i) => i.tipo === 'meal');
     const mealsCompleted = mealItems.filter((i) => i.estado === 'completado').length;
     const activeBreaks = dayItems.filter((i) => i.tipo === 'break' && !MEAL_BREAK_SKIPPED_STATUSES.has(i.estado) && !i.paused);
@@ -5479,6 +5495,7 @@ function computeSameDayCascadePostpone({
     const targetIdStr = targetItem.id !== undefined && targetItem.id !== null ? String(targetItem.id) : '';
     const occupied = [];
     const upcomingMovable = [];
+    const initialBlockerZones = [];
 
     for (const row of (Array.isArray(sameDayItems) ? sameDayItems : [])) {
         if (!row || typeof row !== 'object') continue;
@@ -5498,6 +5515,10 @@ function computeSameDayCascadePostpone({
         const rEnd = rDur !== null ? (rStart + rDur) : (rStart + 1);
         if (isFixed) {
             occupied.push({ start: rStart, end: rEnd });
+            const rowIdStr = String(row.id || '');
+            if (rowIdStr === '__workout_target_slot__' || rowIdStr === '__meal_break_target_slot__') {
+                initialBlockerZones.push({ start: rStart, end: rEnd });
+            }
             continue;
         }
         const rowPeriod = resolveAgendaCascadePeriod(row);
@@ -5576,11 +5597,28 @@ function computeSameDayCascadePostpone({
 
     upcomingMovable.sort((a, b) => (a._startMin - b._startMin) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
 
+    // Strict collision-only domino cascade: only push an upcoming item if it overlaps targetItem or a previously pushed item.
+    const pushedZones = [
+        ...initialBlockerZones,
+        { start: placedTargetAbs, end: placedTargetAbs + targetSlotLen }
+    ];
     const cascadedItems = [];
     for (const mov of upcomingMovable) {
+        const origStart = mov._startMin;
         const slotLen = mov._durMin !== null ? mov._durMin : 1;
-        const desiredAbs = mov._startMin + deltaMin;
+        const origEnd = origStart + slotLen;
+        const overlappingZones = pushedZones.filter((z) => origStart < z.end && z.start < origEnd);
+
+        if (overlappingZones.length === 0) {
+            occupied.push({ start: origStart, end: origEnd });
+            continue;
+        }
+
+        const maxConflictEnd = Math.max(...overlappingZones.map((z) => z.end));
+        const desiredAbs = Math.max(origStart, maxConflictEnd);
         const placedAbs = placeInterval(desiredAbs, slotLen);
+        pushedZones.push({ start: placedAbs, end: placedAbs + slotLen });
+
         const dayCarry = Math.floor(placedAbs / 1440);
         const nextItemFecha = dayCarry > 0 ? shiftAgendaYmdDaysServer(origFecha, dayCarry) : origFecha;
         const nextItemHora = formatClockMinutesModServer(placedAbs % 1440);
@@ -9051,8 +9089,46 @@ app.get('/api/get-meals-breaks', apiReadLimiter.middleware, requireAdmin, async 
             includeUnconfiguredMandatoryMeals: true
         });
         const todayStr = getLocalNowParts(settings?.timezone).dateStr;
+        const carryAnchorDate = (todayStr >= begin && todayStr <= end) ? todayStr : end;
         const summaryDate = (todayStr >= begin && todayStr <= end) ? todayStr : begin;
         const summary = buildMealBreakSummaryForDate(items, summaryDate);
+
+        const priorCarryRows = await queryMealBreakCarryOverInProgressRows(dbQueryAsync, req.user.id, begin);
+        const carryOverInProgress = [];
+        const carrySeenIds = new Set();
+        const priorCarryItems = [];
+
+        for (const r of priorCarryRows) {
+            const enriched = enrichMealBreakRow(r, settings);
+            if (!enriched) continue;
+            const origFecha = enriched.fecha;
+            const carried = {
+                ...enriched,
+                isCarryOverFromPreviousDay: true,
+                fechaOriginal: origFecha,
+                carryOverDisplayDate: carryAnchorDate
+            };
+            priorCarryItems.push(carried);
+            carryOverInProgress.push(carried);
+            if (carried.id !== null && carried.id !== undefined) {
+                carrySeenIds.add(String(carried.id));
+            }
+        }
+
+        if (begin < carryAnchorDate) {
+            for (const item of items) {
+                if (!item || String(item.estado || '').toLowerCase() !== 'en_progreso') continue;
+                if (item.fecha >= carryAnchorDate) continue;
+                item.isCarryOverFromPreviousDay = true;
+                item.fechaOriginal = item.fecha;
+                item.carryOverDisplayDate = carryAnchorDate;
+                const idKey = item.id !== null && item.id !== undefined ? String(item.id) : '';
+                if (!idKey || !carrySeenIds.has(idKey)) {
+                    if (idKey) carrySeenIds.add(idKey);
+                    carryOverInProgress.push({ ...item });
+                }
+            }
+        }
 
         const beginMs = parseAgendaYmdUtcMs(begin);
         const endMs = parseAgendaYmdUtcMs(end);
@@ -9065,11 +9141,13 @@ app.get('/api/get-meals-breaks', apiReadLimiter.middleware, requireAdmin, async 
             byDate[dStr] = buildMealBreakSummaryForDate(items, dStr);
         }
 
+        const effectiveItems = priorCarryItems.length > 0 ? [...priorCarryItems, ...items] : items;
         return res.json({
             ok: true,
             begin,
             end,
-            items,
+            items: effectiveItems,
+            carryOverInProgress,
             summary,
             byDate
         });
@@ -9330,6 +9408,7 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
         const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
         let nextTimeInfo = explicitTimeInfo;
+        let nextTargetFecha = fechaStr;
 
         if (hasOffset) {
             const baseMin = body.fromNow === true
@@ -9340,14 +9419,21 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
                 : hhmmToMinutes(currentTimeInfo.hhmm);
             const newStartMin = baseMin + offsetMinutesNum;
             if (newStartMin >= 1440) {
-                return res.status(400).json({
-                    error: 'Meal/break postponement cannot cross midnight (23:59).',
-                    message: 'Meal/break postponement cannot cross midnight (23:59).',
-                    code: 'MEAL_BREAK_MIDNIGHT_CROSS'
-                });
+                if (prevEstado !== 'en_progreso') {
+                    return res.status(400).json({
+                        error: 'Meal/break postponement cannot cross midnight (23:59).',
+                        message: 'Meal/break postponement cannot cross midnight (23:59).',
+                        code: 'MEAL_BREAK_MIDNIGHT_CROSS'
+                    });
+                }
+                const dayCarry = Math.floor(newStartMin / 1440);
+                nextTargetFecha = shiftAgendaYmdDaysServer(fechaStr, dayCarry);
+                const nextHhMm = formatClockMinutesModServer(newStartMin % 1440);
+                nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
+            } else {
+                const nextHhMm = formatClockMinutesModServer(newStartMin);
+                nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
             }
-            const nextHhMm = formatClockMinutesModServer(newStartMin);
-            nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
         }
 
         let duracionMin = normalizeMealBreakDurationMin(
@@ -9374,7 +9460,7 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
             userId: req.user.id,
             settings,
             existingRow: row.id ? row : null,
-            targetFecha: fechaStr,
+            targetFecha: nextTargetFecha,
             targetTipo: row.tipo,
             targetSlotClave: row.slot_clave || resolved.slotClave || null,
             targetTitulo: String(row.titulo || 'Comida').slice(0, 120),
@@ -11640,7 +11726,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
 
     if (input.defaultAgendaLayout !== undefined) {
         const val = String(input.defaultAgendaLayout).trim().toLowerCase();
-        if (!['auto', 'grid', 'day'].includes(val)) {
+        if (!['auto', 'grid', 'day', 'unified'].includes(val)) {
             return { error: 'Invalid default agenda layout.' };
         }
         next.defaultAgendaLayout = val;

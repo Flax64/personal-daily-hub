@@ -25,7 +25,7 @@ flowchart LR
     Client["Cliente Web\nPC / Tablet / Celular"] -->|"HTTPS TLS 1.3 (*.ts.net)\n+ Túnel X25519 opcional"| TS["Tailscale Serve\n(Host Loopback 127.0.0.1:8080)"]
     TS -->|"HTTP interno\nTRUST_PROXY=2"| Caddy["Caddy Proxy (mood_proxy)\nCaddyfile + upstream.caddy"]
     Caddy -->|"Slot activo: blue (:3001) / green (:3002)"| Node["Node.js 20 + Express 5 (server.js)\nSchedulers solo en slot activo"]
-    Node -->|"mysql2 + GET_LOCK"| MySQL[("MySQL 8.0 (mood_db)\n15 tablas en 127.0.0.1:3306")]
+    Node -->|"mysql2 + GET_LOCK"| MySQL[("MySQL 8.0 (mood_db)\n17 tablas en 127.0.0.1:3306")]
     Node -->|"lib/server-notes-service.js\n+ lib/docx_writer.py"| Docs[("Volúmenes Locales\nDiario.docx (OLE2 cifrado)\nEnglish_Learning_Notebook.docx")]
     Node -->|"Subproceso rclone (Dual Drive)"| Drive["Google Drive\nDrive 1: SQL + histórico\nDrive 2: Solo Idiomas"]
     Node -->|"HTTPS POST + acciones HMAC"| Ntfy["ntfy\nPush móvil (EN / ES + OK)"]
@@ -113,7 +113,7 @@ En entornos con múltiples contenedores (`app_blue` + `app_green`) o peticiones 
 * Para evitar avisos duplicados durante transiciones Blue-Green, solo el contenedor cuyo slot coincide con `/app/deploy-state/active-slot` (`isActiveBlueGreenSlot()`) ejecuta los schedulers de recordatorios y respaldo nocturno.
 
 ### 3.2 Sincronización en Tiempo Real (SSE) e Idempotencia
-* **Tabla `SyncRevisions`:** Almacena 8 scopes independientes (`mood`, `sleep`, `crisis`, `agenda`, `planner`, `settings`, `music`, `journal`). Cada mutación exitosa incrementa su contador mediante `bumpSyncRevision(scope)`.
+* **Tabla `SyncRevisions`:** Almacena 10 scopes independientes (`mood`, `sleep`, `crisis`, `agenda`, `planner`, `settings`, `music`, `journal`, `workout`, `meals`). Cada mutación exitosa incrementa su contador mediante `bumpSyncRevision(scope)` y `#view-agenda` se refresca también ante cambios en `workout`, `meals` o `agenda`.
 * **Stream SSE (`GET /api/sync/stream`) y bajo consumo en reposo:** Cuando hay navegadores conectados, el servidor vigila cambios periódicos (`3s`) y envía heartbeats (`25s`). Si `sseClients.size === 0`, `stopSyncTimersIfIdle()` detiene por completo los timers generando **0 consultas SQL por segundo en reposo**. En el cliente (`public/frontend.js`), cuando el usuario oculta la pestaña (`visibilitychange`), la conexión SSE se pausa y al regresar consulta `/api/sync/revisions` para ponerse al día.
 * **Protección contra doble envío (`preventDuplicateSubmit`):** Combina encabezados explícitos `X-Idempotency-Key` (caché en vuelo `inFlightMutations` + replay cache `idempotencyReplayCache`) con una ventana corta de deduplicación `recentSubmissionCache` sobre método/ruta/cuerpo, evitando tareas duplicadas si el usuario pulsa dos veces en móvil o con red inestable.
 
@@ -141,16 +141,21 @@ Cada materia dentro de `academicPlanner.semesters[].courses[]` soporta 3 propied
 * Mientras permanezca en `in_progress` y hayan transcurrido menos de **60 minutos**, el scheduler **omite** recordatorios previos, puntuales y de pendiente.
 * Al cumplirse `>= 60 minutos`, emite una notificación de seguimiento (`task-inprog:<id>:<epoch>`) con botones para **Marcar hecha (`complete_agenda`)**, **Posponer (`snooze`)** o confirmar **`OK / Ocultar` (`dismiss`)**. Al volver a `todo`, `done` o `skipped`, limpia `en_progreso_desde = NULL`.
 
-### 4.4 Agenda Semanal Jira: Tarjeta Completa Arrastrable y Posponer sin Saltar de Día
+### 4.4 Agenda Semanal Unificada, Cascada Dominó por Colisión y Rutina Fija
+* **Vista Unificada (`day` / `unified` / `grid`) + Integración de Rutina:** `#view-agenda` consulta en paralelo `/api/get-agenda`, `/api/get-workout` y `/api/get-meals-breaks` para integrar Comidas obligatorias, Breaks/Siestas y Entrenamientos en su franja horaria o en la línea de tiempo cronológica `00:00 → 23:59` (**Vista Unificada**), con filtro toggleable y tarjetas no arrastrables (`data-no-drag="1"`). En móvil/tablet el swipe horizontal funciona tanto en `day` como en `unified`.
+* **Horarios liberados y Posponer con Efecto Dominó estricto por Colisión (`computeSameDayCascadePostpone`):** Las tareas `done`/`skipped`, entrenamientos `completado`/`saltado` y breaks `completado`/`omitido` liberan sus horarios de inmediato. Al posponer o resolver conflictos (`shift_agenda_block`), una actividad siguiente `X` solo se recorre si su intervalo choca realmente con el bloque desplazado o con un bloque previo empujado en cadena; si existe espacio libre, conserva su hora original.
+* **Entrenamiento (`RegistrosWorkout`) y Comidas/Breaks/Siestas (`RegistrosMealBreak`):**
+  * **3 comidas obligatorias diarias** protegidas contra omisión/eliminación; **siestas contabilizadas como break** sin modificar `RegistrosSleep`; selector por `Hora de inicio` (`🕒 Ahora`) + `Hora de fin` con validación en rango y aviso previo configurable (`mealBreakEndingLeadMinutes`: `5`/`10` min).
+  * **Carry-over post-medianoche:** `GET /api/get-meals-breaks` consulta bloques `en_progreso` previos (`fecha < begin`) marcándolos `isCarryOverFromPreviousDay: true` + `fechaOriginal` para cerrarlos comodamente tras las `00:00` sin duplicar las 3 comidas de hoy ni distorsionar el conteo `X/3`.
+  * **Motor `ntfy` por secuencia (`buildNtfySequenceId`):** Emite IDs válidos y consistentes para pre/pos/ending alerts con `0` errores HTTP `40049` y total separación entre Diario, Idiomas, Entrenamiento y Comidas.
 * **Arrastre cómodo estilo Traductor Rápido (`isAgendaCardInteractiveTarget` + `wireAgendaCardDrag`):**
-  * Toda la tarjeta (`.agenda-item.agenda-task-card`) muestra `cursor: grab` (`cursor: grabbing` al arrastrar) y permite iniciar arrastre desde cualquier zona libre (título, hora, descripción, etiquetas o agarre `⋮⋮`), excepto en controles interactivos (`button`, `select`, `input`, `textarea`, `a`, `label`, `[role="button"]`, `[data-no-drag]`, `.agenda-check-circle`, `.agenda-status-select`, `.jira-status-select`, `.agenda-item-actions`).
-  * En **PC/ratón**, exige un desplazamiento mínimo de `>= 6px` para no interferir con clics normales.
-  * En **celular/tablet (`touch`/`pen`)**, el agarre `⋮⋮` inicia inmediatamente, mientras que tocar cualquier otra zona libre de la tarjeta activa el arrastre tras un **long-press de `220 ms`** (cancelado automáticamente si el dedo se mueve `> 8px` o ocurre `scroll`, preservando intacto el desplazamiento táctil).
-* **Reglas de drop (`computeAgendaReorderTimeBounds`, `#agendaDropTimeModal`) y Snooze:** Impide mover hacia fechas pasadas (`canMoveAgendaItemToDate`), calcula rango horario sugerido según tarjetas adyacentes, y al posponer por minutos/horas/días (`posponerAgendaItem`) actualiza BD respetando bloques (`manana`, `tarde`, `noche`, `escuela`) sin sacar al usuario del día seleccionado en el calendario fijo.
+  * Toda tarjeta `.agenda-item.agenda-task-card` muestra `cursor: grab` (`cursor: grabbing` al arrastrar) excluyendo botones, selectores y tarjetas de rutina fija (`data-no-drag="1"`).
+  * En **PC/ratón**, exige `>= 6px` de movimiento; en **móvil/tablet**, `⋮⋮` inicia al instante y cualquier zona libre activa arrastre tras `220 ms` (cancelado si hay scroll `> 8px`).
+* **Reglas de drop (`computeAgendaReorderTimeBounds`, `#agendaDropTimeModal`) y Series Google Calendar (`serie_id`):** Impide backdating (`canMoveAgendaItemToDate`) y preserva ocurrencias previas al editar/eliminar series.
 
 ### 4.5 Internacionalización Bilingüe Sincronizada (`lib/server-i18n.js` + `public/i18n.js`)
 * El usuario selecciona Inglés (`en`) o Español (`es`) desde barra/Ajustes (`PATCH /api/settings/language` o `PUT /api/settings`), persistiendo `uiLanguage` en `ConfiguracionUsuario` y sincronizando entre dispositivos mediante `bumpSyncRevision('settings')`.
-* **`lib/server-i18n.js`** localiza al idioma activo del usuario el 100% de títulos, mensajes, categorías y botones `Actions` de `ntfy` y de `/api/reminders/pending` (`#reminderTray`), respetando la cabecera `X-UI-Lang` en endpoints interactivos y **sin traducir jamás** el texto libre escrito por el usuario ni las claves internas de MySQL.
+* **`lib/server-i18n.js`** localiza al idioma activo del usuario títulos, mensajes, categorías (incluyendo etiquetas clínicas de crisis y resúmenes en 3 pestañas) y botones `Actions` de `ntfy` / `#reminderTray`. En Studio de Idiomas, la **Pizarra de Trazo Hangul (`public/hangul-trace-recognizer.js`)** opera 100% en RAM sin persistencia y el lector completo soporta `Libro Completo` / `Por Páginas`.
 
 ---
 

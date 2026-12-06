@@ -2603,6 +2603,24 @@ function cargarInicioResumen() {
                     const wrap = document.createElement('div');
                     wrap.className = 'home-meals-meta';
 
+                    const carryList = Array.isArray(data?.carryOverInProgress) && data.carryOverInProgress.length > 0
+                        ? data.carryOverInProgress
+                        : items.filter((i) => i && i.isCarryOverFromPreviousDay === true && String(i.estado || '').toLowerCase() === 'en_progreso');
+                    if (carryList.length > 0) {
+                        const carryFirst = carryList[0];
+                        const carryEl = document.createElement('div');
+                        carryEl.className = 'home-meals-carryover-pill';
+                        protectUserNode(carryEl);
+                        const cTime = String(carryFirst.hora || carryFirst.hora_programada || '').slice(0, 5);
+                        const cDur = Number(carryFirst.duracion_min) || 30;
+                        const cEnd = carryFirst.hora_fin || carryFirst.endHora || formatMealMinutesToHhmm(hhmmToMinutes(cTime) + cDur);
+                        carryEl.textContent = tUi(
+                            `⏳ In progress (from yesterday): ${carryFirst.titulo || 'Block'} (${cTime}–${cEnd})`,
+                            `⏳ En progreso (desde ayer): ${carryFirst.titulo || 'Bloque'} (${cTime}–${cEnd})`
+                        );
+                        wrap.appendChild(carryEl);
+                    }
+
                     const progressP = document.createElement('p');
                     progressP.style.margin = '0';
                     const strongMeals = document.createElement('strong');
@@ -12454,7 +12472,11 @@ const agendaState = {
     filterCategory: 'all',
     filterType: 'all',
     filterCourse: '',
-    items: []
+    showFixedRoutine: true,
+    items: [],
+    workoutItems: [],
+    mealBreakItems: [],
+    carryOverMealBreaks: []
 };
 
 function getActiveSemesterCourses() {
@@ -12865,6 +12887,299 @@ function crearElementoActividad(item) {
     return row;
 }
 
+function resolveAgendaRoutinePersonalBlock(horaStr) {
+    const startMin = parseAgendaHhMmToMinutes(horaStr);
+    if (startMin === null) return 'tarde';
+    if (startMin < 12 * 60) return 'manana';
+    if (startMin < 19 * 60) return 'tarde';
+    return 'noche';
+}
+
+function normalizeAgendaFixedRoutineEntriesForDate(fechaIso, hoyIso) {
+    if (agendaState.showFixedRoutine === false) {
+        return { carryOverEntries: [], dayRoutineEntries: [] };
+    }
+    const dayRoutineEntries = [];
+    const carryOverEntries = [];
+
+    const workouts = Array.isArray(agendaState.workoutItems) ? agendaState.workoutItems : [];
+    workouts.forEach((w) => {
+        if (!w || String(w.fecha || '').slice(0, 10) !== fechaIso) return;
+        if (w.paused === true && w.isScheduledTemplate) return;
+        const startHora = String(w.hora || w.hora_programada || '16:00').slice(0, 5);
+        const durMin = Number(w.duracion_programada_min) || 60;
+        const endHora = w.endHora || formatAgendaMinutesModClient((parseAgendaHhMmToMinutes(startHora) ?? 960) + durMin);
+        dayRoutineEntries.push({
+            entryType: 'routine',
+            routineKind: 'workout',
+            fecha: fechaIso,
+            hora: startHora,
+            endHora,
+            duracionMin: durMin,
+            estado: String(w.estado || 'programado').toLowerCase(),
+            titulo: w.titulo || tUi('Workout', 'Entrenamiento'),
+            isCarryOver: false,
+            raw: w
+        });
+    });
+
+    const meals = Array.isArray(agendaState.mealBreakItems) ? agendaState.mealBreakItems : [];
+    meals.forEach((m) => {
+        if (!m || m.isCarryOverFromPreviousDay === true) return;
+        if (String(m.fecha || '').slice(0, 10) !== fechaIso) return;
+        if (m.paused === true) return;
+        const startHora = String(m.hora || m.hora_programada || '12:00').slice(0, 5);
+        const durMin = Number(m.duracion_min) || (m.tipo === 'meal' ? 45 : (m.tipo === 'nap' ? 25 : 20));
+        const endHora = m.hora_fin || m.endHora || formatAgendaMinutesModClient((parseAgendaHhMmToMinutes(startHora) ?? 720) + durMin);
+        dayRoutineEntries.push({
+            entryType: 'routine',
+            routineKind: m.tipo === 'meal' ? 'meal' : (m.tipo === 'nap' ? 'nap' : 'break'),
+            fecha: fechaIso,
+            hora: startHora,
+            endHora,
+            duracionMin: durMin,
+            estado: String(m.estado || 'programado').toLowerCase(),
+            titulo: m.titulo || tUi('Break', 'Break'),
+            isCarryOver: false,
+            raw: m
+        });
+    });
+
+    if (fechaIso === hoyIso) {
+        const carryRaw = Array.isArray(agendaState.carryOverMealBreaks) && agendaState.carryOverMealBreaks.length > 0
+            ? agendaState.carryOverMealBreaks
+            : meals.filter((m) => m && m.isCarryOverFromPreviousDay === true && String(m.estado || '').toLowerCase() === 'en_progreso');
+        const seenCarry = new Set();
+        carryRaw.forEach((m) => {
+            if (!m || String(m.estado || '').toLowerCase() !== 'en_progreso') return;
+            const idKey = m.id !== null && m.id !== undefined ? String(m.id) : `${m.fecha}:${m.hora}:${m.titulo}`;
+            if (seenCarry.has(idKey)) return;
+            seenCarry.add(idKey);
+            const startHora = String(m.hora || m.hora_programada || '23:45').slice(0, 5);
+            const durMin = Number(m.duracion_min) || 30;
+            const endHora = m.hora_fin || m.endHora || formatAgendaMinutesModClient((parseAgendaHhMmToMinutes(startHora) ?? 1425) + durMin);
+            carryOverEntries.push({
+                entryType: 'routine',
+                routineKind: m.tipo === 'meal' ? 'meal' : (m.tipo === 'nap' ? 'nap' : 'break'),
+                fecha: m.fechaOriginal || m.fecha,
+                hora: startHora,
+                endHora,
+                duracionMin: durMin,
+                estado: 'en_progreso',
+                titulo: m.titulo || tUi('Break', 'Break'),
+                isCarryOver: true,
+                raw: m
+            });
+        });
+    }
+
+    dayRoutineEntries.sort((a, b) => String(a.hora || '').localeCompare(String(b.hora || '')));
+    return { carryOverEntries, dayRoutineEntries };
+}
+
+async function triggerAgendaFixedRoutineAction(entry, actionType, btnEl) {
+    if (!entry || !entry.raw) return;
+    const raw = entry.raw;
+    const isWorkout = entry.routineKind === 'workout';
+    const targetUrl = isWorkout
+        ? `/api/workout/${encodeURIComponent(raw.id)}/${actionType}`
+        : `/api/meals-breaks/${encodeURIComponent(raw.id)}/${actionType}`;
+    const reqBody = isWorkout
+        ? {
+            fecha: raw.fecha,
+            ...(raw.templateId ? { templateId: raw.templateId } : {}),
+            ...(actionType === 'postpone' ? { offsetMinutes: 15 } : {})
+        }
+        : {
+            fecha: raw.fechaOriginal || raw.fecha,
+            ...(raw.slot_clave ? { slot_clave: raw.slot_clave } : {}),
+            ...(actionType === 'postpone' ? { offsetMinutes: 15 } : {})
+        };
+
+    const runAction = async () => {
+        try {
+            await submitMutationRequest({
+                url: targetUrl,
+                method: 'POST',
+                scopeKey: `agenda-routine:${entry.routineKind}:${raw.id}:${actionType}`,
+                buildBody: () => reqBody,
+                parseJson: true
+            });
+            await cargarAgendaSemana({ preserveScroll: true });
+            if (typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
+            const okLabels = {
+                start: tUi('Block started.', 'Bloque iniciado.'),
+                complete: tUi('Marked as completed!', '¡Marcado como completado!'),
+                finish: tUi('Workout completed!', '¡Entrenamiento completado!'),
+                postpone: tUi('Postponed +15 min.', 'Pospuesto +15 min.')
+            };
+            showToast('ok', okLabels[actionType] || tUi('Updated.', 'Actualizado.'));
+        } catch (err) {
+            if (err && err.status === 409 && err.payload?.code === 'WORKOUT_AGENDA_CONFLICT' && typeof openWorkoutConflictModal === 'function') {
+                if (typeof showView === 'function') showView('workout', true);
+                openWorkoutConflictModal({ url: targetUrl, method: 'POST', body: reqBody, conflictData: err.payload });
+                return;
+            }
+            if (err && err.status === 409 && err.payload?.code === 'MEAL_BREAK_AGENDA_CONFLICT' && typeof openMealBreakConflictModal === 'function') {
+                if (typeof showView === 'function') showView('meals', true);
+                openMealBreakConflictModal({ url: targetUrl, method: 'POST', body: reqBody, itemTipo: raw.tipo || 'break', conflictData: err.payload });
+                return;
+            }
+            showToast('err', tServer(err?.message || 'Could not update routine block.'));
+        }
+    };
+
+    if (btnEl && typeof runWithButtonLock === 'function') {
+        await runWithButtonLock(btnEl, runAction);
+    } else {
+        await runAction();
+    }
+}
+
+function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
+    const card = document.createElement('div');
+    const estado = String(entry.estado || 'programado').toLowerCase();
+    card.className = `agenda-routine-card is-routine-${entry.routineKind} is-state-${estado}${compact ? ' is-compact-chip' : ''}${entry.isCarryOver ? ' is-carry-over' : ''}`;
+    card.setAttribute('data-no-drag', '1');
+
+    const head = document.createElement('div');
+    head.className = 'agenda-routine-head';
+
+    const left = document.createElement('div');
+    left.className = 'agenda-routine-head-left';
+
+    const timePill = document.createElement('span');
+    timePill.className = 'agenda-time-pill has-duration';
+    timePill.textContent = `${entry.hora} – ${entry.endHora} · ${entry.duracionMin} min`;
+    left.appendChild(timePill);
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = `workout-status-badge is-${estado}`;
+    if (entry.routineKind === 'workout' && typeof getWorkoutStatusBadgeLabel === 'function') {
+        statusBadge.textContent = getWorkoutStatusBadgeLabel(estado);
+    } else if (typeof getMealsStatusBadgeLabel === 'function') {
+        statusBadge.textContent = getMealsStatusBadgeLabel(estado);
+    } else {
+        statusBadge.textContent = estado;
+    }
+
+    head.append(left, statusBadge);
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'agenda-routine-title';
+    protectUserNode(titleEl);
+    titleEl.textContent = entry.titulo || '';
+
+    const metaRow = document.createElement('div');
+    metaRow.className = 'agenda-routine-meta';
+
+    const kindPill = document.createElement('span');
+    kindPill.className = `agenda-routine-pill is-${entry.routineKind}`;
+    if (entry.routineKind === 'meal') {
+        kindPill.textContent = `🍽️ ${tUi('Meal · Mandatory', 'Comida · Obligatoria')}`;
+    } else if (entry.routineKind === 'nap') {
+        kindPill.textContent = tUi('💤 Nap · Break', '💤 Siesta · Break');
+    } else if (entry.routineKind === 'workout') {
+        kindPill.textContent = `🏋️ ${tUi('Workout', 'Entrenamiento')}`;
+    } else {
+        kindPill.textContent = tUi('☕ Break', '☕ Break');
+    }
+    metaRow.appendChild(kindPill);
+
+    if (entry.isCarryOver) {
+        const carryPill = document.createElement('span');
+        carryPill.className = 'meal-carryover-badge';
+        carryPill.textContent = tUi('In progress (from yesterday)', 'En progreso (desde ayer)');
+        metaRow.appendChild(carryPill);
+    }
+
+    card.append(head, titleEl, metaRow);
+
+    if (typeof currentUser !== 'undefined' && currentUser?.rol === 'admin') {
+        const actions = document.createElement('div');
+        actions.className = 'agenda-routine-actions';
+
+        if (!compact) {
+            if (estado === 'programado') {
+                const btnStart = document.createElement('button');
+                btnStart.type = 'button';
+                btnStart.className = 'btn-secondary btn-small';
+                btnStart.textContent = tUi('▶ Start', '▶ Empezar');
+                btnStart.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    triggerAgendaFixedRoutineAction(entry, 'start', btnStart);
+                });
+                actions.appendChild(btnStart);
+            }
+            if (entry.routineKind === 'workout') {
+                if (estado === 'en_progreso' || estado === 'pausado') {
+                    const btnDone = document.createElement('button');
+                    btnDone.type = 'button';
+                    btnDone.className = 'btn-submit btn-small';
+                    btnDone.textContent = tUi('✅ Done', '✅ Listo');
+                    btnDone.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        triggerAgendaFixedRoutineAction(entry, 'finish', btnDone);
+                    });
+                    actions.appendChild(btnDone);
+                }
+                if (estado !== 'completado' && estado !== 'saltado') {
+                    const btnPost = document.createElement('button');
+                    btnPost.type = 'button';
+                    btnPost.className = 'btn-secondary btn-small';
+                    btnPost.textContent = tUi('⏳ Postpone', '⏳ Posponer');
+                    btnPost.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        triggerAgendaFixedRoutineAction(entry, 'postpone', btnPost);
+                    });
+                    actions.appendChild(btnPost);
+                }
+            } else {
+                if (estado !== 'completado' && estado !== 'omitido') {
+                    const btnDone = document.createElement('button');
+                    btnDone.type = 'button';
+                    btnDone.className = 'btn-submit btn-small';
+                    btnDone.textContent = tUi('✅ Done', '✅ Listo');
+                    btnDone.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        triggerAgendaFixedRoutineAction(entry, 'complete', btnDone);
+                    });
+                    actions.appendChild(btnDone);
+
+                    const btnPost = document.createElement('button');
+                    btnPost.type = 'button';
+                    btnPost.className = 'btn-secondary btn-small';
+                    btnPost.textContent = tUi('⏳ Postpone', '⏳ Posponer');
+                    btnPost.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        triggerAgendaFixedRoutineAction(entry, 'postpone', btnPost);
+                    });
+                    actions.appendChild(btnPost);
+                }
+            }
+        }
+
+        const btnOpen = document.createElement('button');
+        btnOpen.type = 'button';
+        btnOpen.className = 'btn-secondary btn-small';
+        btnOpen.textContent = compact ? '↗' : tUi('Open module →', 'Abrir módulo →');
+        btnOpen.title = entry.routineKind === 'workout'
+            ? tUi('Open Workout & Stopwatch', 'Abrir Entrenamiento')
+            : tUi('Open Meals & Breaks', 'Abrir Comidas y Breaks');
+        btnOpen.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (typeof showView === 'function') {
+                showView(entry.routineKind === 'workout' ? 'workout' : 'meals', true);
+            }
+        });
+        actions.appendChild(btnOpen);
+
+        card.appendChild(actions);
+    }
+
+    return card;
+}
+
 function renderAgendaBoard() {
     const weekBoard = document.getElementById('agendaWeekBoard');
     const schoolWeekBoard = document.getElementById('agendaSchoolWeekBoard');
@@ -12957,25 +13272,41 @@ function renderAgendaBoard() {
 
     if (btnToggleLayout) {
         btnToggleLayout.textContent = agendaState.layoutMode === 'day'
-            ? tUi('Grid View', 'Vista Rejilla')
-            : tUi('Day View', 'Vista Día');
+            ? tUi('Unified View', 'Vista Unificada')
+            : (agendaState.layoutMode === 'unified'
+                ? tUi('Grid View', 'Vista Rejilla')
+                : tUi('Day View', 'Vista Día'));
     }
 
-    const isDayLayout = agendaState.layoutMode === 'day';
-    dayTabs.hidden = !isDayLayout;
-    dayBoard.hidden = !isDayLayout;
-    if (gridSections) {
-        gridSections.hidden = isDayLayout;
+    document.querySelectorAll('#agendaLayoutModeSwitch .agenda-layout-mode-btn[data-agenda-layout]').forEach((btn) => {
+        const mode = btn.getAttribute('data-agenda-layout');
+        btn.classList.toggle('active', mode === agendaState.layoutMode);
+    });
+
+    const btnFixedRoutine = document.getElementById('btnToggleAgendaFixedRoutine');
+    if (btnFixedRoutine) {
+        const active = agendaState.showFixedRoutine !== false;
+        btnFixedRoutine.classList.toggle('active', active);
+        btnFixedRoutine.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    tableScroll.hidden = isDayLayout || !showPersonalSection;
+
+    const isUnifiedLayout = agendaState.layoutMode === 'unified';
+    const isDayLayout = agendaState.layoutMode === 'day';
+    const isSingleDayLayout = isDayLayout || isUnifiedLayout;
+    dayTabs.hidden = !isSingleDayLayout;
+    dayBoard.hidden = !isSingleDayLayout;
+    if (gridSections) {
+        gridSections.hidden = isSingleDayLayout;
+    }
+    tableScroll.hidden = isSingleDayLayout || !showPersonalSection;
     if (schoolTableScroll) {
-        schoolTableScroll.hidden = isDayLayout || !showSchoolSection;
+        schoolTableScroll.hidden = isSingleDayLayout || !showSchoolSection;
     }
     if (personalSection) {
-        personalSection.hidden = isDayLayout || !showPersonalSection;
+        personalSection.hidden = isSingleDayLayout || !showPersonalSection;
     }
     if (schoolSection) {
-        schoolSection.hidden = isDayLayout || !showSchoolSection;
+        schoolSection.hidden = isSingleDayLayout || !showSchoolSection;
     }
 
     const defaultModalType = agendaState.filterType !== 'all' ? agendaState.filterType : 'evento';
@@ -12985,17 +13316,29 @@ function renderAgendaBoard() {
         renderAgendaHeaderCalendar(false);
     }
 
-    // 1. Day View (mobile / focus mode): Personal (Morning / Afternoon / Night) above, School / University below
-    if (isDayLayout) {
+    const sortMixedEntriesByTime = (entries) => entries.slice().sort((a, b) => {
+        const ha = String(a?.hora || '').trim().slice(0, 5);
+        const hb = String(b?.hora || '').trim().slice(0, 5);
+        if (ha !== hb) return ha.localeCompare(hb);
+        const aTypeRank = a?.entryType === 'routine' ? 1 : 0;
+        const bTypeRank = b?.entryType === 'routine' ? 1 : 0;
+        if (aTypeRank !== bTypeRank) return aTypeRank - bTypeRank;
+        return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+    });
+
+    // 1. Single-Day Modes (Day Focus View OR Unified All-Together View)
+    if (isSingleDayLayout) {
         dayTabs.innerHTML = '';
         dayTabs.style.setProperty('--agenda-cols', String(diasVisibles.length));
         dayTabs.classList.toggle('cols-5', diasVisibles.length === 5);
         diasVisibles.forEach(dia => {
-            const count = filteredItems.filter(i => {
+            const agendaCount = filteredItems.filter(i => {
                 if (i.fecha !== dia.fecha) return false;
                 const isUni = (i.categoria || 'personal') === 'universidad';
                 return isUni ? showSchoolSection : showPersonalSection;
             }).length;
+            const { dayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(dia.fecha, hoyStr);
+            const count = agendaCount + dayRoutineEntries.length;
             const dayShortLoc = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaDayName === 'function')
                 ? window.DailyHubI18n.agendaDayName(dia.nombre, true)
                 : dia.corto;
@@ -13021,7 +13364,92 @@ function renderAgendaBoard() {
 
         dayBoard.innerHTML = '';
         const activeDay = diasVisibles.find(d => d.fecha === agendaState.selectedDate) || diasVisibles[0];
+        const { carryOverEntries, dayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(activeDay.fecha, hoyStr);
 
+        if (carryOverEntries.length > 0) {
+            const carryWrap = document.createElement('div');
+            carryWrap.className = 'agenda-carryover-banner-section';
+            const carryCard = document.createElement('div');
+            carryCard.className = `agenda-mobile-block-card day-${activeDay.key}`;
+            const carryHead = document.createElement('div');
+            carryHead.className = 'agenda-mobile-block-head';
+            carryHead.innerHTML = `<div class="agenda-mobile-block-head-left"><span>⏳ ${tUi('In progress (from yesterday)', 'En progreso (desde ayer)')}</span></div><span>${carryOverEntries.length}</span>`;
+            const carryBody = document.createElement('div');
+            carryBody.className = 'agenda-mobile-block-body';
+            carryOverEntries.forEach(entry => carryBody.appendChild(crearElementoRutinaFijaAgenda(entry)));
+            carryCard.append(carryHead, carryBody);
+            carryWrap.appendChild(carryCard);
+            dayBoard.appendChild(carryWrap);
+        }
+
+        // 1A. UNIFIED VIEW (All Together: Personal + University + Meals + Breaks/Naps + Workouts ordered 00:00 -> 23:59)
+        if (isUnifiedLayout) {
+            const unifiedSection = document.createElement('div');
+            unifiedSection.className = 'agenda-unified-section';
+
+            const dayAgendaEntries = filteredItems.filter((i) => {
+                if (i.fecha !== activeDay.fecha) return false;
+                const isUni = (i.categoria || 'personal') === 'universidad';
+                return isUni ? showSchoolSection : showPersonalSection;
+            }).map((i) => ({ entryType: 'agenda', hora: i.hora, id: i.id, raw: i }));
+
+            const allUnified = sortMixedEntriesByTime([...dayAgendaEntries, ...dayRoutineEntries]);
+
+            const secHead = document.createElement('div');
+            secHead.className = 'agenda-section-head is-compact';
+            const titleWrap = document.createElement('div');
+            titleWrap.className = 'agenda-section-title-wrap';
+            const h3 = document.createElement('h3');
+            h3.className = 'agenda-section-title';
+            h3.textContent = tUi('🗓️ Unified Day Timeline (00:00 – 23:59)', '🗓️ Línea de Tiempo Unificada (00:00 – 23:59)');
+            const cntBadge = document.createElement('span');
+            cntBadge.className = 'agenda-section-count';
+            cntBadge.textContent = String(allUnified.length);
+            titleWrap.append(h3, cntBadge);
+
+            const addNewBtn = document.createElement('button');
+            addNewBtn.type = 'button';
+            addNewBtn.className = 'btn-primary btn-small';
+            addNewBtn.textContent = tUi('+ New Activity', '+ Nueva Actividad');
+            addNewBtn.addEventListener('click', () => abrirAgendaModal({
+                fecha: activeDay.fecha,
+                categoria: agendaState.filterCategory === 'universidad' ? 'universidad' : 'personal',
+                tipo: defaultModalType
+            }));
+
+            secHead.append(titleWrap, addNewBtn);
+            unifiedSection.appendChild(secHead);
+
+            const card = document.createElement('div');
+            card.className = `agenda-unified-timeline-card day-${activeDay.key}`;
+            card.dataset.dropZone = 'calendar-day';
+            card.dataset.date = activeDay.fecha;
+
+            const list = document.createElement('div');
+            list.className = 'agenda-unified-timeline-list';
+
+            if (!allUnified.length) {
+                const empty = document.createElement('p');
+                empty.className = 'agenda-empty-block';
+                empty.textContent = tUi('No activities or routine blocks scheduled for this day.', 'Sin actividades ni bloques de rutina programados para este día.');
+                list.appendChild(empty);
+            } else {
+                allUnified.forEach((entry) => {
+                    if (entry.entryType === 'routine') {
+                        list.appendChild(crearElementoRutinaFijaAgenda(entry));
+                    } else {
+                        list.appendChild(crearElementoActividad(entry.raw));
+                    }
+                });
+            }
+
+            card.appendChild(list);
+            unifiedSection.appendChild(card);
+            dayBoard.appendChild(unifiedSection);
+            return;
+        }
+
+        // 1B. DAY VIEW (Split: Personal Morning/Afternoon/Night + Fixed Routine inside slots + School/University below)
         if (showPersonalSection) {
             const dayPersonalItems = filteredItems.filter(
                 i => i.fecha === activeDay.fecha && (i.categoria || 'personal') !== 'universidad'
@@ -13034,15 +13462,19 @@ function renderAgendaBoard() {
             secHead.innerHTML = `
                 <div class="agenda-section-title-wrap">
                     <h3 class="agenda-section-title">${tUi('👤 Personal Agenda', '👤 Agenda Personal')}</h3>
-                    <span class="agenda-section-count">${dayPersonalItems.length}</span>
+                    <span class="agenda-section-count">${dayPersonalItems.length + dayRoutineEntries.length}</span>
                 </div>
             `;
             personalWrap.appendChild(secHead);
 
             AGENDA_PERSONAL_BLOQUES.forEach(bloque => {
-                const blockItems = sortAgendaItemsByTime(
-                    dayPersonalItems.filter(i => resolvePersonalAgendaBlock(i) === bloque.id)
+                const blockAgenda = dayPersonalItems
+                    .filter(i => resolvePersonalAgendaBlock(i) === bloque.id)
+                    .map(i => ({ entryType: 'agenda', hora: i.hora, id: i.id, raw: i }));
+                const blockRoutine = dayRoutineEntries.filter(
+                    r => resolveAgendaRoutinePersonalBlock(r.hora) === bloque.id
                 );
+                const blockMixed = sortMixedEntriesByTime([...blockAgenda, ...blockRoutine]);
 
                 const bloqueLabelLoc = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaBlockLabel === 'function')
                     ? window.DailyHubI18n.agendaBlockLabel(bloque.id)
@@ -13062,19 +13494,23 @@ function renderAgendaBoard() {
                         ${bloque.svg}
                         <span>${bloqueLabelLoc}</span>
                     </div>
-                    <span>${blockItems.length}</span>
+                    <span>${blockMixed.length}</span>
                 `;
 
                 const body = document.createElement('div');
                 body.className = 'agenda-mobile-block-body';
 
-                if (!blockItems.length) {
+                if (!blockMixed.length) {
                     const empty = document.createElement('p');
                     empty.className = 'agenda-empty-block';
                     empty.textContent = tUi('No personal activities in this block', 'Sin actividades personales en este bloque');
                     body.appendChild(empty);
                 } else {
-                    blockItems.forEach(item => body.appendChild(crearElementoActividad(item)));
+                    blockMixed.forEach(entry => {
+                        body.appendChild(entry.entryType === 'routine'
+                            ? crearElementoRutinaFijaAgenda(entry)
+                            : crearElementoActividad(entry.raw));
+                    });
                 }
 
                 const addBtn = document.createElement('button');
@@ -13217,15 +13653,24 @@ function renderAgendaBoard() {
                 const list = document.createElement('div');
                 list.className = 'agenda-items-list';
 
-                const cellItems = sortAgendaItemsByTime(
-                    filteredItems.filter(
+                const cellAgenda = filteredItems
+                    .filter(
                         i => i.fecha === dia.fecha
                             && (i.categoria || 'personal') !== 'universidad'
                             && resolvePersonalAgendaBlock(i) === bloque.id
                     )
-                );
+                    .map(i => ({ entryType: 'agenda', hora: i.hora, id: i.id, raw: i }));
 
-                cellItems.forEach(item => list.appendChild(crearElementoActividad(item)));
+                const { carryOverEntries, dayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(dia.fecha, hoyStr);
+                const cellRoutine = dayRoutineEntries.filter(r => resolveAgendaRoutinePersonalBlock(r.hora) === bloque.id);
+                const extraCarry = bloque.id === 'manana' ? carryOverEntries : [];
+                const cellMixed = sortMixedEntriesByTime([...extraCarry, ...cellAgenda, ...cellRoutine]);
+
+                cellMixed.forEach(entry => {
+                    list.appendChild(entry.entryType === 'routine'
+                        ? crearElementoRutinaFijaAgenda(entry, { compact: true })
+                        : crearElementoActividad(entry.raw));
+                });
 
                 const addBtn = document.createElement('button');
                 addBtn.type = 'button';
@@ -13381,25 +13826,43 @@ function cargarAgendaSemana({ preserveScroll = false } = {}) {
         loadingBanner.hidden = false;
     }
 
-    fetch(`/api/get-agenda?begin=${begin}&end=${end}`, fetchOpts)
+    const agendaPromise = fetch(`/api/get-agenda?begin=${begin}&end=${end}`, fetchOpts)
         .then(res => {
             if (!res.ok) return res.text().then(t => { throw new Error(t); });
             return res.json();
-        })
-        .then(items => {
+        });
+    const isAdminUser = currentUser && currentUser.rol === 'admin';
+    const workoutPromise = isAdminUser
+        ? fetch(`/api/get-workout?begin=${begin}&end=${end}`, fetchOpts)
+            .then(res => (res.ok ? res.json() : []))
+            .catch(() => [])
+        : Promise.resolve([]);
+    const mealsPromise = isAdminUser
+        ? fetch(`/api/get-meals-breaks?begin=${begin}&end=${end}`, fetchOpts)
+            .then(res => (res.ok ? res.json() : null))
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    Promise.all([agendaPromise, workoutPromise, mealsPromise])
+        .then(([items, workouts, mealsPayload]) => {
             if (!agendaLoadTracker.isCurrent(reqToken.seq)) return;
             if (loadingBanner) {
                 loadingBanner.hidden = true;
                 loadingBanner.innerHTML = '';
             }
             agendaState.items = Array.isArray(items) ? items : [];
+            agendaState.workoutItems = Array.isArray(workouts) ? workouts : [];
+            agendaState.mealBreakItems = Array.isArray(mealsPayload?.items) ? mealsPayload.items : [];
+            agendaState.carryOverMealBreaks = Array.isArray(mealsPayload?.carryOverInProgress)
+                ? mealsPayload.carryOverInProgress
+                : agendaState.mealBreakItems.filter((m) => m && m.isCarryOverFromPreviousDay === true && String(m.estado || '').toLowerCase() === 'en_progreso');
             renderAgendaBoard();
             if (typeof renderAgendaHeaderCalendar === 'function') {
                 renderAgendaHeaderCalendar(true);
             }
             if (scrollSnap) {
                 restoreAgendaScrollSnapshot(scrollSnap);
-            } else if (agendaState.layoutMode === 'day' && typeof scrollActiveAgendaDayTabIntoView === 'function') {
+            } else if ((agendaState.layoutMode === 'day' || agendaState.layoutMode === 'unified') && typeof scrollActiveAgendaDayTabIntoView === 'function') {
                 scrollActiveAgendaDayTabIntoView({ smooth: false });
             }
         })
@@ -13411,6 +13874,9 @@ function cargarAgendaSemana({ preserveScroll = false } = {}) {
                 loadingBanner.innerHTML = '';
             }
             agendaState.items = [];
+            agendaState.workoutItems = [];
+            agendaState.mealBreakItems = [];
+            agendaState.carryOverMealBreaks = [];
             renderAgendaBoard();
             if (typeof renderAgendaHeaderCalendar === 'function') {
                 renderAgendaHeaderCalendar(false);
@@ -14921,7 +15387,7 @@ function abrirAgendaModal(prefill = {}) {
     const isEdit = Boolean(prefill.id);
 
     const now = new Date();
-    const defaultDate = agendaState.layoutMode === 'day'
+    const defaultDate = (agendaState.layoutMode === 'day' || agendaState.layoutMode === 'unified')
         ? agendaState.selectedDate
         : formatLocalDate(now);
     const defaultTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -15412,7 +15878,27 @@ if (agendaForm) {
     if (btnToggleLayout) {
         btnToggleLayout.addEventListener('click', () => {
             agendaState.manualLayoutOverride = true;
-            agendaState.layoutMode = agendaState.layoutMode === 'day' ? 'grid' : 'day';
+            agendaState.layoutMode = agendaState.layoutMode === 'day'
+                ? 'unified'
+                : (agendaState.layoutMode === 'unified' ? 'grid' : 'day');
+            renderAgendaBoard();
+        });
+    }
+
+    document.querySelectorAll('#agendaLayoutModeSwitch .agenda-layout-mode-btn[data-agenda-layout]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const nextMode = btn.getAttribute('data-agenda-layout');
+            if (!['day', 'unified', 'grid'].includes(nextMode)) return;
+            agendaState.manualLayoutOverride = true;
+            agendaState.layoutMode = nextMode;
+            renderAgendaBoard();
+        });
+    });
+
+    const btnToggleFixedRoutine = document.getElementById('btnToggleAgendaFixedRoutine');
+    if (btnToggleFixedRoutine) {
+        btnToggleFixedRoutine.addEventListener('click', () => {
+            agendaState.showFixedRoutine = agendaState.showFixedRoutine === false;
             renderAgendaBoard();
         });
     }
@@ -15421,7 +15907,7 @@ if (agendaForm) {
         const agendaMq = window.matchMedia('(max-width: 820px)');
         const onAgendaViewportChange = (ev) => {
             const pref = currentSettings && currentSettings.defaultAgendaLayout;
-            if (agendaState.manualLayoutOverride || pref === 'grid' || pref === 'day') return;
+            if (agendaState.manualLayoutOverride || pref === 'grid' || pref === 'day' || pref === 'unified') return;
             const target = ev.matches ? 'day' : 'grid';
             if (agendaState.layoutMode !== target) {
                 agendaState.layoutMode = target;
@@ -16879,7 +17365,7 @@ function stepAgendaDayBySwipe(direction) {
     const agendaView = document.getElementById('view-agenda');
     const dayBoard = document.getElementById('agendaDayBoard');
     if (!agendaView || !agendaView.classList.contains('active')) return false;
-    if (agendaState.layoutMode !== 'day' || !dayBoard || dayBoard.hidden) return false;
+    if ((agendaState.layoutMode !== 'day' && agendaState.layoutMode !== 'unified') || !dayBoard || dayBoard.hidden) return false;
 
     const target = computeNextAgendaSwipeTarget({
         direction,
@@ -16948,7 +17434,7 @@ function initAgendaDaySwipeNavigation() {
         const agendaView = document.getElementById('view-agenda');
         const appShellEl = document.getElementById('appShell');
         if (appShellEl?.classList?.contains('mobile-menu-open')) return false;
-        return Boolean(agendaView && agendaView.classList.contains('active') && agendaState.layoutMode === 'day' && !dayBoard.hidden);
+        return Boolean(agendaView && agendaView.classList.contains('active') && (agendaState.layoutMode === 'day' || agendaState.layoutMode === 'unified') && !dayBoard.hidden);
     };
 
     const hasDraggingCard = () => Boolean(
@@ -18657,7 +19143,7 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
         if (settings.defaultAgendaCategory) {
             agendaState.filterCategory = settings.defaultAgendaCategory;
         }
-        if (settings.defaultAgendaLayout === 'grid' || settings.defaultAgendaLayout === 'day') {
+        if (settings.defaultAgendaLayout === 'grid' || settings.defaultAgendaLayout === 'day' || settings.defaultAgendaLayout === 'unified') {
             agendaState.layoutMode = settings.defaultAgendaLayout;
         } else {
             agendaState.layoutMode = window.innerWidth <= 820 ? 'day' : 'grid';
@@ -25041,8 +25527,8 @@ function applySyncScopesToActiveView(scopesToApply) {
         if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
     } else if (activeViewId === 'view-crisis' && scopeSet.has('crisis')) {
         if (typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
-    } else if (activeViewId === 'view-agenda' && scopeSet.has('agenda')) {
-        if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana();
+    } else if (activeViewId === 'view-agenda' && (scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('settings'))) {
+        if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
     } else if (activeViewId === 'view-horario' && scopeSet.has('planner')) {
         if (typeof cargarPlannerVista === 'function') cargarPlannerVista();
     } else if (activeViewId === 'view-settings' && scopeSet.has('settings')) {
@@ -26679,6 +27165,7 @@ function initWorkoutHandlers() {
 const mealsState = {
     todayDate: '',
     todayItems: [],
+    carryOverItems: [],
     todaySummary: null,
     selectedBreakDays: new Set([1, 2, 3, 4, 5]),
     postponeTargetItem: null,
@@ -26839,14 +27326,19 @@ function renderMealsTodayCard() {
     const dateBadge = document.getElementById('mealsTodayDateBadge');
     const progBadge = document.getElementById('mealsMandatoryProgressBadge');
     const brkBadge = document.getElementById('mealsBreaksSummaryBadge');
+    const carryOverBox = document.getElementById('mealsCarryOverTodayBox');
     const mealsListEl = document.getElementById('mealsMandatoryTodayList');
     const breaksListEl = document.getElementById('mealsBreaksTodayList');
 
     if (dateBadge) dateBadge.textContent = todayDate;
 
     const items = Array.isArray(mealsState.todayItems) ? mealsState.todayItems : [];
-    const mandatoryItems = items.filter((i) => i && i.tipo === 'meal');
-    const breakAndNapItems = items.filter((i) => i && (i.tipo === 'break' || i.tipo === 'nap'));
+    const carryOverItems = Array.isArray(mealsState.carryOverItems) && mealsState.carryOverItems.length > 0
+        ? mealsState.carryOverItems.filter((i) => i && String(i.estado || '').toLowerCase() === 'en_progreso')
+        : items.filter((i) => i && i.isCarryOverFromPreviousDay === true && String(i.estado || '').toLowerCase() === 'en_progreso');
+    const regularTodayItems = items.filter((i) => !(i && i.isCarryOverFromPreviousDay === true && (i.fechaOriginal || i.fecha) !== todayDate));
+    const mandatoryItems = regularTodayItems.filter((i) => i && i.tipo === 'meal');
+    const breakAndNapItems = regularTodayItems.filter((i) => i && (i.tipo === 'break' || i.tipo === 'nap'));
 
     const summary = mealsState.todaySummary || {
         mealsTotal: Math.max(3, mandatoryItems.length),
@@ -26870,10 +27362,11 @@ function renderMealsTodayCard() {
         );
     }
 
-    const buildCard = (item) => {
+    const buildCard = (item, { isCarryOver = false } = {}) => {
         const card = document.createElement('div');
         const estado = String(item.estado || 'programado').toLowerCase();
-        card.className = `meal-item-card is-${estado}`;
+        const targetFecha = item.fechaOriginal || item.fecha || todayDate;
+        card.className = `meal-item-card is-${estado}${isCarryOver ? ' is-carry-over' : ''}`;
 
         const head = document.createElement('div');
         head.className = 'meal-item-head';
@@ -26885,6 +27378,13 @@ function renderMealsTodayCard() {
         protectUserNode(titleStrong);
         titleStrong.textContent = item.titulo || tUi('Meal', 'Comida');
         titleWrap.appendChild(titleStrong);
+
+        if (isCarryOver || item.isCarryOverFromPreviousDay) {
+            const coPill = document.createElement('span');
+            coPill.className = 'meal-carryover-badge';
+            coPill.textContent = tUi('In progress (from yesterday)', 'En progreso (desde ayer)');
+            titleWrap.appendChild(coPill);
+        }
 
         if (item.tipo === 'meal') {
             const mPill = document.createElement('span');
@@ -26914,7 +27414,9 @@ function renderMealsTodayCard() {
         const startClock = String(item.hora || item.hora_programada || '').slice(0, 5);
         const durMin = Number(item.duracion_min) || 45;
         const endClock = item.hora_fin || item.endHora || formatMealMinutesToHhmm(hhmmToMinutes(startClock) + durMin);
-        meta.textContent = `${startClock} – ${endClock} · ${durMin} min`;
+        meta.textContent = (isCarryOver || item.isCarryOverFromPreviousDay)
+            ? `${tUi('Original date:', 'Fecha original:')} ${targetFecha} · ${startClock} – ${endClock} · ${durMin} min`
+            : `${startClock} – ${endClock} · ${durMin} min`;
 
         card.append(head, meta);
 
@@ -26936,7 +27438,7 @@ function renderMealsTodayCard() {
             btnStart.textContent = tUi('▶ Start', '▶ Empezar');
             btnStart.addEventListener('click', () => submitMealBreakMutation({
                 url: `/api/meals-breaks/${encodeURIComponent(item.id)}/start`,
-                body: { fecha: todayDate, slot_clave: item.slot_clave || undefined },
+                body: { fecha: targetFecha, slot_clave: item.slot_clave || undefined },
                 btnEl: btnStart,
                 successMsg: tUi('Block started.', 'Bloque iniciado.')
             }));
@@ -26950,7 +27452,7 @@ function renderMealsTodayCard() {
             btnDone.textContent = tUi('✅ Done', '✅ Listo');
             btnDone.addEventListener('click', () => submitMealBreakMutation({
                 url: `/api/meals-breaks/${encodeURIComponent(item.id)}/complete`,
-                body: { fecha: todayDate, slot_clave: item.slot_clave || undefined },
+                body: { fecha: targetFecha, slot_clave: item.slot_clave || undefined },
                 btnEl: btnDone,
                 successMsg: tUi('Marked as completed!', '¡Marcado como completado!')
             }));
@@ -26963,16 +27465,18 @@ function renderMealsTodayCard() {
             btnPostpone.addEventListener('click', () => openMealBreakPostponeControls(item));
             actions.appendChild(btnPostpone);
 
-            const btnEdit = document.createElement('button');
-            btnEdit.type = 'button';
-            btnEdit.className = 'btn-secondary btn-small meal-action-btn';
-            btnEdit.textContent = tUi('✏️ Adjust time', '✏️ Ajustar hora');
-            btnEdit.addEventListener('click', () => openMealBreakTodayForm({ mode: 'edit', item }));
-            actions.appendChild(btnEdit);
+            if (!isCarryOver && !item.isCarryOverFromPreviousDay) {
+                const btnEdit = document.createElement('button');
+                btnEdit.type = 'button';
+                btnEdit.className = 'btn-secondary btn-small meal-action-btn';
+                btnEdit.textContent = tUi('✏️ Adjust time', '✏️ Ajustar hora');
+                btnEdit.addEventListener('click', () => openMealBreakTodayForm({ mode: 'edit', item }));
+                actions.appendChild(btnEdit);
+            }
         }
 
         // Obligatorio: las 3 comidas diarias NUNCA tienen botón de omitir ni eliminar
-        if (item.tipo !== 'meal') {
+        if (item.tipo !== 'meal' && !isCarryOver && !item.isCarryOverFromPreviousDay) {
             if (estado !== 'completado' && estado !== 'omitido') {
                 const btnSkip = document.createElement('button');
                 btnSkip.type = 'button';
@@ -26980,7 +27484,7 @@ function renderMealsTodayCard() {
                 btnSkip.textContent = tUi('⏭ Skip today', '⏭ Omitir hoy');
                 btnSkip.addEventListener('click', () => submitMealBreakMutation({
                     url: `/api/meals-breaks/${encodeURIComponent(item.id)}/skip`,
-                    body: { fecha: todayDate, slot_clave: item.slot_clave || undefined },
+                    body: { fecha: targetFecha, slot_clave: item.slot_clave || undefined },
                     btnEl: btnSkip,
                     successMsg: tUi('Break/nap skipped for today.', 'Break/siesta omitido por hoy.')
                 }));
@@ -27007,6 +27511,24 @@ function renderMealsTodayCard() {
         }
         return card;
     };
+
+    if (carryOverBox) {
+        if (carryOverItems.length === 0) {
+            carryOverBox.hidden = true;
+            carryOverBox.replaceChildren();
+        } else {
+            carryOverBox.hidden = false;
+            const frag = document.createDocumentFragment();
+            const coHead = document.createElement('div');
+            coHead.className = 'meals-carryover-head';
+            const coTitle = document.createElement('strong');
+            coTitle.textContent = tUi('⏳ In progress (from yesterday)', '⏳ En progreso (desde ayer)');
+            coHead.appendChild(coTitle);
+            frag.appendChild(coHead);
+            carryOverItems.forEach((cItem) => frag.appendChild(buildCard(cItem, { isCarryOver: true })));
+            carryOverBox.replaceChildren(frag);
+        }
+    }
 
     if (mealsListEl) {
         if (mandatoryItems.length === 0) {
@@ -27212,6 +27734,9 @@ async function cargarMealsVista({ silent = false } = {}) {
         }
         const data = await res.json();
         mealsState.todayItems = Array.isArray(data?.items) ? data.items : [];
+        mealsState.carryOverItems = Array.isArray(data?.carryOverInProgress)
+            ? data.carryOverInProgress
+            : mealsState.todayItems.filter((i) => i && i.isCarryOverFromPreviousDay === true && String(i.estado || '').toLowerCase() === 'en_progreso');
         mealsState.todaySummary = data?.summary || null;
         renderMealsAllSections();
     } catch (err) {
@@ -27682,7 +28207,7 @@ function initMealsHandlers() {
             url: `/api/meals-breaks/${encodeURIComponent(target.id)}/postpone`,
             body: {
                 offsetMinutes: safeMins,
-                fecha: mealsState.todayDate || formatLocalDate(new Date()),
+                fecha: target.fechaOriginal || target.fecha || mealsState.todayDate || formatLocalDate(new Date()),
                 ...(target.slot_clave ? { slot_clave: target.slot_clave } : {})
             },
             btnEl,
