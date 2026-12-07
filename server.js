@@ -4667,12 +4667,13 @@ const WORKOUT_SELECT_COLUMNS = `
     segundos_pausados, duracion_real_min, notas, creado_en, actualizado_en
 `;
 
-function normalizeWorkoutDurationMin(rawVal, fallback = 60) {
+function normalizeWorkoutDurationMin(rawVal, fallback = 60, maxOverride = null) {
     if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
         return fallback;
     }
+    const maxCap = Number.isInteger(Number(maxOverride)) && Number(maxOverride) > 300 ? Number(maxOverride) : 300;
     const num = Number(rawVal);
-    return Number.isInteger(num) && num >= 10 && num <= 300 ? num : fallback;
+    return Number.isInteger(num) && num >= 10 && num <= maxCap ? num : fallback;
 }
 
 function enrichWorkoutRow(row, nowMs = Date.now(), _settings = null) {
@@ -4685,7 +4686,7 @@ function enrichWorkoutRow(row, nowMs = Date.now(), _settings = null) {
     const horaProgramada = /^\d{2}:\d{2}:\d{2}$/.test(rawHora)
         ? rawHora
         : `${hora}:00`;
-    const durProgramada = normalizeWorkoutDurationMin(row.duracion_programada_min, 60);
+    const durProgramada = normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480);
     const startMin = hhmmToMinutes(hora);
     const endHora = formatClockMinutesModServer(startMin + durProgramada);
     const estado = String(row.estado || 'programado').trim().toLowerCase();
@@ -4871,10 +4872,11 @@ const MEAL_BREAK_ESTADOS_VALIDOS = new Set(['programado', 'en_progreso', 'comple
 const MEAL_BREAK_SKIPPED_STATUSES = new Set(['omitido', 'omitida', 'skipped']);
 const MEAL_BREAK_NON_BLOCKING_STATUSES = new Set(['omitido', 'omitida', 'skipped', 'completado', 'completada', 'done']);
 
-function normalizeMealBreakDurationMin(rawVal, tipo = 'break', fallback = null) {
+function normalizeMealBreakDurationMin(rawVal, tipo = 'break', fallback = null, maxOverride = null) {
     const cleanTipo = MEAL_BREAK_TIPOS_VALIDOS.has(tipo) ? tipo : 'break';
     const minDur = cleanTipo === 'meal' ? 15 : (cleanTipo === 'nap' ? 10 : 5);
-    const maxDur = cleanTipo === 'nap' ? 120 : 180;
+    const baseMax = cleanTipo === 'nap' ? 120 : 180;
+    const maxDur = Number.isInteger(Number(maxOverride)) && Number(maxOverride) > baseMax ? Number(maxOverride) : baseMax;
     const defDur = fallback !== null ? fallback : (cleanTipo === 'meal' ? 45 : (cleanTipo === 'nap' ? 25 : 20));
     if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
         return defDur;
@@ -4962,7 +4964,7 @@ function enrichMealBreakRow(row, _settings = null) {
     const rawHora = String(row.hora_programada || row.hora || '12:00:00').trim();
     const hora = rawHora.slice(0, 5);
     const horaProgramada = /^\d{2}:\d{2}:\d{2}$/.test(rawHora) ? rawHora : `${hora}:00`;
-    const durMin = normalizeMealBreakDurationMin(row.duracion_min ?? row.duracionMin, tipo);
+    const durMin = normalizeMealBreakDurationMin(row.duracion_min ?? row.duracionMin, tipo, null, 480);
     const startMin = hhmmToMinutes(hora);
     const endHora = formatClockMinutesModServer(startMin + durMin);
     const slotClave = row.slot_clave ? String(row.slot_clave).trim().slice(0, 48) : (row.slot ? String(row.slot).trim().slice(0, 48) : null);
@@ -5726,6 +5728,688 @@ function enrichAgendaRow(row) {
     };
 }
 
+function parseActionTimestampInTz(raw, timeZone = 'America/Monterrey') {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (raw instanceof Date) {
+        return Number.isNaN(raw.getTime()) ? null : raw;
+    }
+    if (typeof raw === 'number') {
+        const dt = new Date(raw);
+        return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+    const rawStr = String(raw).trim();
+    if (!rawStr) return null;
+    const naiveLocalMatch = /^(\d{4}-\d{2}-\d{2})[T\s]([0-2]\d:[0-5]\d)(?::([0-5]\d))?(?:\.\d+)?$/.exec(rawStr);
+    if (naiveLocalMatch) {
+        const sec = naiveLocalMatch[3] ? Number(naiveLocalMatch[3]) : 0;
+        const zonedMs = zonedDateTimeToUtcMs(naiveLocalMatch[1], naiveLocalMatch[2], timeZone || 'America/Monterrey', sec);
+        if (Number.isFinite(zonedMs)) {
+            return new Date(zonedMs);
+        }
+    }
+    const parsed = new Date(rawStr);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function resolveActionNowDate(body = null, timeZone = 'America/Monterrey') {
+    if (body && typeof body === 'object') {
+        const raw = body.simulatedNow ?? body.finishedAt ?? body.nowIso ?? body.playAt;
+        if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+            const parsed = parseActionTimestampInTz(raw, timeZone);
+            if (parsed) return parsed;
+        }
+    }
+    return new Date();
+}
+
+async function clearWorkoutEndingReminders(queryFn, userId, workoutId, fecha, extraTemplateId = null) {
+    const uid = Number(userId) || 1;
+    const tokens = [];
+    if (workoutId) tokens.push(String(Number(workoutId)));
+    if (extraTemplateId) {
+        const cleanTpl = String(extraTemplateId).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (cleanTpl) tokens.push(cleanTpl);
+    }
+    const cleanFecha = fecha instanceof Date ? fecha.toISOString().slice(0, 10) : String(fecha || '').trim().slice(0, 10);
+    if (!isValidIsoCalendarDate(cleanFecha) || tokens.length === 0) return;
+    for (const tok of Array.from(new Set(tokens))) {
+        for (const pattern of [
+            `workout-end:${tok}:${cleanFecha}%`,
+            `workout-ending-10m:${tok}:${cleanFecha}%`
+        ]) {
+            await queryFn(
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
+                [uid, pattern]
+            );
+        }
+    }
+}
+
+async function findCurrentlyActiveSession(userId, { queryFn = dbQueryAsync, excludeDomain = '', excludeId = null, excludeIds = [] } = {}) {
+    const uid = Number(userId) || 1;
+    const cleanExcludeDomain = String(excludeDomain || '').trim().toLowerCase();
+    const exclSet = new Set();
+    if (Number.isInteger(Number(excludeId)) && Number(excludeId) > 0) {
+        exclSet.add(Number(excludeId));
+    }
+    if (Array.isArray(excludeIds)) {
+        for (const x of excludeIds) {
+            if (Number.isInteger(Number(x)) && Number(x) > 0) {
+                exclSet.add(Number(x));
+            }
+        }
+    }
+
+    const agendaRows = await queryFn(
+        `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque, TIME_FORMAT(hora, '%H:%i') AS hora,
+                actividad, tipo, categoria, estado, completada, duracion_min, en_progreso_desde
+         FROM RegistrosAgenda
+         WHERE estado = 'in_progress' AND completada = 0
+         ORDER BY id ASC`
+    ).catch(() => []);
+    for (const r of (Array.isArray(agendaRows) ? agendaRows : [])) {
+        const rid = Number(r?.id);
+        if (!Number.isInteger(rid) || rid <= 0) continue;
+        if (cleanExcludeDomain === 'agenda' && exclSet.has(rid)) continue;
+        if (String(r.estado || '').trim().toLowerCase() !== 'in_progress' || Number(r.completada) === 1) continue;
+        const split = splitAgendaTitleAndDescription(r.actividad, r.titulo, r.descripcion);
+        const titulo = String(split.titulo || r.actividad || 'Actividad').trim() || 'Actividad';
+        const fecha = r.fecha instanceof Date ? r.fecha.toISOString().slice(0, 10) : String(r.fecha || '').slice(0, 10);
+        return {
+            domain: 'agenda',
+            id: rid,
+            titulo,
+            fecha,
+            hora: String(r.hora || '').slice(0, 5),
+            duracion_min: r.duracion_min !== null && r.duracion_min !== undefined ? Number(r.duracion_min) : null,
+            estado: 'in_progress',
+            startedAt: serializeAgendaDateTime(r.en_progreso_desde) || null
+        };
+    }
+
+    const workoutRows = await queryFn(
+        `SELECT ${WORKOUT_SELECT_COLUMNS}
+         FROM RegistrosWorkout
+         WHERE usuario_id = ? AND estado IN ('en_progreso', 'pausado')
+         ORDER BY id ASC`,
+        [uid]
+    ).catch(() => []);
+    for (const w of (Array.isArray(workoutRows) ? workoutRows : [])) {
+        const wid = Number(w?.id);
+        if (!Number.isInteger(wid) || wid <= 0) continue;
+        if (cleanExcludeDomain === 'workout' && exclSet.has(wid)) continue;
+        const wEst = String(w.estado || '').trim().toLowerCase();
+        if (wEst !== 'en_progreso' && wEst !== 'pausado') continue;
+        const fecha = w.fecha instanceof Date ? w.fecha.toISOString().slice(0, 10) : String(w.fecha || '').slice(0, 10);
+        return {
+            domain: 'workout',
+            id: wid,
+            titulo: String(w.titulo || 'Entrenamiento').trim() || 'Entrenamiento',
+            fecha,
+            hora: String(w.hora_programada || w.hora || '').slice(0, 5),
+            duracion_min: normalizeWorkoutDurationMin(w.duracion_programada_min, 60, 480),
+            estado: wEst,
+            startedAt: serializeAgendaDateTime(w.hora_inicio_real || w.en_progreso_desde) || null
+        };
+    }
+
+    const mealRows = await queryFn(
+        `SELECT ${MEAL_BREAK_SELECT_COLUMNS}
+         FROM RegistrosMealBreak
+         WHERE usuario_id = ? AND estado = 'en_progreso'
+         ORDER BY id ASC`,
+        [uid]
+    ).catch(() => []);
+    for (const m of (Array.isArray(mealRows) ? mealRows : [])) {
+        const mid = Number(m?.id);
+        if (!Number.isInteger(mid) || mid <= 0) continue;
+        if (cleanExcludeDomain === 'meals' && exclSet.has(mid)) continue;
+        const mEst = String(m.estado || '').trim().toLowerCase();
+        if (mEst !== 'en_progreso') continue;
+        const fecha = m.fecha instanceof Date ? m.fecha.toISOString().slice(0, 10) : String(m.fecha || '').slice(0, 10);
+        return {
+            domain: 'meals',
+            id: mid,
+            tipo: m.tipo || 'meal',
+            slot_clave: m.slot_clave || null,
+            titulo: String(m.titulo || 'Comida / Break').trim() || 'Comida / Break',
+            fecha,
+            hora: String(m.hora_programada || m.hora || '').slice(0, 5),
+            duracion_min: normalizeMealBreakDurationMin(m.duracion_min, m.tipo, null, 480),
+            estado: 'en_progreso',
+            startedAt: serializeAgendaDateTime(m.hora_inicio_real) || null
+        };
+    }
+
+    return null;
+}
+
+function buildActiveSessionConflictPayload(activeSession, uiLang = 'en') {
+    const lang = normalizeUiLang(uiLang, 'en');
+    const titleSafe = String(activeSession?.titulo || tServer(lang, `session.domain.${activeSession?.domain || 'agenda'}`)).trim();
+    const msg = tServer(lang, 'session.active_conflict', { titulo: titleSafe });
+    return {
+        error: msg,
+        message: msg,
+        code: 'ACTIVE_SESSION_CONFLICT',
+        activeSession
+    };
+}
+
+function computeExtensionExtraMinutes({
+    body = {},
+    currentStartHhMm = '00:00',
+    currentDurationMin = 30,
+    itemFecha = '',
+    settings = null,
+    nowDate = null
+} = {}) {
+    const MAX_EXTENDED_DURATION_MIN = 480;
+    const rawExtra = body.extraMinutes !== undefined ? body.extraMinutes : body.extra_minutes;
+    const rawTargetEnd = body.targetEndTime !== undefined
+        ? body.targetEndTime
+        : (body.target_end_time !== undefined ? body.target_end_time : (body.hora_fin !== undefined ? body.hora_fin : body.endTime));
+
+    const hasExtra = rawExtra !== undefined && rawExtra !== null && String(rawExtra).trim() !== '';
+    const hasTargetEnd = rawTargetEnd !== undefined && rawTargetEnd !== null && String(rawTargetEnd).trim() !== '';
+
+    if (!hasExtra && !hasTargetEnd) {
+        return { errorStatus: 400, errorMessage: 'Specify extraMinutes (1..240) or targetEndTime (HH:MM).' };
+    }
+
+    const baseDur = Number.isInteger(Number(currentDurationMin)) && Number(currentDurationMin) > 0
+        ? Number(currentDurationMin)
+        : 30;
+    if (baseDur >= MAX_EXTENDED_DURATION_MIN) {
+        return { errorStatus: 400, errorMessage: 'Maximum block duration (480 min) reached.' };
+    }
+
+    const startMin = hhmmToMinutes(String(currentStartHhMm || '00:00').slice(0, 5));
+    const currentEndMin = startMin + baseDur;
+
+    let extraMinutes = 0;
+    if (hasExtra) {
+        const parsed = Number(rawExtra);
+        if (typeof rawExtra === 'boolean' || !Number.isInteger(parsed) || parsed < 1 || parsed > 240) {
+            return { errorStatus: 400, errorMessage: 'extraMinutes must be an integer between 1 and 240.' };
+        }
+        extraMinutes = parsed;
+    } else {
+        const mEnd = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(String(rawTargetEnd).trim());
+        if (!mEnd) {
+            return { errorStatus: 400, errorMessage: 'targetEndTime must use HH:MM format (00:00 - 23:59).' };
+        }
+        let targetMin = Number(mEnd[1]) * 60 + Number(mEnd[2]);
+        if (targetMin <= currentEndMin && targetMin < startMin && (startMin >= 18 * 60)) {
+            targetMin += 1440;
+        }
+        if (targetMin <= currentEndMin) {
+            return { errorStatus: 400, errorMessage: 'targetEndTime must be later than the current scheduled end time.' };
+        }
+        extraMinutes = targetMin - currentEndMin;
+        if (extraMinutes < 1 || extraMinutes > 240) {
+            return { errorStatus: 400, errorMessage: 'Extension calculated from targetEndTime must be between 1 and 240 minutes.' };
+        }
+    }
+
+    const nextDurationMin = Math.min(MAX_EXTENDED_DURATION_MIN, baseDur + extraMinutes);
+    const appliedExtra = Math.max(1, nextDurationMin - baseDur);
+    const nextEndHhMm = formatClockMinutesModServer(startMin + nextDurationMin);
+
+    return {
+        extraMinutes: appliedExtra,
+        nextDurationMin,
+        nextEndHhMm
+    };
+}
+
+function roundUpMinutesToNext5(minutesOfDay) {
+    if (typeof minutesOfDay === 'string' && /^([01]\d|2[0-3]):([0-5]\d)/.test(minutesOfDay.trim())) {
+        minutesOfDay = hhmmToMinutes(minutesOfDay.trim().slice(0, 5));
+    }
+    const clean = Number(minutesOfDay);
+    if (!Number.isFinite(clean)) return 0;
+    if (clean <= 0) return 0;
+    const rounded = Math.ceil(clean / 5) * 5;
+    return rounded >= 1440 ? 1440 : rounded;
+}
+
+function resolveFinishClockForOverrun({
+    body = {},
+    itemFecha = '',
+    settings = null,
+    prevEstado = '',
+    nowDate = null
+} = {}) {
+    const cleanPrev = String(prevEstado || '').trim().toLowerCase();
+    const wasStarted = cleanPrev === 'in_progress' || cleanPrev === 'en_progreso' || cleanPrev === 'pausado';
+    const b = body && typeof body === 'object' ? body : {};
+
+    const rawFinishTime = b.finishTime ?? b.finishHhMm;
+    if (typeof rawFinishTime === 'string' && /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.test(rawFinishTime.trim())) {
+        const hhmm = rawFinishTime.trim().slice(0, 5);
+        return {
+            shouldApply: true,
+            finishMinutesOfDay: hhmmToMinutes(hhmm),
+            finishHora: hhmm,
+            explicitOverride: true
+        };
+    }
+
+    const rawFinishDt = b.finishedAt ?? b.simulatedNow ?? b.nowIso;
+    if (rawFinishDt !== undefined && rawFinishDt !== null && String(rawFinishDt).trim() !== '') {
+        const parsed = parseActionTimestampInTz(rawFinishDt, settings?.timezone || 'America/Monterrey');
+        if (parsed) {
+            const parts = getLocalNowParts(settings?.timezone, parsed);
+            return {
+                shouldApply: true,
+                finishMinutesOfDay: parts.minutesOfDay,
+                finishHora: parts.hhmm,
+                explicitOverride: true
+            };
+        }
+    }
+
+    const dt = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate : new Date();
+    const localNow = getLocalNowParts(settings?.timezone, dt);
+    if (wasStarted && itemFecha && localNow.dateStr === itemFecha) {
+        return {
+            shouldApply: true,
+            finishMinutesOfDay: localNow.minutesOfDay,
+            finishHora: localNow.hhmm,
+            explicitOverride: false
+        };
+    }
+
+    return {
+        shouldApply: false,
+        finishMinutesOfDay: null,
+        finishHora: null,
+        explicitOverride: false
+    };
+}
+
+function computeOverrunRoundedShiftPlan({
+    finishedItem = null,
+    finishMinutesOfDay,
+    sameDayAgenda = [],
+    sameDayWorkouts = [],
+    sameDayMealsBreaks = [],
+    timeZone = 'America/Monterrey'
+} = {}) {
+    if (!finishedItem || typeof finishedItem !== 'object' || !Number.isFinite(Number(finishMinutesOfDay))) {
+        return {
+            applied: false,
+            roundedFinishMin: 0,
+            roundedFinishHora: '00:00',
+            effectiveStartMin: 0,
+            shiftedItems: []
+        };
+    }
+
+    const roundedFinishMin = roundUpMinutesToNext5(Number(finishMinutesOfDay));
+    const roundedFinishHora = roundedFinishMin >= 1440
+        ? '00:00'
+        : formatClockMinutesModServer(roundedFinishMin);
+
+    const finishedDomain = String(finishedItem.domain || finishedItem.module || 'agenda').trim().toLowerCase();
+    const finishedIdNum = Number.isInteger(Number(finishedItem.id)) && Number(finishedItem.id) > 0
+        ? Number(finishedItem.id)
+        : null;
+    const finishedSlot = finishedItem.slot_clave
+        ? String(finishedItem.slot_clave).trim().toLowerCase()
+        : (finishedItem.templateId ? String(finishedItem.templateId).trim() : null);
+    const fechaStr = finishedItem.fecha instanceof Date
+        ? finishedItem.fecha.toISOString().slice(0, 10)
+        : String(finishedItem.fecha || '').trim().slice(0, 10);
+
+    const schedHora = String(finishedItem.hora || finishedItem.hora_programada || '').trim().slice(0, 5);
+    if (!HHMM_REGEX.test(schedHora) || !isValidIsoCalendarDate(fechaStr)) {
+        return {
+            applied: false,
+            roundedFinishMin,
+            roundedFinishHora,
+            effectiveStartMin: 0,
+            shiftedItems: []
+        };
+    }
+
+    const scheduledStartMin = hhmmToMinutes(schedHora);
+    let realStartMin = Number.isFinite(Number(finishedItem.realStartMin))
+        ? Number(finishedItem.realStartMin)
+        : null;
+    if (realStartMin === null) {
+        const rawReal = serializeAgendaDateTime(finishedItem.hora_inicio_real || finishedItem.en_progreso_desde || finishedItem.startedAt);
+        const parsedMs = parseServerDateTimeMs(rawReal);
+        if (Number.isFinite(parsedMs)) {
+            const parts = getLocalNowParts(timeZone, new Date(parsedMs));
+            if (parts.dateStr === fechaStr) {
+                realStartMin = parts.minutesOfDay;
+            }
+        }
+    }
+    const effectiveStartMin = realStartMin !== null
+        ? Math.min(scheduledStartMin, realStartMin)
+        : scheduledStartMin;
+
+    if (roundedFinishMin <= effectiveStartMin) {
+        return {
+            applied: false,
+            roundedFinishMin,
+            roundedFinishHora,
+            effectiveStartMin,
+            shiftedItems: []
+        };
+    }
+
+    const candidates = [];
+
+    for (const a of (Array.isArray(sameDayAgenda) ? sameDayAgenda : [])) {
+        if (!a) continue;
+        const aFecha = a.fecha instanceof Date ? a.fecha.toISOString().slice(0, 10) : String(a.fecha || '').slice(0, 10);
+        if (aFecha !== fechaStr) continue;
+        const aid = Number(a.id);
+        if (finishedDomain === 'agenda' && finishedIdNum && aid === finishedIdNum) continue;
+        const aEst = normalizeAgendaStatusInput(a.estado) || (Number(a.completada) === 1 ? 'done' : 'todo');
+        if (aEst !== 'todo' || Number(a.completada) === 1) continue;
+        const aHora = String(a.hora || '').trim().slice(0, 5);
+        if (!HHMM_REGEX.test(aHora)) continue;
+        const parsedDur = parseAgendaDurationMin(a.duracion_min);
+        const durMin = (parsedDur.valid && parsedDur.value > 0) ? parsedDur.value : 0;
+        const split = splitAgendaTitleAndDescription(a.actividad, a.titulo, a.descripcion);
+        candidates.push({
+            domain: 'agenda',
+            orderDomain: 1,
+            id: aid,
+            isVirtual: false,
+            fecha: aFecha,
+            hora: aHora,
+            startMin: hhmmToMinutes(aHora),
+            duracionMin: durMin,
+            titulo: String(split.titulo || a.actividad || 'Actividad').trim(),
+            rawRow: a
+        });
+    }
+
+    for (const w of (Array.isArray(sameDayWorkouts) ? sameDayWorkouts : [])) {
+        if (!w || w.paused === true) continue;
+        const wFecha = w.fecha instanceof Date ? w.fecha.toISOString().slice(0, 10) : String(w.fecha || '').slice(0, 10);
+        if (wFecha !== fechaStr) continue;
+        const wid = Number.isInteger(Number(w.id)) && Number(w.id) > 0 ? Number(w.id) : null;
+        const wTpl = w.templateId ? String(w.templateId).trim() : null;
+        if (finishedDomain === 'workout') {
+            if (finishedIdNum && wid === finishedIdNum) continue;
+            if (finishedSlot && wTpl && finishedSlot === wTpl) continue;
+        }
+        const wEst = String(w.estado || 'programado').trim().toLowerCase();
+        if (wEst !== 'programado') continue;
+        const wHora = String(w.hora || w.hora_programada || '').trim().slice(0, 5);
+        if (!HHMM_REGEX.test(wHora)) continue;
+        const durMin = normalizeWorkoutDurationMin(w.duracion_programada_min ?? w.duracionMin, 60, 480);
+        candidates.push({
+            domain: 'workout',
+            orderDomain: 2,
+            id: wid || w.id,
+            isVirtual: !wid,
+            templateId: wTpl,
+            fecha: wFecha,
+            hora: wHora,
+            startMin: hhmmToMinutes(wHora),
+            duracionMin: durMin,
+            titulo: String(w.titulo || 'Entrenamiento').trim(),
+            rawRow: w
+        });
+    }
+
+    for (const m of (Array.isArray(sameDayMealsBreaks) ? sameDayMealsBreaks : [])) {
+        if (!m || m.paused === true || m.isCarryOverFromPreviousDay === true) continue;
+        const mFecha = m.fecha instanceof Date ? m.fecha.toISOString().slice(0, 10) : String(m.fecha || '').slice(0, 10);
+        if (mFecha !== fechaStr) continue;
+        const mid = Number.isInteger(Number(m.id)) && Number(m.id) > 0 ? Number(m.id) : null;
+        const mSlot = m.slot_clave ? String(m.slot_clave).trim().toLowerCase() : null;
+        if (finishedDomain === 'meals') {
+            if (finishedIdNum && mid === finishedIdNum) continue;
+            if (finishedSlot && mSlot && finishedSlot === mSlot) continue;
+        }
+        const mEst = String(m.estado || 'programado').trim().toLowerCase();
+        if (mEst !== 'programado') continue;
+        const mHora = String(m.hora || m.hora_programada || '').trim().slice(0, 5);
+        if (!HHMM_REGEX.test(mHora)) continue;
+        const mTipo = MEAL_BREAK_TIPOS_VALIDOS.has(String(m.tipo || '').toLowerCase()) ? String(m.tipo).toLowerCase() : 'break';
+        const durMin = normalizeMealBreakDurationMin(m.duracion_min ?? m.duracionMin, mTipo, null, 480);
+        candidates.push({
+            domain: 'meals',
+            orderDomain: 3,
+            id: mid || m.id,
+            isVirtual: !mid,
+            slot_clave: m.slot_clave || null,
+            tipo: mTipo,
+            fecha: mFecha,
+            hora: mHora,
+            startMin: hhmmToMinutes(mHora),
+            duracionMin: durMin,
+            titulo: String(m.titulo || 'Comida / Break').trim(),
+            rawRow: m
+        });
+    }
+
+    candidates.sort((a, b) =>
+        a.startMin - b.startMin ||
+        a.orderDomain - b.orderDomain ||
+        String(a.id).localeCompare(String(b.id))
+    );
+
+    const eligible = candidates.filter((c) => c.startMin >= effectiveStartMin);
+    const shiftedItems = [];
+    let pushedCursorEnd = null;
+
+    for (const cand of eligible) {
+        let newStartMin = null;
+        if (pushedCursorEnd === null) {
+            if (cand.startMin < roundedFinishMin) {
+                newStartMin = roundedFinishMin;
+            } else {
+                break;
+            }
+        } else {
+            if (cand.startMin < pushedCursorEnd) {
+                newStartMin = Math.max(roundedFinishMin, roundUpMinutesToNext5(pushedCursorEnd));
+            } else {
+                break;
+            }
+        }
+
+        const dayCarry = Math.floor(newStartMin / 1440);
+        const modStartMin = ((newStartMin % 1440) + 1440) % 1440;
+        const newFecha = dayCarry > 0 ? shiftAgendaYmdDaysServer(fechaStr, dayCarry) : fechaStr;
+        const newHora = formatClockMinutesModServer(modStartMin);
+        const spanDur = cand.duracionMin > 0 ? cand.duracionMin : 0;
+        const newEndMin = newStartMin + spanDur;
+        const modEndMin = ((newEndMin % 1440) + 1440) % 1440;
+        const newEndHora = formatClockMinutesModServer(modEndMin);
+
+        pushedCursorEnd = Math.max(pushedCursorEnd !== null ? pushedCursorEnd : 0, newEndMin);
+
+        shiftedItems.push({
+            domain: cand.domain,
+            id: cand.id,
+            isVirtual: cand.isVirtual,
+            templateId: cand.templateId || null,
+            slot_clave: cand.slot_clave || null,
+            tipo: cand.tipo || null,
+            titulo: cand.titulo,
+            fecha: fechaStr,
+            newFecha,
+            oldHora: cand.hora,
+            newHora,
+            duracion_min: cand.duracionMin,
+            newEndHora,
+            rawRow: cand.rawRow
+        });
+    }
+
+    return {
+        applied: shiftedItems.length > 0,
+        roundedFinishMin,
+        roundedFinishHora,
+        effectiveStartMin,
+        shiftedItems
+    };
+}
+
+async function applyOverrunRoundedShiftInTx(queryTx, {
+    userId,
+    settings,
+    finishedDomain,
+    finishedItem,
+    finishMinutesOfDay,
+    fechaStr
+} = {}) {
+    if (!finishedItem || !Number.isFinite(Number(finishMinutesOfDay)) || !isValidIsoCalendarDate(fechaStr)) {
+        return {
+            shiftedCount: 0,
+            shiftedItems: [],
+            roundedFinishHora: null,
+            affectedScopes: []
+        };
+    }
+
+    const uid = Number(userId) || 1;
+    const sameDayAgenda = await queryAgendaWindowRows(queryTx, fechaStr, fechaStr);
+    const wkDbRows = await queryWorkoutRangeRows(queryTx, uid, fechaStr, fechaStr);
+    const sameDayWorkouts = buildEffectiveWorkoutsForRange({
+        dbRows: wkDbRows,
+        settings,
+        beginDate: fechaStr,
+        endDate: fechaStr,
+        userId: uid
+    });
+    const mbDbRows = await queryMealBreakRangeRows(queryTx, uid, fechaStr, fechaStr);
+    const sameDayMealsBreaks = buildEffectiveMealsBreaksForRange({
+        dbRows: mbDbRows,
+        settings,
+        beginDate: fechaStr,
+        endDate: fechaStr,
+        userId: uid,
+        includeUnconfiguredMandatoryMeals: true
+    });
+
+    const plan = computeOverrunRoundedShiftPlan({
+        finishedItem: { ...finishedItem, domain: finishedDomain, fecha: fechaStr },
+        finishMinutesOfDay,
+        sameDayAgenda,
+        sameDayWorkouts,
+        sameDayMealsBreaks,
+        timeZone: settings?.timezone || 'America/Monterrey'
+    });
+
+    const affectedScopes = new Set();
+    const responseShifts = [];
+
+    for (const shift of plan.shiftedItems) {
+        if (shift.domain === 'agenda') {
+            const raw = shift.rawRow || {};
+            const nextBloque = computePostponedAgendaBlock(shift.newHora, raw.categoria || 'personal');
+            await queryTx(
+                'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                [shift.newFecha, nextBloque, shift.newHora, Number(shift.id)]
+            );
+            await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [Number(shift.id)]);
+            affectedScopes.add('agenda');
+            responseShifts.push({
+                domain: 'agenda',
+                id: Number(shift.id),
+                titulo: shift.titulo,
+                fecha: shift.newFecha,
+                oldHora: shift.oldHora,
+                newHora: shift.newHora,
+                duracion_min: shift.duracion_min,
+                newEndHora: shift.newEndHora
+            });
+        } else if (shift.domain === 'workout') {
+            const raw = shift.rawRow || {};
+            const nextPayload = {
+                usuario_id: uid,
+                fecha: shift.newFecha,
+                titulo: String(raw.titulo || shift.titulo || 'Entrenamiento').slice(0, 120),
+                hora_programada: `${shift.newHora}:00`,
+                duracion_programada_min: shift.duracion_min || 60,
+                estado: 'programado',
+                hora_inicio_real: null,
+                hora_fin_real: null,
+                en_progreso_desde: null,
+                pausado_desde: null,
+                segundos_pausados: 0,
+                duracion_real_min: null,
+                notas: raw.notas ?? null
+            };
+            let savedId = Number.isInteger(Number(shift.id)) && Number(shift.id) > 0 ? Number(shift.id) : null;
+            if (savedId) {
+                await updateWorkoutRowById(queryTx, savedId, uid, nextPayload);
+            } else {
+                savedId = await insertWorkoutRow(queryTx, nextPayload);
+            }
+            await clearWorkoutReminders(queryTx, savedId);
+            await clearWorkoutEndingReminders(queryTx, uid, savedId, shift.fecha, shift.templateId);
+            affectedScopes.add('workout');
+            responseShifts.push({
+                domain: 'workout',
+                id: savedId,
+                titulo: shift.titulo,
+                fecha: shift.newFecha,
+                oldHora: shift.oldHora,
+                newHora: shift.newHora,
+                duracion_min: shift.duracion_min,
+                newEndHora: shift.newEndHora
+            });
+        } else if (shift.domain === 'meals') {
+            const raw = shift.rawRow || {};
+            const nextPayload = {
+                usuario_id: uid,
+                fecha: shift.newFecha,
+                tipo: shift.tipo || raw.tipo || 'break',
+                slot_clave: shift.slot_clave || raw.slot_clave || null,
+                titulo: String(raw.titulo || shift.titulo || 'Comida / Break').slice(0, 120),
+                hora_programada: `${shift.newHora}:00`,
+                duracion_min: shift.duracion_min || 30,
+                estado: 'programado',
+                hora_inicio_real: null,
+                hora_fin_real: null,
+                notas: raw.notas ?? null
+            };
+            let savedId = Number.isInteger(Number(shift.id)) && Number(shift.id) > 0 ? Number(shift.id) : null;
+            if (savedId) {
+                await updateMealBreakRowById(queryTx, savedId, uid, nextPayload);
+            } else {
+                savedId = await insertMealBreakRow(queryTx, nextPayload);
+            }
+            await clearMealBreakReminders(queryTx, savedId, {
+                userId: uid,
+                fecha: shift.fecha,
+                extraSlotKey: nextPayload.slot_clave
+            });
+            affectedScopes.add('meals');
+            responseShifts.push({
+                domain: 'meals',
+                id: savedId,
+                titulo: shift.titulo,
+                fecha: shift.newFecha,
+                oldHora: shift.oldHora,
+                newHora: shift.newHora,
+                duracion_min: shift.duracion_min,
+                newEndHora: shift.newEndHora
+            });
+        }
+    }
+
+    return {
+        shiftedCount: responseShifts.length,
+        shiftedItems: responseShifts,
+        roundedFinishHora: plan.roundedFinishHora,
+        affectedScopes: Array.from(affectedScopes)
+    };
+}
+
 function normalizeAgendaItemFields(body = {}) {
     const tipo = body.tipo === undefined || body.tipo === null || body.tipo === ''
         ? 'evento'
@@ -6029,7 +6713,8 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         const { titulo, descripcion } = splitAgendaTitleAndDescription(actividad, req.body.titulo, req.body.descripcion);
         const horaNormalizada = hora.slice(0, 5);
         const completada = estado === 'done' ? 1 : 0;
-        const enProgresoDesde = estado === 'in_progress' ? formatMySqlDateTime(new Date()) : null;
+        const nowActionDate = resolveActionNowDate(req.body, settingsForLang?.timezone);
+        const enProgresoDesde = estado === 'in_progress' ? formatMySqlDateTime(nowActionDate) : null;
 
         const repeatMode = String(req.body.repeatMode || req.body.modo_repeticion || '').trim().toLowerCase();
         const repetirCadaDias = Math.max(0, Math.min(90, Number.parseInt(req.body.repetir_cada_dias, 10) || 0));
@@ -6086,6 +6771,12 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         const maxTargetDate = sortedDates[sortedDates.length - 1] || fecha;
 
         const insertOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            if (estado === 'in_progress') {
+                const activeSession = await findCurrentlyActiveSession(req.user.id, { queryFn: queryTx });
+                if (activeSession) {
+                    return { activeSessionConflict: activeSession };
+                }
+            }
             const windowRows = await queryAgendaWindowRows(queryTx, minTargetDate, maxTargetDate);
             const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, minTargetDate, maxTargetDate, settingsForLang);
             const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, minTargetDate, maxTargetDate, settingsForLang);
@@ -6167,6 +6858,9 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
             return { conflictItem: null, firstInsertId, createdIds };
         });
 
+        if (insertOutcome.activeSessionConflict) {
+            return res.status(409).json(buildActiveSessionConflictPayload(insertOutcome.activeSessionConflict, uiLang));
+        }
         if (insertOutcome.conflictItem) {
             return res.status(409).json(buildAgendaConflictResponsePayload(insertOutcome.conflictItem, uiLang));
         }
@@ -6325,12 +7019,22 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const horaNormalizada = hora.slice(0, 5);
         const completada = estado === 'done' ? 1 : 0;
         const prevEstado = String(existingRow.estado || (Number(existingRow.completada) === 1 ? 'done' : 'todo')).toLowerCase();
+        const nowActionDate = resolveActionNowDate(req.body, cachedSettings?.timezone);
         const existingInProgressSince = serializeAgendaDateTime(existingRow.en_progreso_desde);
         const nextEnProgresoDesde = estado === 'in_progress'
             ? (prevEstado === 'in_progress' && existingInProgressSince
                 ? existingInProgressSince
-                : formatMySqlDateTime(new Date()))
+                : formatMySqlDateTime(nowActionDate))
             : null;
+        const finishClock = estado === 'done'
+            ? resolveFinishClockForOverrun({
+                body: req.body,
+                itemFecha: fecha,
+                settings: cachedSettings,
+                prevEstado,
+                nowDate: nowActionDate
+            })
+            : { shouldApply: false };
 
         const mHoraUpd = /^([01]\d|2[0-3]):([0-5]\d)/.exec(horaNormalizada);
         const endHoraUpd = duracionMin && mHoraUpd
@@ -6339,6 +7043,16 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
 
         if (scope === 'single' || !serieId) {
             const singleOutcome = await withMySqlTransaction(db, async (queryTx) => {
+                if (estado === 'in_progress') {
+                    const activeSession = await findCurrentlyActiveSession(req.user.id, {
+                        queryFn: queryTx,
+                        excludeDomain: 'agenda',
+                        excludeId: id
+                    });
+                    if (activeSession) {
+                        return { activeSessionConflict: activeSession };
+                    }
+                }
                 const windowRows = await queryAgendaWindowRows(queryTx, fecha, fecha);
                 const conflictRes = findAgendaTimeConflict({
                     id,
@@ -6408,9 +7122,29 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 ) {
                     await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
                 }
-                return { ok: true };
+                let overrunResult = { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+                if (estado === 'done' && finishClock.shouldApply) {
+                    overrunResult = await applyOverrunRoundedShiftInTx(queryTx, {
+                        userId: req.user.id,
+                        settings: cachedSettings,
+                        finishedDomain: 'agenda',
+                        finishedItem: {
+                            id,
+                            fecha,
+                            hora: horaNormalizada,
+                            duracion_min: duracionMin,
+                            en_progreso_desde: existingInProgressSince
+                        },
+                        finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                        fechaStr: fecha
+                    });
+                }
+                return { ok: true, overrunResult };
             });
 
+            if (singleOutcome.activeSessionConflict) {
+                return res.status(409).json(buildActiveSessionConflictPayload(singleOutcome.activeSessionConflict, uiLang));
+            }
             if (singleOutcome.conflictItem) {
                 return res.status(409).json(buildAgendaConflictResponsePayload(singleOutcome.conflictItem, uiLang));
             }
@@ -6418,12 +7152,20 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 return res.status(404).send('Activity not found.');
             }
 
+            const overrunRes = singleOutcome.overrunResult || { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
             bumpSyncRevision('agenda');
+            for (const s of (overrunRes.affectedScopes || [])) {
+                if (s !== 'agenda') bumpSyncRevision(s);
+            }
             return res.json({
                 ok: true,
                 scope,
                 updatedCount: 1,
                 updatedIds: [id],
+                overrunShiftedCount: overrunRes.shiftedCount,
+                overrunShiftedItems: overrunRes.shiftedItems,
+                roundedFinishHora: overrunRes.roundedFinishHora,
+                finishHora: finishClock.finishHora || null,
                 message: 'Activity updated successfully.',
                 item: {
                     id,
@@ -6528,6 +7270,16 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const maxUpdDate = sortedTargetDates[sortedTargetDates.length - 1] || fecha;
 
         const followingOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            if (estado === 'in_progress') {
+                const activeSession = await findCurrentlyActiveSession(req.user.id, {
+                    queryFn: queryTx,
+                    excludeDomain: 'agenda',
+                    excludeIds: allMovingIds
+                });
+                if (activeSession) {
+                    return { activeSessionConflict: activeSession };
+                }
+            }
             const windowRows = await queryAgendaWindowRows(queryTx, minUpdDate, maxUpdDate);
             const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, minUpdDate, maxUpdDate, cachedSettings);
             const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, minUpdDate, maxUpdDate, cachedSettings);
@@ -6610,9 +7362,29 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [plan.rId]);
                 }
             }
-            return { updatedIds };
+            let overrunResult = { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+            if (estado === 'done' && finishClock.shouldApply) {
+                overrunResult = await applyOverrunRoundedShiftInTx(queryTx, {
+                    userId: req.user.id,
+                    settings: cachedSettings,
+                    finishedDomain: 'agenda',
+                    finishedItem: {
+                        id,
+                        fecha,
+                        hora: horaNormalizada,
+                        duracion_min: duracionMin,
+                        en_progreso_desde: existingInProgressSince
+                    },
+                    finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                    fechaStr: fecha
+                });
+            }
+            return { updatedIds, overrunResult };
         });
 
+        if (followingOutcome.activeSessionConflict) {
+            return res.status(409).json(buildActiveSessionConflictPayload(followingOutcome.activeSessionConflict, uiLang));
+        }
         if (followingOutcome.conflictItem) {
             return res.status(409).json(buildAgendaConflictResponsePayload(followingOutcome.conflictItem, uiLang));
         }
@@ -6625,13 +7397,21 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             updatedIds.unshift(id);
         }
 
+        const overrunResF = followingOutcome.overrunResult || { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
         bumpSyncRevision('agenda');
+        for (const s of (overrunResF.affectedScopes || [])) {
+            if (s !== 'agenda') bumpSyncRevision(s);
+        }
         return res.json({
             ok: true,
             scope: 'following',
             serie_id: serieId,
             updatedCount: updatedIds.length,
             updatedIds,
+            overrunShiftedCount: overrunResF.shiftedCount,
+            overrunShiftedItems: overrunResF.shiftedItems,
+            roundedFinishHora: overrunResF.roundedFinishHora,
+            finishHora: finishClock.finishHora || null,
             message: 'Recurring activities updated successfully.',
             item: {
                 id,
@@ -6660,7 +7440,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
     }
 });
 
-app.patch('/api/toggle-agenda/:id', apiWriteLimiter.middleware, requireAdmin, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+const handleAgendaToggleOrEstado = async (req, res) => {
     const id = parseAgendaId(req.params.id);
     if (!id) return res.status(400).send('Invalid activity ID.');
 
@@ -6701,92 +7481,208 @@ app.patch('/api/toggle-agenda/:id', apiWriteLimiter.middleware, requireAdmin, pr
         const nextEstado = requestedEstado !== null ? requestedEstado : (prevCompletada === 1 ? 'todo' : 'done');
         const nextCompletada = requestedCompletada !== null ? requestedCompletada : (nextEstado === 'done' ? 1 : 0);
 
+        const cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
+        const nowActionDate = resolveActionNowDate(body, cachedSettings?.timezone);
         const prevSince = serializeAgendaDateTime(prevRow.en_progreso_desde);
         const nextEnProgresoDesde = nextEstado === 'in_progress'
-            ? (prevEstado === 'in_progress' && prevSince ? prevSince : formatMySqlDateTime(new Date()))
+            ? (prevEstado === 'in_progress' && prevSince ? prevSince : formatMySqlDateTime(nowActionDate))
             : null;
 
         const isReactivating = isAgendaNonBlockingStatus(prevEstado, prevCompletada) &&
             !isAgendaNonBlockingStatus(nextEstado, nextCompletada);
 
-        if (isReactivating) {
-            const cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
-            const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
-            const itemFecha = prevRow.fecha instanceof Date
-                ? prevRow.fecha.toISOString().slice(0, 10)
-                : String(prevRow.fecha || '').trim().slice(0, 10);
-            const itemHora = String(prevRow.hora || '').trim().slice(0, 5);
+        const itemFecha = prevRow.fecha instanceof Date
+            ? prevRow.fecha.toISOString().slice(0, 10)
+            : String(prevRow.fecha || '').trim().slice(0, 10);
+        const itemHora = String(prevRow.hora || '').trim().slice(0, 5);
+        const finishClock = nextEstado === 'done'
+            ? resolveFinishClockForOverrun({
+                body,
+                itemFecha,
+                settings: cachedSettings,
+                prevEstado,
+                nowDate: nowActionDate
+            })
+            : { shouldApply: false };
 
-            const reactivateOutcome = await withMySqlTransaction(db, async (queryTx) => {
-                if (/^\d{4}-\d{2}-\d{2}$/.test(itemFecha) && HHMM_REGEX.test(itemHora)) {
-                    const windowRows = await queryAgendaWindowRows(queryTx, itemFecha, itemFecha);
-                    const conflictCheck = findAgendaTimeConflict({
-                        id,
-                        fecha: itemFecha,
-                        hora: itemHora,
-                        duracion_min: prevRow.duracion_min,
-                        estado: nextEstado,
-                        completada: nextCompletada
-                    }, windowRows);
-                    if (conflictCheck.conflict) {
-                        return { conflictItem: conflictCheck.conflictingItem };
-                    }
+        const toggleOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            if (nextEstado === 'in_progress') {
+                const activeSession = await findCurrentlyActiveSession(req.user.id, {
+                    queryFn: queryTx,
+                    excludeDomain: 'agenda',
+                    excludeId: id
+                });
+                if (activeSession) {
+                    return { activeSessionConflict: activeSession };
+                }
+            }
 
-                    const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
-                    const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
-                    const crossCheck = findWorkoutAndAgendaConflicts({
-                        fecha: itemFecha,
-                        startMin: hhmmToMinutes(itemHora),
-                        durationMin: prevRow.duracion_min,
-                        agendaItems: [],
-                        workoutItems: effectiveWorkouts,
-                        mealBreakItems: effectiveMealBreaks
-                    });
-                    if (crossCheck.workoutConflicts.length > 0) {
-                        return { conflictItem: crossCheck.workoutConflicts[0] };
-                    }
-                    if (crossCheck.mealBreakConflicts.length > 0) {
-                        return { conflictItem: crossCheck.mealBreakConflicts[0] };
-                    }
+            if (isReactivating && /^\d{4}-\d{2}-\d{2}$/.test(itemFecha) && HHMM_REGEX.test(itemHora)) {
+                const windowRows = await queryAgendaWindowRows(queryTx, itemFecha, itemFecha);
+                const conflictCheck = findAgendaTimeConflict({
+                    id,
+                    fecha: itemFecha,
+                    hora: itemHora,
+                    duracion_min: prevRow.duracion_min,
+                    estado: nextEstado,
+                    completada: nextCompletada
+                }, windowRows);
+                if (conflictCheck.conflict) {
+                    return { conflictItem: conflictCheck.conflictingItem };
                 }
 
-                await queryTx(
-                    'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
-                    [nextEstado, nextCompletada, nextEnProgresoDesde, id]
-                );
-                await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-                return { conflictItem: null };
-            });
-
-            if (reactivateOutcome.conflictItem) {
-                return res.status(409).json(buildAgendaConflictResponsePayload(reactivateOutcome.conflictItem, uiLang));
+                const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
+                const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
+                const crossCheck = findWorkoutAndAgendaConflicts({
+                    fecha: itemFecha,
+                    startMin: hhmmToMinutes(itemHora),
+                    durationMin: prevRow.duracion_min,
+                    agendaItems: [],
+                    workoutItems: effectiveWorkouts,
+                    mealBreakItems: effectiveMealBreaks
+                });
+                if (crossCheck.workoutConflicts.length > 0) {
+                    return { conflictItem: crossCheck.workoutConflicts[0] };
+                }
+                if (crossCheck.mealBreakConflicts.length > 0) {
+                    return { conflictItem: crossCheck.mealBreakConflicts[0] };
+                }
             }
-        } else {
-            await dbQueryAsync(
+
+            await queryTx(
                 'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
                 [nextEstado, nextCompletada, nextEnProgresoDesde, id]
             );
 
             if (nextEstado === 'done' || nextEstado === 'skipped') {
-                await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-            } else if (nextEstado === 'in_progress' && (prevEstado !== 'in_progress' || !prevSince)) {
-                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-            } else if (nextEstado === 'todo' && prevEstado !== 'todo') {
-                await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+            } else if (isReactivating || (nextEstado === 'in_progress' && (prevEstado !== 'in_progress' || !prevSince)) || (nextEstado === 'todo' && prevEstado !== 'todo')) {
+                await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
             }
+
+            let overrunResult = { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+            if (nextEstado === 'done' && finishClock.shouldApply) {
+                overrunResult = await applyOverrunRoundedShiftInTx(queryTx, {
+                    userId: req.user.id,
+                    settings: cachedSettings,
+                    finishedDomain: 'agenda',
+                    finishedItem: {
+                        id,
+                        fecha: itemFecha,
+                        hora: itemHora,
+                        duracion_min: prevRow.duracion_min,
+                        en_progreso_desde: prevSince
+                    },
+                    finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                    fechaStr: itemFecha
+                });
+            }
+
+            return { conflictItem: null, overrunResult };
+        });
+
+        if (toggleOutcome.activeSessionConflict) {
+            return res.status(409).json(buildActiveSessionConflictPayload(toggleOutcome.activeSessionConflict, uiLang));
+        }
+        if (toggleOutcome.conflictItem) {
+            return res.status(409).json(buildAgendaConflictResponsePayload(toggleOutcome.conflictItem, uiLang));
         }
 
+        const overrunRes = toggleOutcome.overrunResult || { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
         bumpSyncRevision('agenda');
+        for (const s of (overrunRes.affectedScopes || [])) {
+            if (s !== 'agenda') bumpSyncRevision(s);
+        }
         return res.json({
             message: 'Status updated.',
             id,
             completada: nextCompletada,
             estado: nextEstado,
-            en_progreso_desde: nextEnProgresoDesde
+            en_progreso_desde: nextEnProgresoDesde,
+            overrunShiftedCount: overrunRes.shiftedCount,
+            overrunShiftedItems: overrunRes.shiftedItems,
+            roundedFinishHora: overrunRes.roundedFinishHora,
+            finishHora: finishClock.finishHora || null
         });
     } catch (err) {
         console.error(err);
         return res.status(500).send('Error updating activity status.');
+    }
+};
+
+app.patch('/api/toggle-agenda/:id', apiWriteLimiter.middleware, requireAdmin, preventDuplicateSubmit({ dedupeWindowMs: 0 }), handleAgendaToggleOrEstado);
+app.patch('/api/agenda/:id/estado', apiWriteLimiter.middleware, requireAdmin, preventDuplicateSubmit({ dedupeWindowMs: 0 }), handleAgendaToggleOrEstado);
+
+app.post('/api/agenda/:id/extend', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const id = parseAgendaId(req.params.id);
+    if (!id) return res.status(400).send('Invalid activity ID.');
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const rows = await dbQueryAsync(
+            `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
+                    bloque, actividad, tipo, categoria, materia_id, materia_nombre,
+                    COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
+                    completada, recordatorio_min, duracion_min, en_progreso_desde, serie_id
+             FROM RegistrosAgenda
+             WHERE id = ?
+             LIMIT 1`,
+            [id]
+        );
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).send('Activity not found.');
+        }
+
+        const row = rows[0];
+        const curEstado = String(row.estado || (Number(row.completada) === 1 ? 'done' : 'todo')).toLowerCase();
+        if (curEstado !== 'in_progress') {
+            return res.status(400).send('Only an in-progress agenda activity can be extended.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha || '').slice(0, 10);
+        const startHora = String(row.hora || '00:00').slice(0, 5);
+        const curDur = Number(row.duracion_min) > 0 ? Number(row.duracion_min) : 30;
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
+        const ext = computeExtensionExtraMinutes({
+            body: req.body || {},
+            currentStartHhMm: startHora,
+            currentDurationMin: curDur,
+            itemFecha: fechaStr,
+            settings,
+            nowDate
+        });
+        if (ext.errorStatus) {
+            return res.status(ext.errorStatus).send(ext.errorMessage);
+        }
+
+        await dbQueryAsync('UPDATE RegistrosAgenda SET duracion_min = ? WHERE id = ?', [ext.nextDurationMin, id]);
+        await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+
+        const updatedItem = enrichAgendaRow({
+            ...row,
+            fecha: fechaStr,
+            hora: startHora,
+            duracion_min: ext.nextDurationMin
+        });
+
+        bumpSyncRevision('agenda');
+        return res.json({
+            ok: true,
+            extraMinutes: ext.extraMinutes,
+            duracion_min: updatedItem.duracion_min,
+            hora_fin: updatedItem.endHora,
+            endHora: updatedItem.endHora,
+            item: updatedItem,
+            message: tServer(uiLang, 'session.extended_ok', {
+                extraMinutes: ext.extraMinutes,
+                endHora: updatedItem.endHora
+            })
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error extending agenda activity.');
     }
 });
 
@@ -8011,6 +8907,7 @@ app.post('/api/workout/save-day', apiWriteLimiter.middleware, requireAdmin, requ
 const handleWorkoutStart = async (req, res) => {
     try {
         const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
         const resolved = await resolveWorkoutTargetForAction(dbQueryAsync, {
             rawIdParam: req.params.id || 'day',
             body: req.body || {},
@@ -8034,14 +8931,25 @@ const handleWorkoutStart = async (req, res) => {
             return res.status(400).send('Workout is already in progress.');
         }
 
-        const nowDate = new Date();
+        const activeSession = await findCurrentlyActiveSession(req.user.id, {
+            excludeDomain: 'workout',
+            excludeId: row.id || null
+        });
+        if (activeSession) {
+            return res.status(409).json(buildActiveSessionConflictPayload(activeSession, uiLang));
+        }
+
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const nowSql = formatMySqlDateTime(nowDate);
+        const localNow = getLocalNowParts(settings?.timezone, nowDate);
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const playTimeSql = `${localNow.hhmm}:00`;
         const nextData = {
             usuario_id: req.user.id,
-            fecha: row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10),
+            fecha: fechaStr,
             titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
-            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            hora_programada: playTimeSql,
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'en_progreso',
             hora_inicio_real: nowSql,
             hora_fin_real: null,
@@ -8058,10 +8966,11 @@ const handleWorkoutStart = async (req, res) => {
         } else {
             workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
         }
-        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, nextData.fecha, nextData.titulo, {
+        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo, {
             extraTemplateId: resolved.templateId,
             includeEnding: false
         });
+        await clearWorkoutEndingReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, resolved.templateId);
 
         const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
         const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowDate.getTime(), settings);
@@ -8102,7 +9011,7 @@ app.post('/api/workout/:id/pause', apiWriteLimiter.middleware, requireAdmin, asy
             ...row,
             fecha: row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10),
             hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'pausado',
             pausado_desde: nowSql
         };
@@ -8129,6 +9038,7 @@ app.post('/api/workout/:id/resume', apiWriteLimiter.middleware, requireAdmin, as
 
     try {
         const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
         const rows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
         if (!Array.isArray(rows) || rows.length === 0) {
             return res.status(404).send('Workout session not found.');
@@ -8138,7 +9048,15 @@ app.post('/api/workout/:id/resume', apiWriteLimiter.middleware, requireAdmin, as
             return res.status(400).send('Only a paused workout can be resumed.');
         }
 
-        const nowDate = new Date();
+        const activeSession = await findCurrentlyActiveSession(req.user.id, {
+            excludeDomain: 'workout',
+            excludeId: workoutId
+        });
+        if (activeSession) {
+            return res.status(409).json(buildActiveSessionConflictPayload(activeSession, uiLang));
+        }
+
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const nowMs = nowDate.getTime();
         const nowSql = formatMySqlDateTime(nowDate);
         const pausedFromMs = parseServerDateTimeMs(row.pausado_desde);
@@ -8151,7 +9069,7 @@ app.post('/api/workout/:id/resume', apiWriteLimiter.middleware, requireAdmin, as
             ...row,
             fecha: row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10),
             hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'en_progreso',
             en_progreso_desde: nowSql,
             pausado_desde: null,
@@ -8203,7 +9121,7 @@ app.post('/api/workout/:id/finish', apiWriteLimiter.middleware, requireAdmin, as
             return res.status(400).send('Provide duracion_real_min to finish a scheduled workout directly, or start it first.');
         }
 
-        const nowDate = new Date();
+        const nowDate = resolveActionNowDate(body, settings?.timezone);
         const nowMs = nowDate.getTime();
         const nowSql = formatMySqlDateTime(nowDate);
         let totalPausedSec = Math.max(0, Number(row.segundos_pausados) || 0);
@@ -8237,11 +9155,12 @@ app.post('/api/workout/:id/finish', apiWriteLimiter.middleware, requireAdmin, as
         }
 
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const nextHoraInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
         const nextData = {
             ...row,
             fecha: fechaStr,
-            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            hora_programada: nextHoraInfo.timeSql,
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'completado',
             hora_inicio_real: startStr || nowSql,
             hora_fin_real: nowSql,
@@ -8251,24 +9170,125 @@ app.post('/api/workout/:id/finish', apiWriteLimiter.middleware, requireAdmin, as
             duracion_real_min: duracionRealMin,
             notas: nextNotas
         };
-        await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
-        await dismissWorkoutReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, nextData.titulo, {
-            extraTemplateId: null,
-            includeEnding: true
+
+        const finishClock = resolveFinishClockForOverrun({
+            body,
+            itemFecha: fechaStr,
+            settings,
+            prevEstado,
+            nowDate
+        });
+
+        const overrunRes = await withMySqlTransaction(db, async (queryTx) => {
+            await updateWorkoutRowById(queryTx, workoutId, req.user.id, nextData);
+            await dismissWorkoutReminders(queryTx, req.user.id, workoutId, fechaStr, nextData.titulo, {
+                extraTemplateId: null,
+                includeEnding: true
+            });
+            if (finishClock.shouldApply) {
+                return await applyOverrunRoundedShiftInTx(queryTx, {
+                    userId: req.user.id,
+                    settings,
+                    finishedDomain: 'workout',
+                    finishedItem: {
+                        id: workoutId,
+                        fecha: fechaStr,
+                        hora: nextHoraInfo.hhmm,
+                        duracion_programada_min: nextData.duracion_programada_min,
+                        hora_inicio_real: nextData.hora_inicio_real
+                    },
+                    finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                    fechaStr
+                });
+            }
+            return { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
         });
 
         const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
         const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowMs, settings);
         bumpSyncRevision('workout');
+        for (const s of (overrunRes.affectedScopes || [])) {
+            if (s !== 'workout') bumpSyncRevision(s);
+        }
         return res.json({
             ok: true,
             item,
             elapsedSeconds: item.elapsedSeconds,
-            remainingSeconds: 0
+            remainingSeconds: 0,
+            overrunShiftedCount: overrunRes.shiftedCount,
+            overrunShiftedItems: overrunRes.shiftedItems,
+            roundedFinishHora: overrunRes.roundedFinishHora,
+            finishHora: finishClock.finishHora || null
         });
     } catch (err) {
         console.error(err);
         return res.status(500).send('Error finishing workout session.');
+    }
+});
+
+app.post('/api/workout/:id/extend', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const workoutId = parseAgendaId(req.params.id);
+    if (!workoutId) return res.status(400).send('Invalid workout ID.');
+
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const rows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(404).send('Workout session not found.');
+        }
+        const row = rows[0];
+        const curEstado = String(row.estado || '').toLowerCase();
+        if (curEstado !== 'en_progreso' && curEstado !== 'pausado') {
+            return res.status(400).send('Only an in-progress or paused workout can be extended.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const startInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
+        const curDur = normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
+        const ext = computeExtensionExtraMinutes({
+            body: req.body || {},
+            currentStartHhMm: startInfo.hhmm,
+            currentDurationMin: curDur,
+            itemFecha: fechaStr,
+            settings,
+            nowDate
+        });
+        if (ext.errorStatus) {
+            return res.status(ext.errorStatus).send(ext.errorMessage);
+        }
+
+        const nextData = {
+            ...row,
+            fecha: fechaStr,
+            hora_programada: startInfo.timeSql,
+            duracion_programada_min: ext.nextDurationMin
+        };
+        await updateWorkoutRowById(dbQueryAsync, workoutId, req.user.id, nextData);
+        await clearWorkoutEndingReminders(dbQueryAsync, req.user.id, workoutId, fechaStr, null);
+
+        const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, req.user.id]);
+        const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowDate.getTime(), settings);
+        bumpSyncRevision('workout');
+        return res.json({
+            ok: true,
+            extraMinutes: ext.extraMinutes,
+            duracion_min: item.duracion_programada_min,
+            duracion_programada_min: item.duracion_programada_min,
+            hora_fin: item.endHora,
+            endHora: item.endHora,
+            elapsedSeconds: item.elapsedSeconds,
+            remainingSeconds: item.remainingSeconds,
+            item,
+            message: tServer(uiLang, 'session.extended_ok', {
+                extraMinutes: ext.extraMinutes,
+                endHora: item.endHora
+            })
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error extending workout session.');
     }
 });
 
@@ -8297,7 +9317,7 @@ const handleWorkoutSkip = async (req, res) => {
             fecha: fechaStr,
             titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
             hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'omitido',
             hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
             hora_fin_real: null,
@@ -9276,6 +10296,7 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
 const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
     try {
         const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
         const resolved = await resolveMealBreakTargetForAction(dbQueryAsync, {
             rawIdParam: req.params.id || 'day',
             body: req.body || {},
@@ -9288,8 +10309,9 @@ const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
 
         const row = resolved.row;
         const prevEstado = String(row.estado || 'programado').toLowerCase();
-        const nowDate = new Date();
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const nowSql = formatMySqlDateTime(nowDate);
+        const localNow = getLocalNowParts(settings?.timezone, nowDate);
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
 
         if (targetMode === 'start') {
@@ -9299,13 +10321,26 @@ const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
             if (prevEstado === 'en_progreso') {
                 return res.status(400).send('Meal/break is already in progress.');
             }
+            const activeSession = await findCurrentlyActiveSession(req.user.id, {
+                excludeDomain: 'meals',
+                excludeId: row.id || null
+            });
+            if (activeSession) {
+                return res.status(409).json(buildActiveSessionConflictPayload(activeSession, uiLang));
+            }
         }
 
         const nextEstado = targetMode === 'start' ? 'en_progreso' : 'completado';
-        const horaInicioReal = row.hora_inicio_real
-            ? (serializeAgendaDateTime(row.hora_inicio_real) || nowSql)
-            : nowSql;
+        const horaInicioReal = targetMode === 'start'
+            ? nowSql
+            : (row.hora_inicio_real ? (serializeAgendaDateTime(row.hora_inicio_real) || nowSql) : nowSql);
         const horaFinReal = targetMode === 'complete' ? nowSql : null;
+        const scheduledHoraInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
+        const effectiveHoraSql = targetMode === 'start'
+            ? `${localNow.hhmm}:00`
+            : scheduledHoraInfo.timeSql;
+        const effectiveHoraHhMm = effectiveHoraSql.slice(0, 5);
+        const effectiveDurMin = normalizeMealBreakDurationMin(row.duracion_min, row.tipo, null, 480);
 
         const nextData = {
             usuario_id: req.user.id,
@@ -9313,28 +10348,68 @@ const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
             tipo: row.tipo,
             slot_clave: row.slot_clave || resolved.slotClave || null,
             titulo: String(row.titulo || 'Comida').slice(0, 120),
-            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '12:00:00',
-            duracion_min: normalizeMealBreakDurationMin(row.duracion_min, row.tipo),
+            hora_programada: effectiveHoraSql,
+            duracion_min: effectiveDurMin,
             estado: nextEstado,
             hora_inicio_real: horaInicioReal,
             hora_fin_real: horaFinReal,
             notas: row.notas ?? null
         };
 
+        const finishClock = targetMode === 'complete'
+            ? resolveFinishClockForOverrun({
+                body: req.body || {},
+                itemFecha: fechaStr,
+                settings,
+                prevEstado,
+                nowDate
+            })
+            : { shouldApply: false };
+
         let mealId = row.id ? Number(row.id) : null;
-        if (mealId) {
-            await updateMealBreakRowById(dbQueryAsync, mealId, req.user.id, nextData);
-        } else {
-            mealId = await insertMealBreakRow(dbQueryAsync, nextData);
-        }
-        await dismissMealBreakReminders(dbQueryAsync, req.user.id, mealId, fechaStr, nextData.titulo, {
-            extraSlotKey: nextData.slot_clave
+        const overrunRes = await withMySqlTransaction(db, async (queryTx) => {
+            if (mealId) {
+                await updateMealBreakRowById(queryTx, mealId, req.user.id, nextData);
+            } else {
+                mealId = await insertMealBreakRow(queryTx, nextData);
+            }
+            await dismissMealBreakReminders(queryTx, req.user.id, mealId, fechaStr, nextData.titulo, {
+                extraSlotKey: nextData.slot_clave
+            });
+            if (finishClock.shouldApply) {
+                return await applyOverrunRoundedShiftInTx(queryTx, {
+                    userId: req.user.id,
+                    settings,
+                    finishedDomain: 'meals',
+                    finishedItem: {
+                        id: mealId,
+                        slot_clave: nextData.slot_clave,
+                        fecha: fechaStr,
+                        hora: effectiveHoraHhMm,
+                        duracion_min: effectiveDurMin,
+                        hora_inicio_real: horaInicioReal
+                    },
+                    finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                    fechaStr
+                });
+            }
+            return { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
         });
 
         const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, req.user.id]);
         const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
         bumpSyncRevision('meals');
-        return res.json({ ok: true, item });
+        for (const s of (overrunRes.affectedScopes || [])) {
+            if (s !== 'meals') bumpSyncRevision(s);
+        }
+        return res.json({
+            ok: true,
+            item,
+            overrunShiftedCount: overrunRes.shiftedCount,
+            overrunShiftedItems: overrunRes.shiftedItems,
+            roundedFinishHora: overrunRes.roundedFinishHora,
+            finishHora: finishClock.finishHora || null
+        });
     } catch (err) {
         console.error(err);
         return res.status(500).send(`Error updating meal/break (${targetMode}).`);
@@ -9345,6 +10420,92 @@ app.post('/api/meals-breaks/start', apiWriteLimiter.middleware, requireAdmin, ha
 app.post('/api/meals-breaks/:id/start', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('start'));
 app.post('/api/meals-breaks/complete', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('complete'));
 app.post('/api/meals-breaks/:id/complete', apiWriteLimiter.middleware, requireAdmin, handleMealBreakStartOrComplete('complete'));
+
+app.post('/api/meals-breaks/:id/extend', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const resolved = await resolveMealBreakTargetForAction(dbQueryAsync, {
+            rawIdParam: req.params.id,
+            body: req.body || {},
+            userId: req.user.id,
+            settings
+        });
+        if (resolved.errorStatus) {
+            return res.status(resolved.errorStatus).send(resolved.errorMessage);
+        }
+
+        const row = resolved.row;
+        const curEstado = String(row.estado || 'programado').toLowerCase();
+        if (curEstado !== 'en_progreso') {
+            return res.status(400).send('Only an in-progress meal, break or nap can be extended.');
+        }
+
+        const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
+        const startInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
+        const curDur = normalizeMealBreakDurationMin(row.duracion_min, row.tipo, null, 480);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
+        const ext = computeExtensionExtraMinutes({
+            body: req.body || {},
+            currentStartHhMm: startInfo.hhmm,
+            currentDurationMin: curDur,
+            itemFecha: fechaStr,
+            settings,
+            nowDate
+        });
+        if (ext.errorStatus) {
+            return res.status(ext.errorStatus).send(ext.errorMessage);
+        }
+
+        const mealId = Number(row.id);
+        const nextData = {
+            usuario_id: req.user.id,
+            fecha: fechaStr,
+            tipo: row.tipo,
+            slot_clave: row.slot_clave || resolved.slotClave || null,
+            titulo: String(row.titulo || 'Comida').slice(0, 120),
+            hora_programada: startInfo.timeSql,
+            duracion_min: ext.nextDurationMin,
+            estado: 'en_progreso',
+            hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : formatMySqlDateTime(nowDate),
+            hora_fin_real: null,
+            notas: row.notas ?? null
+        };
+        await updateMealBreakRowById(dbQueryAsync, mealId, req.user.id, nextData);
+
+        const tokens = [String(mealId)];
+        if (nextData.slot_clave) {
+            tokens.push(String(nextData.slot_clave).replace(/[^a-zA-Z0-9_-]/g, '-'));
+        }
+        for (const tok of Array.from(new Set(tokens))) {
+            for (const pattern of [`meal-end:${tok}:${fechaStr}:%`, `meal-ending:${tok}:${fechaStr}:%`]) {
+                await dbQueryAsync(
+                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                    [req.user.id, pattern]
+                );
+            }
+        }
+
+        const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, req.user.id]);
+        const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
+        bumpSyncRevision('meals');
+        return res.json({
+            ok: true,
+            extraMinutes: ext.extraMinutes,
+            duracion_min: item.duracion_min,
+            hora_fin: item.hora_fin,
+            endHora: item.endHora,
+            item,
+            message: tServer(uiLang, 'session.extended_ok', {
+                extraMinutes: ext.extraMinutes,
+                endHora: item.endHora
+            })
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error extending meal/break.');
+    }
+});
 
 app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
     const body = req.body || {};
@@ -9438,7 +10599,9 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
 
         let duracionMin = normalizeMealBreakDurationMin(
             body.duracion_min !== undefined ? body.duracion_min : (body.duracionMin !== undefined ? body.duracionMin : row.duracion_min),
-            row.tipo
+            row.tipo,
+            null,
+            prevEstado === 'en_progreso' ? 480 : null
         );
         if (!hasOffset && rawHoraFin !== undefined && rawHoraFin !== null && String(rawHoraFin).trim() !== '') {
             const uiLang = resolveRequestUiLang({ settings, req });
@@ -12537,7 +13700,7 @@ function evaluateWorkoutReminders({
 
         const titulo = String(session.titulo || 'Entrenamiento').trim() || 'Entrenamiento';
         const hora = String(session.hora || session.hora_programada || '18:00').trim().slice(0, 5);
-        const duracion = normalizeWorkoutDurationMin(session.duracion_programada_min ?? session.duracionMin, defaultDur);
+        const duracion = normalizeWorkoutDurationMin(session.duracion_programada_min ?? session.duracionMin, defaultDur, 480);
 
         if (estado === 'programado') {
             if (sFecha !== dateStr || !/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
@@ -12675,7 +13838,7 @@ function evaluateMealBreakReminders({
                 : (String(item.id || '').startsWith('brk:') ? String(item.id) : `brk:${sFecha}:${slotClean}`));
 
         const titulo = String(item.titulo || (item.tipo === 'meal' ? 'Comida' : (item.tipo === 'nap' ? 'Siesta' : 'Break'))).trim();
-        const duracion = normalizeMealBreakDurationMin(item.duracion_min, item.tipo);
+        const duracion = normalizeMealBreakDurationMin(item.duracion_min, item.tipo, null, 480);
         const ackKey = `meals:${idOrSlot}:${sFecha}`;
 
         let activeStartMs = schedStartMs;
@@ -16320,16 +17483,28 @@ async function executeWorkoutReminderAction({
         if (prevEstado === 'completado') {
             return { status: 400, payload: { error: 'Completed workout cannot be started.', message: 'Completed workout cannot be started.' } };
         }
+        const activeSession = await findCurrentlyActiveSession(userId, {
+            excludeDomain: 'workout',
+            excludeId: row.id || null
+        });
+        if (activeSession) {
+            return { status: 409, payload: buildActiveSessionConflictPayload(activeSession, uiLang) };
+        }
         const nowDate = new Date();
         const nowSql = formatMySqlDateTime(nowDate);
+        const localNow = getLocalNowParts(settings?.timezone, nowDate);
         let workoutId = row.id ? Number(row.id) : null;
         if (prevEstado !== 'en_progreso') {
+            const schedHoraInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
+            const effectiveStartSql = prevEstado === 'pausado'
+                ? schedHoraInfo.timeSql
+                : `${localNow.hhmm}:00`;
             const nextData = {
                 usuario_id: userId,
                 fecha: fechaStr,
                 titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
-                hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-                duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+                hora_programada: effectiveStartSql,
+                duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
                 estado: 'en_progreso',
                 hora_inicio_real: prevEstado === 'pausado' && row.hora_inicio_real
                     ? serializeAgendaDateTime(row.hora_inicio_real)
@@ -16350,6 +17525,7 @@ async function executeWorkoutReminderAction({
                 extraTemplateId: tplId,
                 includeEnding: false
             });
+            await clearWorkoutEndingReminders(dbQueryAsync, userId, workoutId, fechaStr, tplId);
             bumpSyncRevision('workout');
         }
         const updatedRows = workoutId ? await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, userId]) : [];
@@ -16387,15 +17563,16 @@ async function executeWorkoutReminderAction({
         const wallSec = Number.isFinite(startMs) ? Math.max(0, Math.floor((nowMs - startMs) / 1000)) : 0;
         const activeSec = Math.max(0, wallSec - totalPausedSec);
         const duracionRealMin = prevEstado === 'programado'
-            ? normalizeWorkoutDurationMin(row.duracion_programada_min, 60)
+            ? normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480)
             : Math.max(0, Math.round(activeSec / 60));
 
+        const horaInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
         const nextData = {
             usuario_id: userId,
             fecha: fechaStr,
             titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
-            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            hora_programada: horaInfo.timeSql,
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'completado',
             hora_inicio_real: startStr || nowSql,
             hora_fin_real: nowSql,
@@ -16405,17 +17582,46 @@ async function executeWorkoutReminderAction({
             duracion_real_min: duracionRealMin,
             notas: row.notas ?? null
         };
+        const finishClock = resolveFinishClockForOverrun({
+            body: {},
+            itemFecha: fechaStr,
+            settings,
+            prevEstado,
+            nowDate
+        });
         let workoutId = row.id ? Number(row.id) : null;
-        if (workoutId) {
-            await updateWorkoutRowById(dbQueryAsync, workoutId, userId, nextData);
-        } else {
-            workoutId = await insertWorkoutRow(dbQueryAsync, nextData);
-        }
-        await dismissWorkoutReminders(dbQueryAsync, userId, workoutId, fechaStr, nextData.titulo, {
-            extraTemplateId: tplId,
-            includeEnding: true
+        const overrunRes = await withMySqlTransaction(db, async (queryTx) => {
+            if (workoutId) {
+                await updateWorkoutRowById(queryTx, workoutId, userId, nextData);
+            } else {
+                workoutId = await insertWorkoutRow(queryTx, nextData);
+            }
+            await dismissWorkoutReminders(queryTx, userId, workoutId, fechaStr, nextData.titulo, {
+                extraTemplateId: tplId,
+                includeEnding: true
+            });
+            if (finishClock.shouldApply) {
+                return await applyOverrunRoundedShiftInTx(queryTx, {
+                    userId,
+                    settings,
+                    finishedDomain: 'workout',
+                    finishedItem: {
+                        id: workoutId,
+                        fecha: fechaStr,
+                        hora: horaInfo.hhmm,
+                        duracion_programada_min: nextData.duracion_programada_min,
+                        hora_inicio_real: nextData.hora_inicio_real
+                    },
+                    finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                    fechaStr
+                });
+            }
+            return { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
         });
         bumpSyncRevision('workout');
+        for (const s of (overrunRes.affectedScopes || [])) {
+            if (s !== 'workout') bumpSyncRevision(s);
+        }
         const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, userId]);
         const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, nowMs, settings);
         return {
@@ -16427,6 +17633,10 @@ async function executeWorkoutReminderAction({
                 item,
                 elapsedSeconds: item.elapsedSeconds,
                 remainingSeconds: 0,
+                overrunShiftedCount: overrunRes.shiftedCount,
+                overrunShiftedItems: overrunRes.shiftedItems,
+                roundedFinishHora: overrunRes.roundedFinishHora,
+                finishHora: finishClock.finishHora || null,
                 message: tServer(uiLang, 'reminder.workout_finished')
             }
         };
@@ -16441,7 +17651,7 @@ async function executeWorkoutReminderAction({
             fecha: fechaStr,
             titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
             hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '18:00:00',
-            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60),
+            duracion_programada_min: normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480),
             estado: 'omitido',
             hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
             hora_fin_real: null,
@@ -16633,28 +17843,62 @@ async function executeMealBreakReminderAction({
     const slotKey = row.slot_clave || resolved.slotClave || null;
 
     if (action === 'complete_meal' || action === 'complete') {
-        const nowSql = formatMySqlDateTime(new Date());
+        const nowDate = new Date();
+        const nowSql = formatMySqlDateTime(nowDate);
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+        const horaInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
+        const effectiveDur = normalizeMealBreakDurationMin(row.duracion_min, row.tipo, null, 480);
         const nextData = {
             usuario_id: userId,
             fecha: fechaStr,
             tipo: row.tipo,
             slot_clave: slotKey,
             titulo: String(row.titulo || 'Comida').slice(0, 120),
-            hora_programada: normalizeWorkoutTimeInput(row.hora_programada)?.timeSql || '12:00:00',
-            duracion_min: normalizeMealBreakDurationMin(row.duracion_min, row.tipo),
+            hora_programada: horaInfo.timeSql,
+            duracion_min: effectiveDur,
             estado: 'completado',
             hora_inicio_real: row.hora_inicio_real ? (serializeAgendaDateTime(row.hora_inicio_real) || nowSql) : nowSql,
             hora_fin_real: nowSql,
             notas: row.notas ?? null
         };
+        const finishClock = resolveFinishClockForOverrun({
+            body: {},
+            itemFecha: fechaStr,
+            settings,
+            prevEstado,
+            nowDate
+        });
         let mealId = row.id ? Number(row.id) : null;
-        if (mealId) {
-            await updateMealBreakRowById(dbQueryAsync, mealId, userId, nextData);
-        } else {
-            mealId = await insertMealBreakRow(dbQueryAsync, nextData);
-        }
-        await dismissMealBreakReminders(dbQueryAsync, userId, mealId, fechaStr, nextData.titulo, { extraSlotKey: slotKey });
+        const overrunRes = await withMySqlTransaction(db, async (queryTx) => {
+            if (mealId) {
+                await updateMealBreakRowById(queryTx, mealId, userId, nextData);
+            } else {
+                mealId = await insertMealBreakRow(queryTx, nextData);
+            }
+            await dismissMealBreakReminders(queryTx, userId, mealId, fechaStr, nextData.titulo, { extraSlotKey: slotKey });
+            if (finishClock.shouldApply) {
+                return await applyOverrunRoundedShiftInTx(queryTx, {
+                    userId,
+                    settings,
+                    finishedDomain: 'meals',
+                    finishedItem: {
+                        id: mealId,
+                        slot_clave: slotKey,
+                        fecha: fechaStr,
+                        hora: horaInfo.hhmm,
+                        duracion_min: effectiveDur,
+                        hora_inicio_real: nextData.hora_inicio_real
+                    },
+                    finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                    fechaStr
+                });
+            }
+            return { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+        });
         bumpSyncRevision('meals');
+        for (const s of (overrunRes.affectedScopes || [])) {
+            if (s !== 'meals') bumpSyncRevision(s);
+        }
         const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, userId]);
         const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
         return {
@@ -16664,6 +17908,10 @@ async function executeMealBreakReminderAction({
                 key,
                 action: 'complete_meal',
                 item,
+                overrunShiftedCount: overrunRes.shiftedCount,
+                overrunShiftedItems: overrunRes.shiftedItems,
+                roundedFinishHora: overrunRes.roundedFinishHora,
+                finishHora: finishClock.finishHora || null,
                 message: tServer(uiLang, 'reminder.meal_completed')
             }
         };
@@ -17035,8 +18283,54 @@ const handleReminderExternalAction = async (req, res) => {
         }
 
         if ((action === 'complete_agenda' || action === 'complete') && refId) {
-            await dbQueryAsync("UPDATE RegistrosAgenda SET estado = 'done', completada = 1, en_progreso_desde = NULL WHERE id = ?", [refId]);
-            await dbQueryAsync("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [refId]);
+            const nowDate = new Date();
+            const prevAgendaRows = await dbQueryAsync(
+                `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
+                        duracion_min, completada,
+                        COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
+                        en_progreso_desde
+                 FROM RegistrosAgenda WHERE id = ? LIMIT 1`,
+                [refId]
+            );
+            const prevAgendaRow = Array.isArray(prevAgendaRows) && prevAgendaRows[0] ? prevAgendaRows[0] : null;
+            const prevEstado = prevAgendaRow ? String(prevAgendaRow.estado || 'todo').toLowerCase() : 'todo';
+            const itemFecha = prevAgendaRow
+                ? (prevAgendaRow.fecha instanceof Date ? prevAgendaRow.fecha.toISOString().slice(0, 10) : String(prevAgendaRow.fecha || '').slice(0, 10))
+                : '';
+            const finishClock = resolveFinishClockForOverrun({
+                body: {},
+                itemFecha,
+                settings,
+                prevEstado,
+                nowDate
+            });
+
+            const overrunRes = await withMySqlTransaction(db, async (queryTx) => {
+                await queryTx("UPDATE RegistrosAgenda SET estado = 'done', completada = 1, en_progreso_desde = NULL WHERE id = ?", [refId]);
+                await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [refId]);
+                if (prevAgendaRow && finishClock.shouldApply) {
+                    return await applyOverrunRoundedShiftInTx(queryTx, {
+                        userId: effectiveUserId,
+                        settings,
+                        finishedDomain: 'agenda',
+                        finishedItem: {
+                            id: refId,
+                            fecha: itemFecha,
+                            hora: String(prevAgendaRow.hora || '').slice(0, 5),
+                            duracion_min: prevAgendaRow.duracion_min,
+                            en_progreso_desde: prevAgendaRow.en_progreso_desde
+                        },
+                        finishMinutesOfDay: finishClock.finishMinutesOfDay,
+                        fechaStr: itemFecha
+                    });
+                }
+                return { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+            });
+
+            bumpSyncRevision('agenda');
+            for (const s of (overrunRes.affectedScopes || [])) {
+                if (s !== 'agenda') bumpSyncRevision(s);
+            }
             await applyReminderSnoozeOrDismiss({
                 userId: effectiveUserId,
                 key,
@@ -17046,7 +18340,17 @@ const handleReminderExternalAction = async (req, res) => {
                 title,
                 message
             });
-            return res.json({ ok: true, action: 'complete_agenda', key, refId, message: tServer(uiLang, 'reminder.complete_agenda') });
+            return res.json({
+                ok: true,
+                action: 'complete_agenda',
+                key,
+                refId,
+                overrunShiftedCount: overrunRes.shiftedCount,
+                overrunShiftedItems: overrunRes.shiftedItems,
+                roundedFinishHora: overrunRes.roundedFinishHora,
+                finishHora: finishClock.finishHora || null,
+                message: tServer(uiLang, 'reminder.complete_agenda')
+            });
         }
 
         if (action === 'ack') {
@@ -21775,6 +23079,9 @@ module.exports = {
     findScheduleCrossConflicts,
     resolveAgendaCascadePeriod,
     computeSameDayCascadePostpone,
+    findCurrentlyActiveSession,
+    roundUpMinutesToNext5,
+    computeOverrunRoundedShiftPlan,
     zonedDateTimeToUtcMs,
     getLocalNowParts,
     evaluateWorkoutReminders,

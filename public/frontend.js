@@ -12670,6 +12670,348 @@ function getVisibleAgendaDays() {
 
 let agendaRecentlyMovedFlash = { id: null, until: 0 };
 
+const activeSessionState = {
+    current: null,
+    bannerDismissedKey: ''
+};
+
+function getDetectedActiveSessionClient() {
+    const agendaList = Array.isArray(agendaState.items) ? agendaState.items : [];
+    for (const a of agendaList) {
+        if (!a || Number(a.completada) === 1) continue;
+        if (getAgendaItemStatus(a) === 'in_progress') {
+            const parts = typeof splitAgendaActividadClient === 'function'
+                ? splitAgendaActividadClient(a.actividad, a.titulo, a.descripcion)
+                : { titulo: a.titulo || a.actividad || 'Actividad' };
+            return {
+                domain: 'agenda',
+                id: a.id,
+                titulo: parts.titulo || a.actividad || 'Actividad',
+                fecha: a.fecha,
+                hora: String(a.hora || '').slice(0, 5),
+                duracion_min: Number(a.duracion_min) || null
+            };
+        }
+    }
+
+    const wkSessions = (Array.isArray(workoutState?.todaySessions) && workoutState.todaySessions.length > 0)
+        ? workoutState.todaySessions
+        : (Array.isArray(agendaState.workoutItems) ? agendaState.workoutItems : []);
+    for (const w of wkSessions) {
+        if (!w) continue;
+        const st = String(w.estado || '').toLowerCase();
+        if (st === 'en_progreso' || st === 'pausado') {
+            return {
+                domain: 'workout',
+                id: w.id,
+                titulo: w.titulo || 'Entrenamiento',
+                fecha: w.fecha,
+                hora: String(w.hora || w.hora_programada || '').slice(0, 5),
+                duracion_min: Number(w.duracion_programada_min) || 60
+            };
+        }
+    }
+
+    const mbList = [
+        ...(Array.isArray(mealsState?.carryOverItems) ? mealsState.carryOverItems : []),
+        ...(Array.isArray(mealsState?.todayItems) ? mealsState.todayItems : []),
+        ...(Array.isArray(agendaState.carryOverMealBreaks) ? agendaState.carryOverMealBreaks : []),
+        ...(Array.isArray(agendaState.mealBreakItems) ? agendaState.mealBreakItems : [])
+    ];
+    for (const m of mbList) {
+        if (!m) continue;
+        if (String(m.estado || '').toLowerCase() === 'en_progreso') {
+            return {
+                domain: 'meals',
+                id: m.id,
+                titulo: m.titulo || 'Comida / Break',
+                fecha: m.fechaOriginal || m.fecha,
+                hora: String(m.hora || m.hora_programada || '').slice(0, 5),
+                duracion_min: Number(m.duracion_min) || 30
+            };
+        }
+    }
+
+    return null;
+}
+
+function hideActiveSessionConflictBanner() {
+    const banner = document.getElementById('globalActiveSessionBanner');
+    if (!banner) return;
+    banner.hidden = true;
+    banner.replaceChildren();
+}
+
+function syncDetectedActiveSession() {
+    activeSessionState.current = getDetectedActiveSessionClient();
+    if (!activeSessionState.current) {
+        hideActiveSessionConflictBanner();
+    }
+    return activeSessionState.current;
+}
+
+function showActiveSessionConflictBanner(activeSession, customMessage = '') {
+    if (activeSession && typeof activeSession === 'object') {
+        activeSessionState.current = activeSession;
+    }
+    const banner = document.getElementById('globalActiveSessionBanner');
+    const titleSafe = String(activeSession?.titulo || tUi('active activity', 'actividad activa')).trim();
+    const msg = customMessage
+        ? String(customMessage)
+        : tUi(
+            `You already have "${titleSafe}" in progress. Finish it before starting another activity.`,
+            `Ya tienes "${titleSafe}" en progreso. Termínala antes de iniciar otra actividad.`
+        );
+
+    if (!banner) {
+        showToast('err', msg);
+        return msg;
+    }
+
+    const msgWrap = document.createElement('div');
+    msgWrap.className = 'active-session-conflict-msg';
+    const iconSpan = document.createElement('span');
+    iconSpan.textContent = '🔒';
+    const textSpan = document.createElement('span');
+    protectUserNode(textSpan);
+    textSpan.textContent = msg;
+    msgWrap.append(iconSpan, textSpan);
+
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'active-session-conflict-actions';
+
+    const targetDomain = String(activeSession?.domain || 'agenda').toLowerCase();
+    const targetView = targetDomain === 'workout'
+        ? 'workout'
+        : (targetDomain === 'meals' ? 'meals' : 'agenda');
+
+    const goBtn = document.createElement('button');
+    goBtn.type = 'button';
+    goBtn.className = 'btn-submit btn-small';
+    goBtn.textContent = tUi('Go to active session →', 'Ir a terminarla →');
+    goBtn.addEventListener('click', () => {
+        if (typeof showView === 'function') {
+            showView(targetView, true);
+        }
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn-secondary btn-small';
+    closeBtn.setAttribute('aria-label', tUi('Dismiss', 'Ocultar'));
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', () => hideActiveSessionConflictBanner());
+
+    actionsWrap.append(goBtn, closeBtn);
+    banner.replaceChildren(msgWrap, actionsWrap);
+    banner.hidden = false;
+    return msg;
+}
+
+function handleActiveSessionConflictError(err) {
+    if (!err || err.status !== 409 || err.payload?.code !== 'ACTIVE_SESSION_CONFLICT') {
+        return false;
+    }
+    const rawMsg = err.payload?.error || err.payload?.message || err.message || '';
+    const msg = rawMsg ? tServer(rawMsg) : '';
+    const shown = showActiveSessionConflictBanner(err.payload?.activeSession || null, msg);
+    showToast('err', shown);
+    return true;
+}
+
+function notifyOverrunDominoIfAny(resData) {
+    const shiftedCount = Number(resData?.overrunShiftedCount) || 0;
+    if (shiftedCount <= 0) return false;
+    const finishHora = resData.finishHora || resData.roundedFinishHora || '';
+    const firstNewHora = resData.overrunShiftedItems?.[0]?.newHora || resData.roundedFinishHora || '';
+    const finishPartEn = finishHora ? ` at ${finishHora}` : '';
+    const finishPartEs = finishHora ? ` a las ${finishHora}` : '';
+    showToast('ok', tUi(
+        `Finished${finishPartEn} · ${shiftedCount} ${shiftedCount === 1 ? 'item' : 'items'} shifted to ${firstNewHora}.`,
+        `Finalizado${finishPartEs} · ${shiftedCount} ${shiftedCount === 1 ? 'elemento recorrido' : 'elementos recorridos'} a las ${firstNewHora}.`
+    ));
+    if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+    if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
+    if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+    if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+        cargarInicioResumen();
+    }
+    return true;
+}
+
+function computeDefaultExtendTargetTimeClient(currentStartHhMm, currentDurationMin, currentEndHhMm = '') {
+    const startMin = typeof hhmmToMinutes === 'function'
+        ? hhmmToMinutes(String(currentStartHhMm || '12:00').slice(0, 5))
+        : 720;
+    const durMin = Math.max(5, Number(currentDurationMin) || 30);
+    const curEndMin = currentEndHhMm && /^\d{2}:\d{2}/.test(currentEndHhMm)
+        ? (typeof hhmmToMinutes === 'function' ? hhmmToMinutes(currentEndHhMm.slice(0, 5)) : startMin + durMin)
+        : (startMin + durMin);
+    const nextMin = ((curEndMin + 15) % 1440 + 1440) % 1440;
+    const hh = String(Math.floor(nextMin / 60)).padStart(2, '0');
+    const mm = String(nextMin % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+}
+
+async function submitLiveBlockExtension({ domain, itemId, extraMinutes = null, targetEndTime = '', btnEl = null }) {
+    if (!itemId) return null;
+    const cleanDomain = String(domain || 'meals').toLowerCase();
+    const url = cleanDomain === 'workout'
+        ? `/api/workout/${encodeURIComponent(itemId)}/extend`
+        : (cleanDomain === 'agenda'
+            ? `/api/agenda/${encodeURIComponent(itemId)}/extend`
+            : `/api/meals-breaks/${encodeURIComponent(itemId)}/extend`);
+    const bodyPayload = targetEndTime
+        ? { targetEndTime }
+        : { extraMinutes: Number(extraMinutes) || 5 };
+
+    const runExtend = async () => {
+        try {
+            const resData = await submitMutationRequest({
+                url,
+                method: 'POST',
+                scopeKey: `extend-${cleanDomain}:${itemId}`,
+                signature: `${itemId}:${JSON.stringify(bodyPayload)}:${Date.now()}`,
+                buildBody: () => bodyPayload,
+                parseJson: true
+            });
+            if (cleanDomain === 'workout' && typeof cargarWorkoutVista === 'function') {
+                await cargarWorkoutVista({ silent: true });
+            } else if (cleanDomain === 'meals' && typeof cargarMealsVista === 'function') {
+                await cargarMealsVista({ silent: true });
+            }
+            if (typeof cargarAgendaSemana === 'function') {
+                cargarAgendaSemana({ preserveScroll: true });
+            }
+            if (typeof cargarRecordatoriosActivos === 'function') {
+                cargarRecordatoriosActivos();
+            }
+            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                cargarInicioResumen();
+            }
+            const added = Number(resData?.extraMinutes || extraMinutes || 0);
+            const endHh = resData?.endHora || resData?.hora_fin || '';
+            showToast('ok', tUi(
+                `Extended +${added} min${endHh ? ` · Ends at ${endHh}` : ''}`,
+                `Extendido +${added} min${endHh ? ` · Termina a las ${endHh}` : ''}`
+            ));
+            return resData;
+        } catch (err) {
+            showToast('err', tServer(err?.message || 'Could not extend block.'));
+            return null;
+        }
+    };
+
+    return btnEl && typeof runWithButtonLock === 'function'
+        ? await runWithButtonLock(btnEl, runExtend)
+        : await runExtend();
+}
+
+function createLiveExtendControls({
+    domain,
+    itemId,
+    currentStartHhMm = '12:00',
+    currentDurationMin = 30,
+    currentEndHhMm = '',
+    compact = false
+} = {}) {
+    const wrap = document.createElement('div');
+    wrap.className = `live-extend-strip${compact ? ' is-compact' : ''}`;
+    wrap.setAttribute('data-no-drag', '1');
+    wrap.addEventListener('click', (ev) => ev.stopPropagation());
+    wrap.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+
+    const quickRow = document.createElement('div');
+    quickRow.className = 'live-extend-quick-row';
+
+    const icon = document.createElement('span');
+    icon.className = 'live-extend-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = '⏱️';
+    quickRow.appendChild(icon);
+
+    [5, 10].forEach((mins) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-secondary btn-small live-extend-btn';
+        btn.textContent = `+${mins} min`;
+        btn.title = tUi(`Extend +${mins} minutes`, `Extender +${mins} minutos`);
+        btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            submitLiveBlockExtension({ domain, itemId, extraMinutes: mins, btnEl: btn });
+        });
+        quickRow.appendChild(btn);
+    });
+
+    const toggleCustomBtn = document.createElement('button');
+    toggleCustomBtn.type = 'button';
+    toggleCustomBtn.className = 'btn-secondary btn-small live-extend-btn live-extend-more-btn';
+    toggleCustomBtn.textContent = tUi('+ Extend…', '+ Extender…');
+    quickRow.appendChild(toggleCustomBtn);
+
+    const customBox = document.createElement('div');
+    customBox.className = 'live-extend-custom-box';
+    customBox.hidden = true;
+
+    const minGroup = document.createElement('div');
+    minGroup.className = 'live-extend-input-group';
+    const minInput = document.createElement('input');
+    minInput.type = 'number';
+    minInput.className = 'live-extend-min-input';
+    minInput.min = '1';
+    minInput.max = '240';
+    minInput.value = '15';
+    minInput.setAttribute('aria-label', tUi('Extra minutes', 'Minutos extra'));
+    const addMinBtn = document.createElement('button');
+    addMinBtn.type = 'button';
+    addMinBtn.className = 'btn-primary btn-small';
+    addMinBtn.textContent = tUi('Add min', 'Sumar min');
+    addMinBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const minsVal = Number(minInput.value);
+        if (!Number.isInteger(minsVal) || minsVal < 1 || minsVal > 240) {
+            showToast('err', tUi('Enter integer minutes (1–240).', 'Ingresa minutos enteros (1–240).'));
+            return;
+        }
+        submitLiveBlockExtension({ domain, itemId, extraMinutes: minsVal, btnEl: addMinBtn });
+    });
+    minGroup.append(minInput, addMinBtn);
+
+    const timeGroup = document.createElement('div');
+    timeGroup.className = 'live-extend-input-group';
+    const untilLbl = document.createElement('span');
+    untilLbl.className = 'live-extend-until-label muted-text';
+    untilLbl.textContent = tUi('Until', 'Hasta las');
+    const timeInput = document.createElement('input');
+    timeInput.type = 'time';
+    timeInput.className = 'live-extend-time-input';
+    timeInput.value = computeDefaultExtendTargetTimeClient(currentStartHhMm, currentDurationMin, currentEndHhMm);
+    timeInput.setAttribute('aria-label', tUi('New end time', 'Nueva hora de término'));
+    const applyTimeBtn = document.createElement('button');
+    applyTimeBtn.type = 'button';
+    applyTimeBtn.className = 'btn-primary btn-small';
+    applyTimeBtn.textContent = tUi('Apply time', 'Aplicar hora');
+    applyTimeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (!timeInput.value) {
+            showToast('err', tUi('Choose a target end time.', 'Elige una hora de término.'));
+            return;
+        }
+        submitLiveBlockExtension({ domain, itemId, targetEndTime: timeInput.value, btnEl: applyTimeBtn });
+    });
+    timeGroup.append(untilLbl, timeInput, applyTimeBtn);
+
+    customBox.append(minGroup, timeGroup);
+
+    toggleCustomBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        customBox.hidden = !customBox.hidden;
+    });
+
+    wrap.append(quickRow, customBox);
+    return wrap;
+}
+
 function crearElementoActividad(item) {
     const tipo = item.tipo === 'tarea' ? 'tarea' : 'evento';
     const categoria = item.categoria === 'universidad' ? 'universidad' : 'personal';
@@ -12829,6 +13171,17 @@ function crearElementoActividad(item) {
         content.append(text, descEl, footerEl);
     } else {
         content.append(text, footerEl);
+    }
+
+    if (estado === 'in_progress' && typeof currentUser !== 'undefined' && currentUser?.rol === 'admin' && item.id) {
+        content.appendChild(createLiveExtendControls({
+            domain: 'agenda',
+            itemId: item.id,
+            currentStartHhMm: item.hora || '09:00',
+            currentDurationMin: Number(item.duracion_min) || 30,
+            currentEndHhMm: item.endHora || '',
+            compact: true
+        }));
     }
 
     const actions = document.createElement('div');
@@ -12998,7 +13351,7 @@ async function triggerAgendaFixedRoutineAction(entry, actionType, btnEl) {
 
     const runAction = async () => {
         try {
-            await submitMutationRequest({
+            const resData = await submitMutationRequest({
                 url: targetUrl,
                 method: 'POST',
                 scopeKey: `agenda-routine:${entry.routineKind}:${raw.id}:${actionType}`,
@@ -13007,14 +13360,19 @@ async function triggerAgendaFixedRoutineAction(entry, actionType, btnEl) {
             });
             await cargarAgendaSemana({ preserveScroll: true });
             if (typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
-            const okLabels = {
-                start: tUi('Block started.', 'Bloque iniciado.'),
-                complete: tUi('Marked as completed!', '¡Marcado como completado!'),
-                finish: tUi('Workout completed!', '¡Entrenamiento completado!'),
-                postpone: tUi('Postponed +15 min.', 'Pospuesto +15 min.')
-            };
-            showToast('ok', okLabels[actionType] || tUi('Updated.', 'Actualizado.'));
+            if (!notifyOverrunDominoIfAny(resData)) {
+                const okLabels = {
+                    start: tUi('Block started.', 'Bloque iniciado.'),
+                    complete: tUi('Marked as completed!', '¡Marcado como completado!'),
+                    finish: tUi('Workout completed!', '¡Entrenamiento completado!'),
+                    postpone: tUi('Postponed +15 min.', 'Pospuesto +15 min.')
+                };
+                showToast('ok', okLabels[actionType] || tUi('Updated.', 'Actualizado.'));
+            }
         } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return;
+            }
             if (err && err.status === 409 && err.payload?.code === 'WORKOUT_AGENDA_CONFLICT' && typeof openWorkoutConflictModal === 'function') {
                 if (typeof showView === 'function') showView('workout', true);
                 openWorkoutConflictModal({ url: targetUrl, method: 'POST', body: reqBody, conflictData: err.payload });
@@ -13174,6 +13532,17 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
         });
         actions.appendChild(btnOpen);
 
+        if (!compact && (estado === 'en_progreso' || (entry.routineKind === 'workout' && estado === 'pausado')) && entry.raw?.id) {
+            card.appendChild(createLiveExtendControls({
+                domain: entry.routineKind === 'workout' ? 'workout' : 'meals',
+                itemId: entry.raw.id,
+                currentStartHhMm: entry.hora,
+                currentDurationMin: entry.duracionMin,
+                currentEndHhMm: entry.endHora,
+                compact: true
+            }));
+        }
+
         card.appendChild(actions);
     }
 
@@ -13271,6 +13640,7 @@ function renderAgendaBoard() {
     }
 
     if (btnToggleLayout) {
+        btnToggleLayout.hidden = true;
         btnToggleLayout.textContent = agendaState.layoutMode === 'day'
             ? tUi('Unified View', 'Vista Unificada')
             : (agendaState.layoutMode === 'unified'
@@ -13856,6 +14226,7 @@ function cargarAgendaSemana({ preserveScroll = false } = {}) {
             agendaState.carryOverMealBreaks = Array.isArray(mealsPayload?.carryOverInProgress)
                 ? mealsPayload.carryOverInProgress
                 : agendaState.mealBreakItems.filter((m) => m && m.isCarryOverFromPreviousDay === true && String(m.estado || '').toLowerCase() === 'en_progreso');
+            syncDetectedActiveSession();
             renderAgendaBoard();
             if (typeof renderAgendaHeaderCalendar === 'function') {
                 renderAgendaHeaderCalendar(true);
@@ -14510,7 +14881,7 @@ function toggleAgendaItem(item, ui = {}, targetEstado = null) {
 
     runWithButtonLock(lockBtn, async () => {
         try {
-            await submitMutationRequest({
+            const respData = await submitMutationRequest({
                 url: `/api/toggle-agenda/${item.id}`,
                 method: 'PATCH',
                 scopeKey: `agenda-toggle:${item.id}`,
@@ -14520,19 +14891,22 @@ function toggleAgendaItem(item, ui = {}, targetEstado = null) {
             });
             item.estado = nextEstado;
             item.completada = nuevoCompletada;
+            syncDetectedActiveSession();
             renderAgendaBoard();
             if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
             cargarRecordatoriosActivos();
-            const movedLabel = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaStatusLabel === 'function')
-                ? window.DailyHubI18n.agendaStatusLabel(nextEstado)
-                : (nextEstado === 'done'
-                    ? tUi('Done', 'Completado')
-                    : nextEstado === 'skipped'
-                        ? tUi('Skipped', 'Omitida (Skip)')
-                        : nextEstado === 'in_progress'
-                            ? tUi('In Progress', 'En progreso')
-                            : tUi('To Do', 'Por hacer'));
-            showToast('ok', tUi(`Activity moved to ${movedLabel}.`, `Actividad movida a ${movedLabel}.`));
+            if (!notifyOverrunDominoIfAny(respData)) {
+                const movedLabel = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaStatusLabel === 'function')
+                    ? window.DailyHubI18n.agendaStatusLabel(nextEstado)
+                    : (nextEstado === 'done'
+                        ? tUi('Done', 'Completado')
+                        : nextEstado === 'skipped'
+                            ? tUi('Skipped', 'Omitida (Skip)')
+                            : nextEstado === 'in_progress'
+                                ? tUi('In Progress', 'En progreso')
+                                : tUi('To Do', 'Por hacer'));
+                showToast('ok', tUi(`Activity moved to ${movedLabel}.`, `Actividad movida a ${movedLabel}.`));
+            }
         } catch (err) {
             item.estado = prevEstado;
             item.completada = prevEstado === 'done' ? 1 : 0;
@@ -14540,6 +14914,9 @@ function toggleAgendaItem(item, ui = {}, targetEstado = null) {
             const scrollSnap = typeof captureAgendaScrollSnapshot === 'function' ? captureAgendaScrollSnapshot() : null;
             if (typeof renderAgendaBoard === 'function') renderAgendaBoard();
             if (scrollSnap && typeof restoreAgendaScrollSnapshot === 'function') restoreAgendaScrollSnapshot(scrollSnap);
+            if (handleActiveSessionConflictError(err)) {
+                return;
+            }
             const serverMsg = err?.payload?.error || err?.payload?.message;
             if (err?.status === 409 && serverMsg) {
                 showToast('err', String(serverMsg));
@@ -16217,32 +16594,36 @@ if (agendaForm) {
                 if (editId) restoreAgendaScrollSnapshot(scrollSnap);
                 refreshOpenAgendaHeaderCalendar();
                 cargarRecordatoriosActivos();
-                const updatedCount = Number(respData?.updatedCount) || 1;
-                if (editId && editScope === 'following' && updatedCount > 1) {
-                    const extraCount = updatedCount - 1;
-                    showToast('ok', tUi(
-                        `Updated this activity and ${extraCount} following.`,
-                        `Actividad y ${extraCount} ${extraCount === 1 ? 'siguiente actualizada' : 'siguientes actualizadas'}.`
-                    ));
-                } else {
-                    showToast('ok', editId
-                        ? tUi('Activity updated!', '¡Actividad actualizada!')
-                        : (repeatDates.length > 1
-                            ? tUi(`Activity scheduled for ${repeatDates.length} dates!`, `¡Actividad programada para ${repeatDates.length} fechas!`)
-                            : tUi('Activity added to your week!', '¡Actividad agregada a tu semana!')));
+                if (!notifyOverrunDominoIfAny(respData)) {
+                    const updatedCount = Number(respData?.updatedCount) || 1;
+                    if (editId && editScope === 'following' && updatedCount > 1) {
+                        const extraCount = updatedCount - 1;
+                        showToast('ok', tUi(
+                            `Updated this activity and ${extraCount} following.`,
+                            `Actividad y ${extraCount} ${extraCount === 1 ? 'siguiente actualizada' : 'siguientes actualizadas'}.`
+                        ));
+                    } else {
+                        showToast('ok', editId
+                            ? tUi('Activity updated!', '¡Actividad actualizada!')
+                            : (repeatDates.length > 1
+                                ? tUi(`Activity scheduled for ${repeatDates.length} dates!`, `¡Actividad programada para ${repeatDates.length} fechas!`)
+                                : tUi('Activity added to your week!', '¡Actividad agregada a tu semana!')));
+                    }
                 }
             } catch (err) {
+                const handledActive = handleActiveSessionConflictError(err);
                 const msg = err?.payload?.conflict
                     ? formatAgendaConflictMessageClient(err.payload.conflict)
-                    : tServer(err.message);
+                    : (err?.payload?.error || err?.payload?.message ? tServer(err.payload.error || err.payload.message) : tServer(err.message));
                 if (err?.status === 409) {
                     const conflictEl = document.getElementById('agendaModalConflictAlert');
                     if (conflictEl) {
                         protectUserNode(conflictEl);
-                        conflictEl.textContent = `⚠️ ${msg}`;
+                        conflictEl.textContent = `${handledActive ? '🔒' : '⚠️'} ${msg}`;
                         conflictEl.hidden = false;
                     }
-                    showToast('err', msg);
+                    if (!handledActive) showToast('err', msg);
+                    if (err?.payload?.conflict) document.getElementById('agendaHora')?.focus();
                 } else {
                     showToast('err', `${tUi('Error', 'Error')}: ${msg}`);
                 }
@@ -17137,7 +17518,9 @@ function wireAgendaCardDrag(cardEl, handleEl, item) {
                 cargarAgendaSemana({ preserveScroll: true });
                 renderAgendaHeaderCalendar(true);
                 cargarRecordatoriosActivos();
-                showToast('ok', tUi('Activity rescheduled!', '¡Actividad reagendada!'));
+                if (!notifyOverrunDominoIfAny(respData)) {
+                    showToast('ok', tUi('Activity rescheduled!', '¡Actividad reagendada!'));
+                }
             } catch (err) {
                 if (Array.isArray(agendaState.items)) {
                     const idx = agendaState.items.findIndex(x => Number(x.id) === Number(item.id));
@@ -17147,9 +17530,10 @@ function wireAgendaCardDrag(cardEl, handleEl, item) {
                         restoreAgendaScrollSnapshot(scrollSnap);
                     }
                 }
+                const handledActive = handleActiveSessionConflictError(err);
                 const errMsg = `${tUi('Failed to reschedule activity', 'No se pudo reagendar la actividad')}: ${tServer(err.message)}`;
                 showAgendaDropModalError(errMsg);
-                showToast('err', errMsg);
+                if (!handledActive) showToast('err', errMsg);
             } finally {
                 cleanupAgendaDragState();
             }
@@ -18555,6 +18939,22 @@ function renderReminderTray(data) {
                 finishBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'finish_workout', 0, finishBtn, card));
                 actions.appendChild(finishBtn);
 
+                if (reminder.refId) {
+                    [5, 10].forEach((extMins) => {
+                        const extBtn = document.createElement('button');
+                        extBtn.type = 'button';
+                        extBtn.className = 'reminder-btn';
+                        extBtn.textContent = `+${extMins} min`;
+                        extBtn.addEventListener('click', () => submitLiveBlockExtension({
+                            domain: 'workout',
+                            itemId: reminder.refId,
+                            extraMinutes: extMins,
+                            btnEl: extBtn
+                        }));
+                        actions.appendChild(extBtn);
+                    });
+                }
+
                 const ackBtn = document.createElement('button');
                 ackBtn.type = 'button';
                 ackBtn.className = 'reminder-btn';
@@ -18598,6 +18998,23 @@ function renderReminderTray(data) {
             doneBtn.addEventListener('click', () => runMealBreakTrayAction(reminder, 'complete_meal', 0, doneBtn, card));
             actions.appendChild(doneBtn);
 
+            const mealExtTarget = reminder.refId || reminder.mealTargetId;
+            if (reminder.mealStage === 'ending' && mealExtTarget && /^\d+$/.test(String(mealExtTarget))) {
+                [5, 10].forEach((extMins) => {
+                    const extBtn = document.createElement('button');
+                    extBtn.type = 'button';
+                    extBtn.className = 'reminder-btn';
+                    extBtn.textContent = `+${extMins} min`;
+                    extBtn.addEventListener('click', () => submitLiveBlockExtension({
+                        domain: 'meals',
+                        itemId: mealExtTarget,
+                        extraMinutes: extMins,
+                        btnEl: extBtn
+                    }));
+                    actions.appendChild(extBtn);
+                });
+            }
+
             const snzBtn = document.createElement('button');
             snzBtn.type = 'button';
             snzBtn.className = 'reminder-btn';
@@ -18619,6 +19036,26 @@ function renderReminderTray(data) {
             doneBtn.textContent = tUi('✓ Mark done', '✓ Marcar hecha');
             doneBtn.addEventListener('click', () => completeReminderAgendaItem(reminder, doneBtn));
             actions.appendChild(doneBtn);
+        }
+
+        if (
+            reminder.type === 'agenda' &&
+            reminder.refId &&
+            (reminder.isDurationEndAlert || String(reminder.key || '').startsWith('task-inprog:'))
+        ) {
+            [5, 10].forEach((extMins) => {
+                const extBtn = document.createElement('button');
+                extBtn.type = 'button';
+                extBtn.className = 'reminder-btn';
+                extBtn.textContent = `+${extMins} min`;
+                extBtn.addEventListener('click', () => submitLiveBlockExtension({
+                    domain: 'agenda',
+                    itemId: reminder.refId,
+                    extraMinutes: extMins,
+                    btnEl: extBtn
+                }));
+                actions.appendChild(extBtn);
+            });
         }
 
         const isCommuteAckCard = Boolean(
@@ -18736,12 +19173,17 @@ function runWorkoutTrayAction(reminder, action, minutes = 0, triggerBtn = null, 
             if (tray && tray.children.length === 0) {
                 tray.hidden = true;
             }
-            showToast('ok', tServer(resData?.message || 'Workout updated.'));
-            if (typeof cargarWorkoutVista === 'function') {
-                cargarWorkoutVista({ silent: true });
+            if (!notifyOverrunDominoIfAny(resData)) {
+                showToast('ok', tServer(resData?.message || 'Workout updated.'));
+                if (typeof cargarWorkoutVista === 'function') {
+                    cargarWorkoutVista({ silent: true });
+                }
             }
             cargarRecordatoriosActivos();
         } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return;
+            }
             if (err && err.status === 409 && err.payload?.code === 'WORKOUT_AGENDA_CONFLICT') {
                 const targetId = err.payload.workoutTargetId || reminder.workoutTargetId || reminder.refId || 'day';
                 if (typeof showView === 'function') {
@@ -18790,15 +19232,20 @@ function runMealBreakTrayAction(reminder, action, minutes = 0, triggerBtn = null
             if (tray && tray.children.length === 0) {
                 tray.hidden = true;
             }
-            showToast('ok', tServer(resData?.message || 'Meal/break updated.'));
-            if (typeof cargarMealsVista === 'function') {
-                cargarMealsVista({ silent: true });
-            }
-            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
-                cargarInicioResumen();
+            if (!notifyOverrunDominoIfAny(resData)) {
+                showToast('ok', tServer(resData?.message || 'Meal/break updated.'));
+                if (typeof cargarMealsVista === 'function') {
+                    cargarMealsVista({ silent: true });
+                }
+                if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                    cargarInicioResumen();
+                }
             }
             cargarRecordatoriosActivos();
         } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return;
+            }
             if (err && err.status === 409 && err.payload?.code === 'MEAL_BREAK_AGENDA_CONFLICT') {
                 const targetId = err.payload.mealTargetId || reminder.mealTargetId || reminder.refId || 'day';
                 if (typeof showView === 'function') {
@@ -18908,7 +19355,7 @@ function completeReminderAgendaItem(reminder, triggerBtn) {
     if (!reminder.refId) return;
     runWithButtonLock(triggerBtn, async () => {
         try {
-            await submitMutationRequest({
+            const respData = await submitMutationRequest({
                 url: `/api/toggle-agenda/${reminder.refId}`,
                 method: 'PATCH',
                 scopeKey: `agenda-toggle:${reminder.refId}`,
@@ -18920,10 +19367,13 @@ function completeReminderAgendaItem(reminder, triggerBtn) {
             if (found) {
                 found.estado = 'done';
                 found.completada = 1;
+                syncDetectedActiveSession();
                 renderAgendaBoard();
             }
             cargarRecordatoriosActivos();
-            showToast('ok', tUi('Task marked as Done.', 'Tarea marcada como Completada.'));
+            if (!notifyOverrunDominoIfAny(respData)) {
+                showToast('ok', tUi('Task marked as Done.', 'Tarea marcada como Completada.'));
+            }
         } catch (err) {
             showToast('err', `${tUi('Error marking task as Done', 'Error al marcar tarea como Completada')}: ${tServer(err.message)}`);
         }
@@ -19035,6 +19485,9 @@ function persistUiLanguageToServer(nextLang) {
     }).catch(() => { });
 }
 
+let hasInitializedAgendaLayoutFromSettings = false;
+let lastSyncedDefaultAgendaLayout = null;
+
 function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRemoteSync = false } = {}) {
     if (!settings) return;
     currentSettings = settings;
@@ -19140,17 +19593,31 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     }
 
     if (syncAgendaDefaults) {
+        agendaState.manualLayoutOverride = false;
+    }
+    const nextDefaultLayout = settings.defaultAgendaLayout || 'auto';
+    const shouldSyncLayout = syncAgendaDefaults
+        || !hasInitializedAgendaLayoutFromSettings
+        || (nextDefaultLayout !== lastSyncedDefaultAgendaLayout && !agendaState.manualLayoutOverride);
+
+    if (syncAgendaDefaults) {
         if (settings.defaultAgendaCategory) {
             agendaState.filterCategory = settings.defaultAgendaCategory;
-        }
-        if (settings.defaultAgendaLayout === 'grid' || settings.defaultAgendaLayout === 'day' || settings.defaultAgendaLayout === 'unified') {
-            agendaState.layoutMode = settings.defaultAgendaLayout;
-        } else {
-            agendaState.layoutMode = window.innerWidth <= 820 ? 'day' : 'grid';
         }
         if (typeof settings.agendaShowWeekend === 'boolean') {
             agendaState.showWeekend = settings.agendaShowWeekend;
         }
+    }
+    if (shouldSyncLayout) {
+        hasInitializedAgendaLayoutFromSettings = true;
+        lastSyncedDefaultAgendaLayout = nextDefaultLayout;
+        if (nextDefaultLayout === 'grid' || nextDefaultLayout === 'day' || nextDefaultLayout === 'unified') {
+            agendaState.layoutMode = nextDefaultLayout;
+        } else {
+            agendaState.layoutMode = window.innerWidth <= 820 ? 'day' : 'grid';
+        }
+        renderAgendaBoard();
+    } else if (syncAgendaDefaults) {
         renderAgendaBoard();
     }
 }
@@ -26278,6 +26745,26 @@ function renderWorkoutTodayCard() {
         postponeBox.hidden = true;
     }
 
+    const extendStrip = document.getElementById('workoutExtendStrip');
+    if (extendStrip) {
+        if (session && (estado === 'en_progreso' || estado === 'pausado') && /^\d+$/.test(String(session.id || '')) && currentUser?.rol === 'admin') {
+            const startClock = String(session.hora || session.hora_programada || '18:00').slice(0, 5);
+            const durMin = Number(session.duracion_programada_min) || 60;
+            const endClock = session.endHora || '';
+            extendStrip.replaceChildren(createLiveExtendControls({
+                domain: 'workout',
+                itemId: session.id,
+                currentStartHhMm: startClock,
+                currentDurationMin: durMin,
+                currentEndHhMm: endClock
+            }));
+            extendStrip.hidden = false;
+        } else {
+            extendStrip.hidden = true;
+            extendStrip.replaceChildren();
+        }
+    }
+
     updateWorkoutLiveTimerDisplay();
     syncWorkoutLiveTicker();
 }
@@ -26514,6 +27001,7 @@ async function cargarWorkoutVista({ silent = false } = {}) {
         const allRows = Array.isArray(rows) ? rows : [];
         workoutState.todaySessions = allRows.filter((r) => String(r.fecha || '').slice(0, 10) === todayIso);
         workoutState.historyItems = allRows.filter((r) => String(r.fecha || '').slice(0, 10) >= begin && String(r.fecha || '').slice(0, 10) <= end);
+        syncDetectedActiveSession();
         renderWorkoutAllSections();
     } catch (err) {
         if (!silent) {
@@ -26662,24 +27150,29 @@ async function submitWorkoutMutation({ url, method = 'POST', body = {}, btnEl = 
                 cargarAgendaSemana();
             }
 
-            let toastMsg = successMsg;
-            if (data?.action === 'shifted_agenda_block') {
-                const count = Number(data.cascadedCount) || 0;
-                toastMsg = tUi(
-                    `Workout saved and ${count} agenda activity(s) in this block shifted.`,
-                    `Entrenamiento guardado y ${count} actividad(es) de este bloque recorridas.`
-                );
-            } else if (data?.action === 'kept_agenda') {
-                toastMsg = data.workoutSkipped
-                    ? tUi('Agenda kept intact and today\'s workout marked as skipped.', 'Agenda intacta y entrenamiento de hoy marcado como omitido.')
-                    : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
-            }
-            if (toastMsg) {
-                showToast('ok', toastMsg);
+            if (!notifyOverrunDominoIfAny(data)) {
+                let toastMsg = successMsg;
+                if (data?.action === 'shifted_agenda_block') {
+                    const count = Number(data.cascadedCount) || 0;
+                    toastMsg = tUi(
+                        `Workout saved and ${count} agenda activity(s) in this block shifted.`,
+                        `Entrenamiento guardado y ${count} actividad(es) de este bloque recorridas.`
+                    );
+                } else if (data?.action === 'kept_agenda') {
+                    toastMsg = data.workoutSkipped
+                        ? tUi('Agenda kept intact and today\'s workout marked as skipped.', 'Agenda intacta y entrenamiento de hoy marcado como omitido.')
+                        : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
+                }
+                if (toastMsg) {
+                    showToast('ok', toastMsg);
+                }
             }
             setInlineBanner('workoutGlobalStatusBanner', '', '');
             return data;
         } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return null;
+            }
             if (err && err.status === 409 && err.payload?.code === 'WORKOUT_AGENDA_CONFLICT') {
                 openWorkoutConflictModal({ url, method, body, conflictData: err.payload });
                 return null;
@@ -27431,6 +27924,16 @@ function renderMealsTodayCard() {
         const actions = document.createElement('div');
         actions.className = 'meal-item-actions';
 
+        if (estado === 'en_progreso' && /^\d+$/.test(String(item.id || '')) && currentUser?.rol === 'admin') {
+            card.appendChild(createLiveExtendControls({
+                domain: 'meals',
+                itemId: item.id,
+                currentStartHhMm: startClock,
+                currentDurationMin: durMin,
+                currentEndHhMm: endClock
+            }));
+        }
+
         if (estado === 'programado') {
             const btnStart = document.createElement('button');
             btnStart.type = 'button';
@@ -27738,6 +28241,7 @@ async function cargarMealsVista({ silent = false } = {}) {
             ? data.carryOverInProgress
             : mealsState.todayItems.filter((i) => i && i.isCarryOverFromPreviousDay === true && String(i.estado || '').toLowerCase() === 'en_progreso');
         mealsState.todaySummary = data?.summary || null;
+        syncDetectedActiveSession();
         renderMealsAllSections();
     } catch (err) {
         if (!silent) {
@@ -27890,24 +28394,29 @@ async function submitMealBreakMutation({ url, method = 'POST', body = {}, btnEl 
                 cargarInicioResumen();
             }
 
-            let toastMsg = successMsg;
-            if (data?.action === 'shifted_agenda_block') {
-                const count = Number(data.cascadedCount) || 0;
-                toastMsg = tUi(
-                    `Saved and ${count} agenda activity(s) in this block shifted.`,
-                    `Guardado y ${count} actividad(es) de este bloque recorridas.`
-                );
-            } else if (data?.action === 'kept_agenda') {
-                toastMsg = data.breakSkipped
-                    ? tUi('Agenda kept intact and today\'s break/nap skipped.', 'Agenda intacta y break/siesta omitido hoy.')
-                    : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
-            }
-            if (toastMsg) {
-                showToast('ok', toastMsg);
+            if (!notifyOverrunDominoIfAny(data)) {
+                let toastMsg = successMsg;
+                if (data?.action === 'shifted_agenda_block') {
+                    const count = Number(data.cascadedCount) || 0;
+                    toastMsg = tUi(
+                        `Saved and ${count} agenda activity(s) in this block shifted.`,
+                        `Guardado y ${count} actividad(es) de este bloque recorridas.`
+                    );
+                } else if (data?.action === 'kept_agenda') {
+                    toastMsg = data.breakSkipped
+                        ? tUi('Agenda kept intact and today\'s break/nap skipped.', 'Agenda intacta y break/siesta omitido hoy.')
+                        : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
+                }
+                if (toastMsg) {
+                    showToast('ok', toastMsg);
+                }
             }
             setInlineBanner('mealsGlobalStatusBanner', '', '');
             return data;
         } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return null;
+            }
             if (err && err.status === 409 && err.payload?.code === 'MEAL_BREAK_AGENDA_CONFLICT') {
                 openMealBreakConflictModal({ url, method, body, itemTipo, conflictData: err.payload });
                 return null;
