@@ -12763,6 +12763,11 @@ function showActiveSessionConflictBanner(activeSession, customMessage = '') {
             `Ya tienes "${titleSafe}" en progreso. Termínala antes de iniciar otra actividad.`
         );
 
+    if (currentUser && currentUser.rol === 'psiquiatra') {
+        hideActiveSessionConflictBanner();
+        return msg;
+    }
+
     if (!banner) {
         showToast('err', msg);
         return msg;
@@ -18021,6 +18026,8 @@ function showAuthScreen(defaultForm = 'authLoginForm') {
         trayEl.hidden = true;
         trayEl.innerHTML = '';
     }
+    activeSessionState.current = null;
+    hideActiveSessionConflictBanner();
 
     const subtitles = {
         authLoginForm: 'Sign in to continue',
@@ -18093,6 +18100,14 @@ function enterAppSession(user) {
         document.querySelectorAll('.admin-only-nav').forEach(el => {
             el.hidden = isPsiquiatra;
         });
+        hideActiveSessionConflictBanner();
+        if (isPsiquiatra) {
+            const trayEl = document.getElementById('reminderTray');
+            if (trayEl) {
+                trayEl.hidden = true;
+                trayEl.innerHTML = '';
+            }
+        }
         if (readonlyBanner) {
             readonlyBanner.hidden = !isPsiquiatra;
         }

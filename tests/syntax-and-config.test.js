@@ -4079,6 +4079,10 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
 
         assert.match(indexHtml, /id="btnToggleAgendaLayout"[^>]*\bhidden\b/);
         assert.ok(indexHtml.includes('id="globalActiveSessionBanner"'));
+        assert.match(indexHtml, /id="globalActiveSessionBanner"[^>]*\bhidden\b/);
+        assert.doesNotMatch(indexHtml, /id="globalActiveSessionBanner"[^>]*admin-only-nav/);
+        assert.match(indexHtml, /id="reminderTray"[^>]*\bhidden\b/);
+        assert.doesNotMatch(indexHtml, /id="reminderTray"[^>]*admin-only-nav/);
         assert.ok(indexHtml.includes('id="workoutExtendStrip"'));
 
         assert.ok(i18nJs.includes("['Unified View (All Together)', 'Vista Unificada (Todo junto)']"));
@@ -4093,6 +4097,7 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(frontendJs.includes('notifyOverrunDominoIfAny('));
         assert.ok(frontendJs.includes("nextDefaultLayout === 'unified'"));
         assert.ok(styleCss.includes('.active-session-conflict-banner'));
+        assert.ok(styleCss.includes('.active-session-conflict-banner:empty'));
         assert.ok(styleCss.includes('.live-extend-strip'));
     });
 });

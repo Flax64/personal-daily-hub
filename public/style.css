@@ -3785,6 +3785,11 @@ body.modal-scroll-locked {
     gap: 10px;
 }
 
+.reminder-tray[hidden],
+.reminder-tray:empty {
+    display: none !important;
+}
+
 .reminder-card {
     background: #ffffff;
     border: 1px solid #cbd5e1;
@@ -14857,7 +14862,8 @@ body.agenda-dragging-active {
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
 }
 
-.active-session-conflict-banner[hidden] {
+.active-session-conflict-banner[hidden],
+.active-session-conflict-banner:empty {
     display: none !important;
 }
 
