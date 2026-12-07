@@ -433,6 +433,7 @@
         <main class="main-content" id="mainContent">
             <!-- Active & snoozed reminders notification bar -->
             <div id="reminderTray" class="reminder-tray admin-only-nav" hidden aria-live="polite"></div>
+            <div id="globalActiveSessionBanner" class="active-session-conflict-banner admin-only-nav" hidden aria-live="polite"></div>
 
             <!-- ==========================================
                  VIEW 1: HOME DASHBOARD
@@ -1080,6 +1081,8 @@
                                 <span>⏭️</span>
                                 <span id="workoutSkippedBannerText">Day Skipped — Agenda slot is free today.</span>
                             </div>
+
+                            <div class="live-extend-strip workout-live-extend-strip" id="workoutExtendStrip" hidden></div>
 
                             <div class="workout-today-actions" id="workoutTodayActions">
                                 <div class="workout-action-group" id="workoutActionsScheduled">
@@ -2465,7 +2468,7 @@
                                 <button type="button" class="agenda-layout-mode-btn" id="btnAgendaLayoutUnified" data-agenda-layout="unified">Unified View (All Together)</button>
                                 <button type="button" class="agenda-layout-mode-btn" id="btnAgendaLayoutGrid" data-agenda-layout="grid">Grid View (Week)</button>
                             </div>
-                            <button type="button" class="agenda-chip-btn" id="btnToggleAgendaLayout" title="Switch agenda layout view">Day View</button>
+                            <button type="button" class="agenda-chip-btn" id="btnToggleAgendaLayout" title="Switch agenda layout view" hidden aria-hidden="true">Day View</button>
                         </div>
                     </div>
 

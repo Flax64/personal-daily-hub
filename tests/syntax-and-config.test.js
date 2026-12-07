@@ -4064,4 +4064,35 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
             assert.ok(joinedEs.includes(kw), `Guía ES debe documentar "${kw}"`);
         }
     });
+
+    it('expone configuración defaultAgendaLayout="unified", oculta botón duplicado, soporte EN/ES de extensión y ACTIVE_SESSION_CONFLICT en frontend', () => {
+        const indexHtml = readText('public/index.html');
+        const i18nJs = readText('public/i18n.js');
+        const serverI18nJs = readText('lib/server-i18n.js');
+        const frontendJs = readText('public/frontend.js');
+        const styleCss = readText('public/style.css');
+
+        const selStart = indexHtml.indexOf('id="setDefaultLayout"');
+        const selEnd = indexHtml.indexOf('</select>', selStart);
+        assert.ok(selStart > 0 && selEnd > selStart);
+        assert.ok(indexHtml.slice(selStart, selEnd).includes('<option value="unified">'));
+
+        assert.match(indexHtml, /id="btnToggleAgendaLayout"[^>]*\bhidden\b/);
+        assert.ok(indexHtml.includes('id="globalActiveSessionBanner"'));
+        assert.ok(indexHtml.includes('id="workoutExtendStrip"'));
+
+        assert.ok(i18nJs.includes("['Unified View (All Together)', 'Vista Unificada (Todo junto)']"));
+        assert.ok(i18nJs.includes("['+ Extend…', '+ Extender…']"));
+        assert.ok(i18nJs.includes("['Go to active session →', 'Ir a terminarla →']"));
+        assert.ok(serverI18nJs.includes("'session.active_conflict'"));
+        assert.ok(serverI18nJs.includes("'session.extended_ok'"));
+        assert.ok(serverI18nJs.includes("'session.overrun_shifted'"));
+
+        assert.ok(frontendJs.includes('ACTIVE_SESSION_CONFLICT'));
+        assert.ok(frontendJs.includes('createLiveExtendControls('));
+        assert.ok(frontendJs.includes('notifyOverrunDominoIfAny('));
+        assert.ok(frontendJs.includes("nextDefaultLayout === 'unified'"));
+        assert.ok(styleCss.includes('.active-session-conflict-banner'));
+        assert.ok(styleCss.includes('.live-extend-strip'));
+    });
 });

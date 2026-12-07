@@ -2323,7 +2323,21 @@
         ['Routine overlay filter', 'Filtro de rutina fija'],
         ['No activities or routine blocks scheduled for this day.', 'Sin actividades ni bloques de rutina programados para este día.'],
         ['Original date:', 'Fecha original:'],
-        ['🗓️ Unified Day Timeline (00:00 – 23:59)', '🗓️ Línea de Tiempo Unificada (00:00 – 23:59)']
+        ['🗓️ Unified Day Timeline (00:00 – 23:59)', '🗓️ Línea de Tiempo Unificada (00:00 – 23:59)'],
+
+        // --- Single Active Session Lock, Extend Controls & Overrun Domino ---
+        ['Go to active session →', 'Ir a terminarla →'],
+        ['+ Extend…', '+ Extender…'],
+        ['Extra minutes', 'Minutos extra'],
+        ['Add min', 'Sumar min'],
+        ['Until', 'Hasta las'],
+        ['New end time', 'Nueva hora de término'],
+        ['Apply time', 'Aplicar hora'],
+        ['Enter integer minutes (1–240).', 'Ingresa minutos enteros (1–240).'],
+        ['Choose a target end time.', 'Elige una hora de término.'],
+        ['Could not extend block.', 'No se pudo extender el bloque.'],
+        ['Extend +5 minutes', 'Extender +5 minutos'],
+        ['Extend +10 minutes', 'Extender +10 minutos']
     ];
 
     var EN_FROM_KEY = new Map();
