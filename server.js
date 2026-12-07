@@ -5728,17 +5728,35 @@ function enrichAgendaRow(row) {
     };
 }
 
-function resolveActionNowDate(body = null) {
+function parseActionTimestampInTz(raw, timeZone = 'America/Monterrey') {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (raw instanceof Date) {
+        return Number.isNaN(raw.getTime()) ? null : raw;
+    }
+    if (typeof raw === 'number') {
+        const dt = new Date(raw);
+        return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+    const rawStr = String(raw).trim();
+    if (!rawStr) return null;
+    const naiveLocalMatch = /^(\d{4}-\d{2}-\d{2})[T\s]([0-2]\d:[0-5]\d)(?::([0-5]\d))?(?:\.\d+)?$/.exec(rawStr);
+    if (naiveLocalMatch) {
+        const sec = naiveLocalMatch[3] ? Number(naiveLocalMatch[3]) : 0;
+        const zonedMs = zonedDateTimeToUtcMs(naiveLocalMatch[1], naiveLocalMatch[2], timeZone || 'America/Monterrey', sec);
+        if (Number.isFinite(zonedMs)) {
+            return new Date(zonedMs);
+        }
+    }
+    const parsed = new Date(rawStr);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function resolveActionNowDate(body = null, timeZone = 'America/Monterrey') {
     if (body && typeof body === 'object') {
         const raw = body.simulatedNow ?? body.finishedAt ?? body.nowIso ?? body.playAt;
         if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
-            const rawStr = String(raw).trim();
-            if (/^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/.test(rawStr) || typeof raw === 'number' || raw instanceof Date) {
-                const parsed = new Date(raw);
-                if (!Number.isNaN(parsed.getTime())) {
-                    return parsed;
-                }
-            }
+            const parsed = parseActionTimestampInTz(raw, timeZone);
+            if (parsed) return parsed;
         }
     }
     return new Date();
@@ -5980,8 +5998,8 @@ function resolveFinishClockForOverrun({
 
     const rawFinishDt = b.finishedAt ?? b.simulatedNow ?? b.nowIso;
     if (rawFinishDt !== undefined && rawFinishDt !== null && String(rawFinishDt).trim() !== '') {
-        const parsed = new Date(rawFinishDt);
-        if (!Number.isNaN(parsed.getTime())) {
+        const parsed = parseActionTimestampInTz(rawFinishDt, settings?.timezone || 'America/Monterrey');
+        if (parsed) {
             const parts = getLocalNowParts(settings?.timezone, parsed);
             return {
                 shouldApply: true,
@@ -6695,7 +6713,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         const { titulo, descripcion } = splitAgendaTitleAndDescription(actividad, req.body.titulo, req.body.descripcion);
         const horaNormalizada = hora.slice(0, 5);
         const completada = estado === 'done' ? 1 : 0;
-        const nowActionDate = resolveActionNowDate(req.body);
+        const nowActionDate = resolveActionNowDate(req.body, settingsForLang?.timezone);
         const enProgresoDesde = estado === 'in_progress' ? formatMySqlDateTime(nowActionDate) : null;
 
         const repeatMode = String(req.body.repeatMode || req.body.modo_repeticion || '').trim().toLowerCase();
@@ -7001,7 +7019,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const horaNormalizada = hora.slice(0, 5);
         const completada = estado === 'done' ? 1 : 0;
         const prevEstado = String(existingRow.estado || (Number(existingRow.completada) === 1 ? 'done' : 'todo')).toLowerCase();
-        const nowActionDate = resolveActionNowDate(req.body);
+        const nowActionDate = resolveActionNowDate(req.body, cachedSettings?.timezone);
         const existingInProgressSince = serializeAgendaDateTime(existingRow.en_progreso_desde);
         const nextEnProgresoDesde = estado === 'in_progress'
             ? (prevEstado === 'in_progress' && existingInProgressSince
@@ -7463,7 +7481,9 @@ const handleAgendaToggleOrEstado = async (req, res) => {
         const nextEstado = requestedEstado !== null ? requestedEstado : (prevCompletada === 1 ? 'todo' : 'done');
         const nextCompletada = requestedCompletada !== null ? requestedCompletada : (nextEstado === 'done' ? 1 : 0);
 
-        const nowActionDate = resolveActionNowDate(body);
+        const cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
+        const nowActionDate = resolveActionNowDate(body, cachedSettings?.timezone);
         const prevSince = serializeAgendaDateTime(prevRow.en_progreso_desde);
         const nextEnProgresoDesde = nextEstado === 'in_progress'
             ? (prevEstado === 'in_progress' && prevSince ? prevSince : formatMySqlDateTime(nowActionDate))
@@ -7472,8 +7492,6 @@ const handleAgendaToggleOrEstado = async (req, res) => {
         const isReactivating = isAgendaNonBlockingStatus(prevEstado, prevCompletada) &&
             !isAgendaNonBlockingStatus(nextEstado, nextCompletada);
 
-        const cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
-        const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
         const itemFecha = prevRow.fecha instanceof Date
             ? prevRow.fecha.toISOString().slice(0, 10)
             : String(prevRow.fecha || '').trim().slice(0, 10);
@@ -7626,7 +7644,7 @@ app.post('/api/agenda/:id/extend', apiWriteLimiter.middleware, requireAdmin, req
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha || '').slice(0, 10);
         const startHora = String(row.hora || '00:00').slice(0, 5);
         const curDur = Number(row.duracion_min) > 0 ? Number(row.duracion_min) : 30;
-        const nowDate = resolveActionNowDate(req.body);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const ext = computeExtensionExtraMinutes({
             body: req.body || {},
             currentStartHhMm: startHora,
@@ -8921,7 +8939,7 @@ const handleWorkoutStart = async (req, res) => {
             return res.status(409).json(buildActiveSessionConflictPayload(activeSession, uiLang));
         }
 
-        const nowDate = resolveActionNowDate(req.body);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const nowSql = formatMySqlDateTime(nowDate);
         const localNow = getLocalNowParts(settings?.timezone, nowDate);
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
@@ -9038,7 +9056,7 @@ app.post('/api/workout/:id/resume', apiWriteLimiter.middleware, requireAdmin, as
             return res.status(409).json(buildActiveSessionConflictPayload(activeSession, uiLang));
         }
 
-        const nowDate = resolveActionNowDate(req.body);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const nowMs = nowDate.getTime();
         const nowSql = formatMySqlDateTime(nowDate);
         const pausedFromMs = parseServerDateTimeMs(row.pausado_desde);
@@ -9103,7 +9121,7 @@ app.post('/api/workout/:id/finish', apiWriteLimiter.middleware, requireAdmin, as
             return res.status(400).send('Provide duracion_real_min to finish a scheduled workout directly, or start it first.');
         }
 
-        const nowDate = resolveActionNowDate(body);
+        const nowDate = resolveActionNowDate(body, settings?.timezone);
         const nowMs = nowDate.getTime();
         const nowSql = formatMySqlDateTime(nowDate);
         let totalPausedSec = Math.max(0, Number(row.segundos_pausados) || 0);
@@ -9228,7 +9246,7 @@ app.post('/api/workout/:id/extend', apiWriteLimiter.middleware, requireAdmin, re
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
         const startInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
         const curDur = normalizeWorkoutDurationMin(row.duracion_programada_min, 60, 480);
-        const nowDate = resolveActionNowDate(req.body);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const ext = computeExtensionExtraMinutes({
             body: req.body || {},
             currentStartHhMm: startInfo.hhmm,
@@ -10291,7 +10309,7 @@ const handleMealBreakStartOrComplete = (targetMode) => async (req, res) => {
 
         const row = resolved.row;
         const prevEstado = String(row.estado || 'programado').toLowerCase();
-        const nowDate = resolveActionNowDate(req.body);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const nowSql = formatMySqlDateTime(nowDate);
         const localNow = getLocalNowParts(settings?.timezone, nowDate);
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
@@ -10426,7 +10444,7 @@ app.post('/api/meals-breaks/:id/extend', apiWriteLimiter.middleware, requireAdmi
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
         const startInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
         const curDur = normalizeMealBreakDurationMin(row.duracion_min, row.tipo, null, 480);
-        const nowDate = resolveActionNowDate(req.body);
+        const nowDate = resolveActionNowDate(req.body, settings?.timezone);
         const ext = computeExtensionExtraMinutes({
             body: req.body || {},
             currentStartHhMm: startInfo.hhmm,

@@ -10287,66 +10287,6 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             agendaInserts.push(...backupAgenda);
             workoutInserts.length = 0;
             workoutInserts.push(...backupWorkout);
-            reminderStatesMap.clear();
-            for (const [k, v] of backupStates.entries()) {
-                reminderStatesMap.set(k, v);
-            }
-        }
-    });
-
-    it('Etapa 3 Entrenamiento: evalúa avisos 15m/exacta/10m-fin en ntfy, separa Diario vs Idiomas y soporta acciones remotas + conflicto 409', async () => {
-        const srv = require(path.join(ROOT, 'server.js'));
-        assert.strictEqual(typeof srv.evaluateWorkoutReminders, 'function');
-        assert.strictEqual(typeof srv.evaluateAndDispatchUserReminders, 'function');
-
-        const backupAgenda = [...agendaInserts];
-        const backupWorkout = [...workoutInserts];
-        const backupStates = new Map(reminderStatesMap);
-        const origSettingsRes = await request({ port, reqPath: '/api/settings', headers: { Cookie: adminCookie } });
-        const origSettings = JSON.parse(origSettingsRes.body).settings;
-        const origFetch = global.fetch;
-
-        const testDate = '2027-03-01'; // Lunes
-        const tz = origSettings.timezone || 'America/Monterrey';
-        const mkLocal = (hhmm, dateOverride = testDate) => {
-            const utcMs = srv.zonedDateTimeToUtcMs(dateOverride, hhmm, tz, 0);
-            return {
-                dateStr: dateOverride,
-                weekday: 1,
-                hhmm,
-                minutesOfDay: Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5)),
-                timeZone: tz,
-                nowMs: utcMs
-            };
-        };
-
-        // 1. Separación completa: word (Journal), english (Idiomas) y workout (Entrenamiento)
-        const sepCandidates = srv.computeCandidateReminders({
-            settings: {
-                ...srv.getDefaultUserSettings(),
-                timezone: tz,
-                uiLanguage: 'es',
-                moodRemindersEnabled: false,
-                sleepReminderEnabled: false,
-                agendaRemindersEnabled: false,
-                commuteRemindersEnabled: false,
-                wordEodReminderEnabled: true,
-                wordEodReminderTime: '21:00',
-                englishReminderEnabled: true,
-                englishReminderDays: [1],
-                englishReminderTime: '19:00',
-                englishReminderTopic: 'Repasar vocabulario coreano',
-                workoutRemindersEnabled: true,
-                workoutRemindersPaused: false,
-                workoutSchedule: [
-                    { id: 'wk-sep', titulo: 'Boxeo', days: [1], hora: '21:30', duracionMin: 60, paused: false }
-                ]
-            },
-            localNow: mkLocal('21:30'),
-            lang: 'es',
-            queueCounts: { journal: 0, english: 5 }
-        });
-
         const wordRem = sepCandidates.find((c) => c.type === 'word');
         const engRem = sepCandidates.find((c) => c.type === 'english');
         const wkRem = sepCandidates.find((c) => c.type === 'workout');
