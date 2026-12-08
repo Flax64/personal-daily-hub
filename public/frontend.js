@@ -13335,6 +13335,25 @@ function normalizeAgendaFixedRoutineEntriesForDate(fechaIso, hoyIso) {
     return { carryOverEntries, dayRoutineEntries };
 }
 
+function buildMidnightCrossPostponeToast(oldFecha, newFecha, newHora) {
+    const oldD = String(oldFecha || '').trim().slice(0, 10);
+    const newD = String(newFecha || '').trim().slice(0, 10);
+    const hhmm = String(newHora || '').trim().slice(0, 5);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(oldD) || !/^\d{4}-\d{2}-\d{2}$/.test(newD) || !hhmm || newD <= oldD) {
+        return '';
+    }
+    if (typeof shiftYmdDateClient === 'function' && newD === shiftYmdDateClient(oldD, 1)) {
+        return tUi(
+            `Postponed to tomorrow (${newD}) at ${hhmm}.`,
+            `Pospuesto para mañana (${newD}) a las ${hhmm}.`
+        );
+    }
+    return tUi(
+        `Postponed to ${newD} at ${hhmm}.`,
+        `Pospuesto para el ${newD} a las ${hhmm}.`
+    );
+}
+
 async function triggerAgendaFixedRoutineAction(entry, actionType, btnEl) {
     if (!entry || !entry.raw) return;
     const raw = entry.raw;
@@ -13372,7 +13391,14 @@ async function triggerAgendaFixedRoutineAction(entry, actionType, btnEl) {
                     finish: tUi('Workout completed!', '¡Entrenamiento completado!'),
                     postpone: tUi('Postponed +15 min.', 'Pospuesto +15 min.')
                 };
-                showToast('ok', okLabels[actionType] || tUi('Updated.', 'Actualizado.'));
+                const crossToast = actionType === 'postpone'
+                    ? buildMidnightCrossPostponeToast(
+                        resData?.previousFecha || raw.fechaOriginal || raw.fecha,
+                        resData?.newFecha || resData?.item?.fecha,
+                        resData?.newHora || resData?.item?.hora
+                    )
+                    : '';
+                showToast('ok', crossToast || okLabels[actionType] || tUi('Updated.', 'Actualizado.'));
             }
         } catch (err) {
             if (handleActiveSessionConflictError(err)) {
@@ -14978,8 +15004,8 @@ function posponerAgendaItem(item, { days = null, targetDate = '', offsetMinutes 
                         `Task postponed to ${newHora} and ${cascadedCount} ${cascadedCount === 1 ? 'upcoming activity' : 'upcoming activities'} shifted.`,
                         `Tarea pospuesta a ${newHora} y ${cascadedCount} ${cascadedCount === 1 ? 'actividad siguiente recorrida' : 'actividades siguientes recorridas'}.`
                     ));
-                } else if (newFecha && newFecha !== item.fecha) {
-                    showToast('ok', tUi(
+                } else if (newFecha && item.fecha && newFecha > item.fecha) {
+                    showToast('ok', buildMidnightCrossPostponeToast(item.fecha, newFecha, newHora) || tUi(
                         `Activity postponed to ${newFecha} at ${newHora}.`,
                         `Actividad pospuesta al ${newFecha} a las ${newHora}.`
                     ));
@@ -18946,7 +18972,7 @@ function renderReminderTray(data) {
         }
 
         if (reminder.type === 'workout') {
-            if (reminder.workoutStage === 'ending') {
+            if (reminder.workoutStage === 'ending' || reminder.workoutStage === 'ended') {
                 const finishBtn = document.createElement('button');
                 finishBtn.type = 'button';
                 finishBtn.className = 'reminder-btn done';
@@ -19014,7 +19040,7 @@ function renderReminderTray(data) {
             actions.appendChild(doneBtn);
 
             const mealExtTarget = reminder.refId || reminder.mealTargetId;
-            if (reminder.mealStage === 'ending' && mealExtTarget && /^\d+$/.test(String(mealExtTarget))) {
+            if ((reminder.mealStage === 'ending' || reminder.mealStage === 'ended') && mealExtTarget && /^\d+$/.test(String(mealExtTarget))) {
                 [5, 10].forEach((extMins) => {
                     const extBtn = document.createElement('button');
                     extBtn.type = 'button';
@@ -19189,7 +19215,14 @@ function runWorkoutTrayAction(reminder, action, minutes = 0, triggerBtn = null, 
                 tray.hidden = true;
             }
             if (!notifyOverrunDominoIfAny(resData)) {
-                showToast('ok', tServer(resData?.message || 'Workout updated.'));
+                const crossToast = action === 'snooze'
+                    ? buildMidnightCrossPostponeToast(
+                        resData?.previousFecha || reminder.targetDate,
+                        resData?.newFecha || resData?.item?.fecha,
+                        resData?.newHora || resData?.item?.hora
+                    )
+                    : '';
+                showToast('ok', crossToast || tServer(resData?.message || 'Workout updated.'));
                 if (typeof cargarWorkoutVista === 'function') {
                     cargarWorkoutVista({ silent: true });
                 }
@@ -19248,7 +19281,14 @@ function runMealBreakTrayAction(reminder, action, minutes = 0, triggerBtn = null
                 tray.hidden = true;
             }
             if (!notifyOverrunDominoIfAny(resData)) {
-                showToast('ok', tServer(resData?.message || 'Meal/break updated.'));
+                const crossToast = action === 'snooze'
+                    ? buildMidnightCrossPostponeToast(
+                        resData?.previousFecha || reminder.targetDate,
+                        resData?.newFecha || resData?.item?.fecha,
+                        resData?.newHora || resData?.item?.hora
+                    )
+                    : '';
+                showToast('ok', crossToast || tServer(resData?.message || 'Meal/break updated.'));
                 if (typeof cargarMealsVista === 'function') {
                     cargarMealsVista({ silent: true });
                 }
@@ -19346,8 +19386,8 @@ function snoozeOrDismissReminder(reminder, action, minutes, triggerBtn) {
                             `Task postponed to ${resData.newHora} and ${cascadedCount} ${cascadedCount === 1 ? 'upcoming activity' : 'upcoming activities'} shifted.`,
                             `Tarea pospuesta a ${resData.newHora} y ${cascadedCount} ${cascadedCount === 1 ? 'actividad siguiente recorrida' : 'actividades siguientes recorridas'}.`
                         ));
-                    } else if (resData.newFecha && reminder.targetDate && resData.newFecha !== reminder.targetDate) {
-                        showToast('ok', tUi(
+                    } else if (resData.newFecha && reminder.targetDate && resData.newFecha > reminder.targetDate) {
+                        showToast('ok', buildMidnightCrossPostponeToast(reminder.targetDate, resData.newFecha, resData.newHora) || tUi(
                             `Task moved +${minutes} min (now ${resData.newFecha} at ${resData.newHora}).`,
                             `Tarea recorrida +${minutes} min (ahora el ${resData.newFecha} a las ${resData.newHora}).`
                         ));
@@ -27177,6 +27217,13 @@ async function submitWorkoutMutation({ url, method = 'POST', body = {}, btnEl = 
                     toastMsg = data.workoutSkipped
                         ? tUi('Agenda kept intact and today\'s workout marked as skipped.', 'Agenda intacta y entrenamiento de hoy marcado como omitido.')
                         : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
+                } else {
+                    const crossToast = buildMidnightCrossPostponeToast(
+                        data?.previousFecha,
+                        data?.newFecha || data?.item?.fecha,
+                        data?.newHora || data?.item?.hora
+                    );
+                    if (crossToast) toastMsg = crossToast;
                 }
                 if (toastMsg) {
                     showToast('ok', toastMsg);
@@ -28421,6 +28468,13 @@ async function submitMealBreakMutation({ url, method = 'POST', body = {}, btnEl 
                     toastMsg = data.breakSkipped
                         ? tUi('Agenda kept intact and today\'s break/nap skipped.', 'Agenda intacta y break/siesta omitido hoy.')
                         : tUi('Agenda kept intact without changes.', 'Agenda mantenida intacta sin cambios.');
+                } else {
+                    const crossToast = buildMidnightCrossPostponeToast(
+                        data?.previousFecha,
+                        data?.newFecha || data?.item?.fecha,
+                        data?.newHora || data?.item?.hora
+                    );
+                    if (crossToast) toastMsg = crossToast;
                 }
                 if (toastMsg) {
                     showToast('ok', toastMsg);

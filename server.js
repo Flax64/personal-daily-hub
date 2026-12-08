@@ -4379,7 +4379,7 @@ function computePostponedAgendaDateTime({
     nowDate = new Date(),
     timeZone = '',
     categoria = 'personal',
-    fromNow = false
+    fromNow = null
 } = {}) {
     const nowDt = nowDate instanceof Date ? nowDate : new Date(nowDate ?? Date.now());
     let todayIso = '';
@@ -4421,7 +4421,7 @@ function computePostponedAgendaDateTime({
     const hMatch = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(currentHora || '').trim());
     const scheduledMinutes = hMatch ? (Number(hMatch[1]) * 60 + Number(hMatch[2])) : (9 * 60);
 
-    const usedNowBase = Boolean(fromNow) || cleanFecha <= todayIso;
+    const usedNowBase = fromNow === false ? false : (Boolean(fromNow) || cleanFecha <= todayIso);
     const baseFecha = usedNowBase ? todayIso : cleanFecha;
     const baseMinutes = usedNowBase ? nowMinutesOfDay : scheduledMinutes;
 
@@ -5762,7 +5762,41 @@ function resolveActionNowDate(body = null, timeZone = 'America/Monterrey') {
     return new Date();
 }
 
-async function clearWorkoutEndingReminders(queryFn, userId, workoutId, fecha, extraTemplateId = null) {
+function dedupeRowsById(rows = []) {
+    const out = [];
+    const seenIds = new Set();
+    for (const row of (Array.isArray(rows) ? rows : [])) {
+        if (!row || typeof row !== 'object') continue;
+        const rawId = row.id;
+        if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+            const idKey = String(rawId).trim();
+            if (seenIds.has(idKey)) continue;
+            seenIds.add(idKey);
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+async function clearAgendaReminders(queryFn, agendaId, { userId = 1 } = {}) {
+    const numId = Number(agendaId);
+    if (!Number.isInteger(numId) || numId <= 0) return;
+    const uid = Number(userId) || 1;
+    await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [numId]);
+    for (const pattern of [
+        `agenda:${numId}:%`,
+        `agenda-end:${numId}:%`,
+        `task-pending:${numId}:%`,
+        `task-inprog:${numId}:%`
+    ]) {
+        await queryFn(
+            "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'agenda' AND clave_unica LIKE ?",
+            [uid, pattern]
+        );
+    }
+}
+
+async function clearWorkoutEndingReminders(queryFn, userId, workoutId, fecha, extraTemplateId = null, extraFechas = []) {
     const uid = Number(userId) || 1;
     const tokens = [];
     if (workoutId) tokens.push(String(Number(workoutId)));
@@ -5771,16 +5805,31 @@ async function clearWorkoutEndingReminders(queryFn, userId, workoutId, fecha, ex
         if (cleanTpl) tokens.push(cleanTpl);
     }
     const cleanFecha = fecha instanceof Date ? fecha.toISOString().slice(0, 10) : String(fecha || '').trim().slice(0, 10);
-    if (!isValidIsoCalendarDate(cleanFecha) || tokens.length === 0) return;
+    const fechaSet = new Set();
+    if (isValidIsoCalendarDate(cleanFecha)) {
+        fechaSet.add(cleanFecha);
+        fechaSet.add(shiftAgendaYmdDaysServer(cleanFecha, 1));
+    }
+    for (const ef of (Array.isArray(extraFechas) ? extraFechas : [])) {
+        const cleanEf = ef instanceof Date ? ef.toISOString().slice(0, 10) : String(ef || '').trim().slice(0, 10);
+        if (isValidIsoCalendarDate(cleanEf)) {
+            fechaSet.add(cleanEf);
+            fechaSet.add(shiftAgendaYmdDaysServer(cleanEf, 1));
+        }
+    }
+    if (fechaSet.size === 0 || tokens.length === 0) return;
     for (const tok of Array.from(new Set(tokens))) {
-        for (const pattern of [
-            `workout-end:${tok}:${cleanFecha}%`,
-            `workout-ending-10m:${tok}:${cleanFecha}%`
-        ]) {
-            await queryFn(
-                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
-                [uid, pattern]
-            );
+        for (const fStr of fechaSet) {
+            for (const pattern of [
+                `workout-end:${tok}:${fStr}%`,
+                `workout-ending-10m:${tok}:${fStr}%`,
+                `workout-ended:${tok}:${fStr}%`
+            ]) {
+                await queryFn(
+                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
+                    [uid, pattern]
+                );
+            }
         }
     }
 }
@@ -5940,7 +5989,7 @@ function computeExtensionExtraMinutes({
             return { errorStatus: 400, errorMessage: 'targetEndTime must use HH:MM format (00:00 - 23:59).' };
         }
         let targetMin = Number(mEnd[1]) * 60 + Number(mEnd[2]);
-        if (targetMin <= currentEndMin && targetMin < startMin && (startMin >= 18 * 60)) {
+        if (targetMin <= currentEndMin && targetMin < (startMin % 1440) && (startMin >= 16 * 60 || currentEndMin >= 1440)) {
             targetMin += 1440;
         }
         if (targetMin <= currentEndMin) {
@@ -7658,7 +7707,7 @@ app.post('/api/agenda/:id/extend', apiWriteLimiter.middleware, requireAdmin, req
         }
 
         await dbQueryAsync('UPDATE RegistrosAgenda SET duracion_min = ? WHERE id = ?', [ext.nextDurationMin, id]);
-        await dbQueryAsync("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+        await clearAgendaReminders(dbQueryAsync, id, { userId: req.user.id });
 
         const updatedItem = enrichAgendaRow({
             ...row,
@@ -7756,14 +7805,15 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
         let cascadedItems = [];
 
         if (hasOffsetMinutes) {
+            const actionNow = resolveActionNowDate(body, settings.timezone);
             const computed = computePostponedAgendaDateTime({
                 currentFecha: origFecha,
                 currentHora: origHora,
                 offsetMinutes: offsetMinutesNum,
-                nowDate: new Date(),
+                nowDate: actionNow,
                 timeZone: settings.timezone,
                 categoria: currentRow.categoria,
-                fromNow: Boolean(body.fromNow)
+                fromNow: body.fromNow !== undefined ? Boolean(body.fromNow) : null
             });
             newFecha = computed.fecha;
             newHora = computed.hora;
@@ -7845,33 +7895,14 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                         'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
                         [finalFecha, finalBloque, finalHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
                     );
-                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                    await clearAgendaReminders(queryTx, id, { userId: req.user.id });
 
                     for (const cItem of cascadePlan.cascadedItems) {
                         await queryTx(
                             'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
                             [cItem.newFecha, cItem.newBloque, cItem.newHora, cItem.id]
                         );
-                        await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [cItem.id]);
-                    }
-
-                    if (computed.usedNowBase) {
-                        const snoozeUntil = new Date(Date.now() + offsetMinutesNum * 60 * 1000);
-                        const snoozeSql = formatMySqlDateTime(snoozeUntil);
-                        const nextAgendaKey = `agenda:${id}:${finalFecha}`;
-                        await queryTx(
-                            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
-                             VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
-                             ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
-                            [
-                                req.user.id,
-                                nextAgendaKey,
-                                id,
-                                String(currentRow.actividad || 'Agenda').slice(0, 140),
-                                '',
-                                snoozeSql
-                            ]
-                        );
+                        await clearAgendaReminders(queryTx, cItem.id, { userId: req.user.id });
                     }
 
                     return {
@@ -7891,24 +7922,48 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                 newBloque = txRes.finalBloque;
                 cascadedItems = txRes.cascadedItems || [];
             } else {
+                const newStartMin = hhmmToMinutes(newHora);
                 const crossDayRes = await withMySqlTransaction(db, async (queryTx) => {
-                    const windowRows = await queryAgendaWindowRows(queryTx, newFecha, newFecha);
-                    const conflictCheck = findAgendaTimeConflict({
-                        id,
-                        fecha: newFecha,
-                        hora: newHora,
-                        duracion_min: currentRow.duracion_min,
-                        estado: nextEstado
-                    }, windowRows);
-                    if (conflictCheck.conflict) {
-                        return { conflictItem: conflictCheck.conflictingItem };
-                    }
-                    if (!isAgendaNonBlockingStatus(nextEstado)) {
-                        const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, newFecha, settings);
-                        const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, newFecha, settings);
-                        const workoutCheck = findWorkoutAndAgendaConflicts({
+                    const nextDayAfterNewIso = shiftAgendaYmdDaysServer(newFecha, 1);
+                    const windowRows = await queryAgendaWindowRows(queryTx, newFecha, nextDayAfterNewIso);
+                    const sameDayNewRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === newFecha);
+                    const nextDayNewRows = windowRows.filter((r) => String(r.fecha || '').slice(0, 10) === nextDayAfterNewIso);
+                    const cascadeWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, nextDayAfterNewIso, settings);
+                    const cascadeMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, nextDayAfterNewIso, settings);
+                    const externalOcc = buildCascadeExternalOccupiedSlots(newFecha, nextDayAfterNewIso, cascadeWorkouts, cascadeMealBreaks);
+
+                    const cascadePlan = computeSameDayCascadePostpone({
+                        targetItem: { ...currentRow, fecha: newFecha, hora: newHora },
+                        newStartMin,
+                        sameDayItems: sameDayNewRows,
+                        nextDayItems: nextDayNewRows,
+                        externalOccupiedSameDay: externalOcc.sameDay,
+                        externalOccupiedNextDay: externalOcc.nextDay
+                    });
+
+                    if (!cascadePlan.applied) {
+                        const conflictCheck = findAgendaTimeConflict({
+                            id,
                             fecha: newFecha,
-                            startMin: hhmmToMinutes(newHora),
+                            hora: newHora,
+                            duracion_min: currentRow.duracion_min,
+                            estado: nextEstado
+                        }, windowRows);
+                        if (conflictCheck.conflict) {
+                            return { conflictItem: conflictCheck.conflictingItem };
+                        }
+                    }
+
+                    const finalFecha = cascadePlan.applied ? cascadePlan.targetFinalFecha : newFecha;
+                    const finalHora = cascadePlan.applied ? cascadePlan.targetFinalHora : newHora;
+                    const finalBloque = cascadePlan.applied ? cascadePlan.targetFinalBloque : newBloque;
+
+                    if (!isAgendaNonBlockingStatus(nextEstado)) {
+                        const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, newFecha, finalFecha, settings);
+                        const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, newFecha, finalFecha, settings);
+                        const workoutCheck = findWorkoutAndAgendaConflicts({
+                            fecha: finalFecha,
+                            startMin: hhmmToMinutes(finalHora),
                             durationMin: currentRow.duracion_min,
                             agendaItems: [],
                             workoutItems: effectiveWorkouts,
@@ -7920,35 +7975,52 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                         if (workoutCheck.mealBreakConflicts.length > 0) {
                             return { conflictItem: workoutCheck.mealBreakConflicts[0] };
                         }
+                        for (const cItem of cascadePlan.cascadedItems) {
+                            const cascCheck = findWorkoutAndAgendaConflicts({
+                                fecha: cItem.newFecha,
+                                startMin: hhmmToMinutes(cItem.newHora),
+                                durationMin: cItem.duracion_min,
+                                agendaItems: [],
+                                workoutItems: effectiveWorkouts,
+                                mealBreakItems: effectiveMealBreaks
+                            });
+                            if (cascCheck.workoutConflicts.length > 0) {
+                                return { conflictItem: cascCheck.workoutConflicts[0] };
+                            }
+                            if (cascCheck.mealBreakConflicts.length > 0) {
+                                return { conflictItem: cascCheck.mealBreakConflicts[0] };
+                            }
+                        }
                     }
                     await queryTx(
                         'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
-                        [newFecha, newBloque, newHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                        [finalFecha, finalBloque, finalHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
                     );
-                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-                    if (computed.usedNowBase) {
-                        const snoozeUntil = new Date(Date.now() + offsetMinutesNum * 60 * 1000);
-                        const snoozeSql = formatMySqlDateTime(snoozeUntil);
-                        const nextAgendaKey = `agenda:${id}:${newFecha}`;
+                    await clearAgendaReminders(queryTx, id, { userId: req.user.id });
+
+                    for (const cItem of cascadePlan.cascadedItems) {
                         await queryTx(
-                            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
-                             VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
-                             ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
-                            [
-                                req.user.id,
-                                nextAgendaKey,
-                                id,
-                                String(currentRow.actividad || 'Agenda').slice(0, 140),
-                                '',
-                                snoozeSql
-                            ]
+                            'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                            [cItem.newFecha, cItem.newBloque, cItem.newHora, cItem.id]
                         );
+                        await clearAgendaReminders(queryTx, cItem.id, { userId: req.user.id });
                     }
-                    return { conflictItem: null };
+
+                    return {
+                        conflictItem: null,
+                        finalFecha,
+                        finalHora,
+                        finalBloque,
+                        cascadedItems: cascadePlan.cascadedItems
+                    };
                 });
                 if (crossDayRes.conflictItem) {
                     return res.status(409).json(buildAgendaConflictResponsePayload(crossDayRes.conflictItem, uiLang));
                 }
+                newFecha = crossDayRes.finalFecha;
+                newHora = crossDayRes.finalHora;
+                newBloque = crossDayRes.finalBloque;
+                cascadedItems = crossDayRes.cascadedItems || [];
             }
         } else {
             if (!newFecha) {
@@ -7990,7 +8062,7 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
                     'UPDATE RegistrosAgenda SET fecha = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
                     [newFecha, nextEstado, nextCompletada, nextEnProgresoDesde, id]
                 );
-                await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                await clearAgendaReminders(queryTx, id, { userId: req.user.id });
                 return { conflictItem: null };
             });
             if (dateShiftRes.conflictItem) {
@@ -8018,7 +8090,10 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             previousFecha: origFecha,
             previousHora: origHora,
             fecha: newFecha,
+            newFecha,
             hora: newHora,
+            newHora,
+            crossedMidnight: Boolean(newFecha && origFecha && newFecha > origFecha),
             bloque: newBloque,
             estado: nextEstado,
             completada: nextCompletada,
@@ -8250,9 +8325,14 @@ async function dismissWorkoutReminders(queryFn, userId, workoutId, fecha, titulo
     const cleanTitle = String(titulo || 'Entrenamiento').slice(0, 140);
     const numId = workoutId ? Number(workoutId) : null;
     const keys = [`workout:${numId || fecha}:${fecha}`];
+    const tokens = [];
+    if (numId) tokens.push(String(numId));
     if (extraTemplateId) {
         const cleanTpl = String(extraTemplateId).replace(/[^a-zA-Z0-9_-]/g, '-');
-        if (cleanTpl) keys.push(`workout:${cleanTpl}:${fecha}`);
+        if (cleanTpl) {
+            keys.push(`workout:${cleanTpl}:${fecha}`);
+            tokens.push(cleanTpl);
+        }
     }
     if (includeEnding && numId) {
         keys.push(`workout-end:${numId}:${fecha}`);
@@ -8268,11 +8348,63 @@ async function dismissWorkoutReminders(queryFn, userId, workoutId, fecha, titulo
     if (numId) {
         await queryFn("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'workout'", [numId]);
     }
+    if (includeEnding && isValidIsoCalendarDate(fecha)) {
+        const fechaCandidates = [fecha, shiftAgendaYmdDaysServer(fecha, 1)];
+        for (const tok of Array.from(new Set(tokens))) {
+            for (const fStr of fechaCandidates) {
+                for (const pattern of [
+                    `workout-ending-10m:${tok}:${fStr}%`,
+                    `workout-ended:${tok}:${fStr}%`
+                ]) {
+                    await queryFn(
+                        "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
+                        [uid, pattern]
+                    );
+                }
+            }
+        }
+    }
 }
 
-async function clearWorkoutReminders(queryFn, workoutId) {
-    if (!workoutId) return;
-    await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'workout'", [Number(workoutId)]);
+async function clearWorkoutReminders(queryFn, workoutId, { userId = 1, fecha = null, previousFecha = null, extraTemplateId = null } = {}) {
+    const uid = Number(userId) || 1;
+    const numId = workoutId ? Number(workoutId) : null;
+    if (numId) {
+        await queryFn("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'workout'", [numId]);
+    }
+    const tokens = [];
+    if (numId) tokens.push(String(numId));
+    if (extraTemplateId) {
+        const cleanTpl = String(extraTemplateId).replace(/[^a-zA-Z0-9_-]/g, '-');
+        if (cleanTpl) tokens.push(cleanTpl);
+    }
+    const fechaSet = new Set();
+    for (const rawF of [fecha, previousFecha]) {
+        const cleanF = rawF instanceof Date ? rawF.toISOString().slice(0, 10) : String(rawF || '').trim().slice(0, 10);
+        if (isValidIsoCalendarDate(cleanF)) {
+            fechaSet.add(cleanF);
+            fechaSet.add(shiftAgendaYmdDaysServer(cleanF, 1));
+        }
+    }
+    if (tokens.length > 0 && fechaSet.size > 0) {
+        for (const tok of Array.from(new Set(tokens))) {
+            for (const fStr of fechaSet) {
+                for (const pattern of [
+                    `workout:${tok}:${fStr}%`,
+                    `workout-pre:${tok}:${fStr}%`,
+                    `workout-start:${tok}:${fStr}%`,
+                    `workout-ending-10m:${tok}:${fStr}%`,
+                    `workout-ended:${tok}:${fStr}%`,
+                    `workout-end:${tok}:${fStr}%`
+                ]) {
+                    await queryFn(
+                        "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
+                        [uid, pattern]
+                    );
+                }
+            }
+        }
+    }
 }
 
 async function resolveWorkoutTargetForAction(queryFn, { rawIdParam, body = {}, userId, settings, allowDefaultFallback = false }) {
@@ -8421,6 +8553,7 @@ async function executeWorkoutScheduleSaveOrPostpone({
     settings,
     existingRow = null,
     excludeTemplateId = null,
+    previousFecha = null,
     targetFecha,
     targetTitulo,
     targetHoraTimeSql,
@@ -8732,7 +8865,12 @@ async function executeWorkoutScheduleSaveOrPostpone({
             } else {
                 savedId = await insertWorkoutRow(queryTx, workoutPayload);
             }
-            await clearWorkoutReminders(queryTx, savedId);
+            await clearWorkoutReminders(queryTx, savedId, {
+                userId,
+                fecha: targetFecha,
+                previousFecha,
+                extraTemplateId: excludeTemplateId
+            });
             const savedRows = await queryTx(WORKOUT_ACTION_SELECT_SQL, [savedId, userId]);
             const enrichedWorkout = enrichWorkoutRow(savedRows[0] || { id: savedId, ...workoutPayload }, Date.now(), settings);
 
@@ -8743,6 +8881,10 @@ async function executeWorkoutScheduleSaveOrPostpone({
                 payload: {
                     ok: true,
                     action: 'shifted_agenda_block',
+                    previousFecha: previousFecha || targetFecha,
+                    newFecha: targetFecha,
+                    newHora: targetHoraHhMm,
+                    crossedMidnight: Boolean(previousFecha && targetFecha > previousFecha),
                     item: enrichedWorkout,
                     shiftedAgendaItems,
                     cascadedCount: shiftedAgendaItems.length
@@ -8772,7 +8914,12 @@ async function executeWorkoutScheduleSaveOrPostpone({
         } else {
             savedId = await insertWorkoutRow(queryTx, workoutPayload);
         }
-        await clearWorkoutReminders(queryTx, savedId);
+        await clearWorkoutReminders(queryTx, savedId, {
+            userId,
+            fecha: targetFecha,
+            previousFecha,
+            extraTemplateId: excludeTemplateId
+        });
         const savedRows = await queryTx(WORKOUT_ACTION_SELECT_SQL, [savedId, userId]);
         const enrichedWorkout = enrichWorkoutRow(savedRows[0] || { id: savedId, ...workoutPayload }, Date.now(), settings);
         return {
@@ -8781,6 +8928,10 @@ async function executeWorkoutScheduleSaveOrPostpone({
             payload: {
                 ok: true,
                 action: existingId ? 'updated' : 'created',
+                previousFecha: previousFecha || targetFecha,
+                newFecha: targetFecha,
+                newHora: targetHoraHhMm,
+                crossedMidnight: Boolean(previousFecha && targetFecha > previousFecha),
                 item: enrichedWorkout
             }
         };
@@ -9420,23 +9571,21 @@ app.post('/api/workout/:id/postpone', apiWriteLimiter.middleware, requireAdmin, 
         const fechaStr = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha).slice(0, 10);
         const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
         let nextTimeInfo = explicitTimeInfo;
+        let nextTargetFecha = fechaStr;
 
         if (hasOffset) {
-            const baseMin = body.fromNow === true
-                ? (() => {
-                    const parts = getLocalNowParts(settings?.timezone);
-                    return parts.hour * 60 + parts.minute;
-                })()
-                : hhmmToMinutes(currentTimeInfo.hhmm);
-            const newStartMin = baseMin + offsetMinutesNum;
-            if (newStartMin >= 1440) {
-                return res.status(400).json({
-                    error: 'Workout postponement cannot cross midnight (23:59).',
-                    message: 'Workout postponement cannot cross midnight (23:59).',
-                    code: 'WORKOUT_MIDNIGHT_CROSS'
-                });
+            let baseFecha = fechaStr;
+            let baseMin = hhmmToMinutes(currentTimeInfo.hhmm);
+            if (body.fromNow === true) {
+                const actionNow = resolveActionNowDate(body, settings?.timezone);
+                const parts = getLocalNowParts(settings?.timezone, actionNow);
+                baseFecha = parts.dateStr || fechaStr;
+                baseMin = parts.hour * 60 + parts.minute;
             }
-            const nextHhMm = formatClockMinutesModServer(newStartMin);
+            const newStartMin = baseMin + offsetMinutesNum;
+            const dayCarry = Math.floor(newStartMin / 1440);
+            nextTargetFecha = dayCarry !== 0 ? shiftAgendaYmdDaysServer(baseFecha, dayCarry) : baseFecha;
+            const nextHhMm = formatClockMinutesModServer(((newStartMin % 1440) + 1440) % 1440);
             nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
         }
 
@@ -9452,7 +9601,8 @@ app.post('/api/workout/:id/postpone', apiWriteLimiter.middleware, requireAdmin, 
             settings,
             existingRow: row.id ? row : null,
             excludeTemplateId: resolved.templateId,
-            targetFecha: fechaStr,
+            previousFecha: fechaStr,
+            targetFecha: nextTargetFecha,
             targetTitulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
             targetHoraTimeSql: nextTimeInfo.timeSql,
             targetHoraHhMm: nextTimeInfo.hhmm,
@@ -9568,20 +9718,25 @@ async function dismissMealBreakReminders(queryFn, userId, mealId, fecha, titulo 
         await queryFn("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'meals'", [numId]);
     }
     if (isValidIsoCalendarDate(fecha)) {
+        const fechaCandidates = [fecha, shiftAgendaYmdDaysServer(fecha, 1)];
         for (const tok of Array.from(new Set(tokens))) {
-            await queryFn(
-                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
-                [uid, `meal-end:${tok}:${fecha}:%`]
-            );
-            await queryFn(
-                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
-                [uid, `meal-ending:${tok}:${fecha}:%`]
-            );
+            for (const fStr of fechaCandidates) {
+                for (const pattern of [
+                    `meal-end:${tok}:${fStr}:%`,
+                    `meal-ending:${tok}:${fStr}:%`,
+                    `meal-ended:${tok}:${fStr}:%`
+                ]) {
+                    await queryFn(
+                        "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                        [uid, pattern]
+                    );
+                }
+            }
         }
     }
 }
 
-async function clearMealBreakReminders(queryFn, mealId, { userId = 1, fecha = null, extraSlotKey = null } = {}) {
+async function clearMealBreakReminders(queryFn, mealId, { userId = 1, fecha = null, previousFecha = null, extraSlotKey = null } = {}) {
     const uid = Number(userId) || 1;
     const numId = mealId ? Number(mealId) : null;
     if (numId) {
@@ -9593,19 +9748,31 @@ async function clearMealBreakReminders(queryFn, mealId, { userId = 1, fecha = nu
         const cleanSlot = String(extraSlotKey).replace(/[^a-zA-Z0-9_-]/g, '-');
         if (cleanSlot) tokens.push(cleanSlot);
     }
-    if (fecha && isValidIsoCalendarDate(fecha)) {
+    const fechaSet = new Set();
+    for (const rawF of [fecha, previousFecha]) {
+        const cleanF = rawF instanceof Date ? rawF.toISOString().slice(0, 10) : String(rawF || '').trim().slice(0, 10);
+        if (isValidIsoCalendarDate(cleanF)) {
+            fechaSet.add(cleanF);
+            fechaSet.add(shiftAgendaYmdDaysServer(cleanF, 1));
+        }
+    }
+    if (tokens.length > 0 && fechaSet.size > 0) {
         for (const tok of Array.from(new Set(tokens))) {
-            for (const pattern of [
-                `meal-end:${tok}:${fecha}:%`,
-                `meal-ending:${tok}:${fecha}:%`,
-                `meal-pre:${tok}:${fecha}:%`,
-                `meal-start:${tok}:${fecha}:%`,
-                `meals:${tok}:${fecha}%`
-            ]) {
-                await queryFn(
-                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
-                    [uid, pattern]
-                );
+            for (const fStr of fechaSet) {
+                for (const pattern of [
+                    `meal-end:${tok}:${fStr}:%`,
+                    `meal-ending:${tok}:${fStr}:%`,
+                    `meal-ended:${tok}:${fStr}:%`,
+                    `meal-pre:${tok}:${fStr}:%`,
+                    `meal-start:${tok}:${fStr}:%`,
+                    `meals:${tok}:${fStr}%`,
+                    `meal:${tok}:${fStr}%`
+                ]) {
+                    await queryFn(
+                        "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                        [uid, pattern]
+                    );
+                }
             }
         }
     }
@@ -9721,6 +9888,7 @@ async function executeMealBreakSaveOrPostpone({
     userId,
     settings,
     existingRow = null,
+    previousFecha = null,
     targetFecha,
     targetTipo,
     targetSlotClave = null,
@@ -9731,6 +9899,7 @@ async function executeMealBreakSaveOrPostpone({
     targetEstado,
     targetNotas,
     preserveTimingFields = false,
+    overrideHoraInicioReal = undefined,
     conflictResolution = 'ask',
     skipBreakOnKeepAgenda = false
 }) {
@@ -9753,7 +9922,7 @@ async function executeMealBreakSaveOrPostpone({
         const filteredMealsBreaks = effectiveMealBreaks.filter((m) => {
             if (existingId && Number(m.id) === existingId) return false;
             if (excludeVirtualId && String(m.id) === excludeVirtualId) return false;
-            if (cleanSlotClave && m.fecha === targetFecha && String(m.slot_clave || '').toLowerCase() === cleanSlotClave.toLowerCase()) {
+            if (cleanSlotClave && (!previousFecha || previousFecha === targetFecha) && m.fecha === targetFecha && String(m.slot_clave || '').toLowerCase() === cleanSlotClave.toLowerCase()) {
                 return false;
             }
             return true;
@@ -10014,7 +10183,9 @@ async function executeMealBreakSaveOrPostpone({
                 hora_programada: targetHoraTimeSql,
                 duracion_min: targetDurMin,
                 estado: targetEstado,
-                hora_inicio_real: preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null,
+                hora_inicio_real: overrideHoraInicioReal !== undefined
+                    ? overrideHoraInicioReal
+                    : (preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null),
                 hora_fin_real: preserveTimingFields ? (existingRow?.hora_fin_real || null) : null,
                 notas: targetNotas
             };
@@ -10027,6 +10198,7 @@ async function executeMealBreakSaveOrPostpone({
             await clearMealBreakReminders(queryTx, savedId, {
                 userId,
                 fecha: targetFecha,
+                previousFecha,
                 extraSlotKey: cleanSlotClave
             });
             const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
@@ -10039,6 +10211,10 @@ async function executeMealBreakSaveOrPostpone({
                 payload: {
                     ok: true,
                     action: 'shifted_agenda_block',
+                    previousFecha: previousFecha || targetFecha,
+                    newFecha: targetFecha,
+                    newHora: targetHoraHhMm,
+                    crossedMidnight: Boolean(previousFecha && targetFecha > previousFecha),
                     item: enrichedItem,
                     shiftedAgendaItems,
                     cascadedCount: shiftedAgendaItems.length
@@ -10055,7 +10231,9 @@ async function executeMealBreakSaveOrPostpone({
             hora_programada: targetHoraTimeSql,
             duracion_min: targetDurMin,
             estado: targetEstado,
-            hora_inicio_real: preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null,
+            hora_inicio_real: overrideHoraInicioReal !== undefined
+                ? overrideHoraInicioReal
+                : (preserveTimingFields ? (existingRow?.hora_inicio_real || null) : null),
             hora_fin_real: preserveTimingFields ? (existingRow?.hora_fin_real || null) : null,
             notas: targetNotas
         };
@@ -10068,6 +10246,7 @@ async function executeMealBreakSaveOrPostpone({
         await clearMealBreakReminders(queryTx, savedId, {
             userId,
             fecha: targetFecha,
+            previousFecha,
             extraSlotKey: cleanSlotClave
         });
         const savedRows = await queryTx(MEAL_BREAK_ACTION_SELECT_SQL, [savedId, userId]);
@@ -10079,6 +10258,10 @@ async function executeMealBreakSaveOrPostpone({
             payload: {
                 ok: true,
                 action: existingId ? 'updated' : 'created',
+                previousFecha: previousFecha || targetFecha,
+                newFecha: targetFecha,
+                newHora: targetHoraHhMm,
+                crossedMidnight: Boolean(previousFecha && targetFecha > previousFecha),
                 item: enrichedItem
             }
         };
@@ -10473,18 +10656,12 @@ app.post('/api/meals-breaks/:id/extend', apiWriteLimiter.middleware, requireAdmi
         };
         await updateMealBreakRowById(dbQueryAsync, mealId, req.user.id, nextData);
 
-        const tokens = [String(mealId)];
-        if (nextData.slot_clave) {
-            tokens.push(String(nextData.slot_clave).replace(/[^a-zA-Z0-9_-]/g, '-'));
-        }
-        for (const tok of Array.from(new Set(tokens))) {
-            for (const pattern of [`meal-end:${tok}:${fechaStr}:%`, `meal-ending:${tok}:${fechaStr}:%`]) {
-                await dbQueryAsync(
-                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
-                    [req.user.id, pattern]
-                );
-            }
-        }
+        await clearMealBreakReminders(dbQueryAsync, mealId, {
+            userId: req.user.id,
+            fecha: fechaStr,
+            previousFecha: shiftAgendaYmdDaysServer(fechaStr, 1),
+            extraSlotKey: nextData.slot_clave
+        });
 
         const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, req.user.id]);
         const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
@@ -10572,29 +10749,19 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
         let nextTargetFecha = fechaStr;
 
         if (hasOffset) {
-            const baseMin = body.fromNow === true
-                ? (() => {
-                    const parts = getLocalNowParts(settings?.timezone);
-                    return parts.hour * 60 + parts.minute;
-                })()
-                : hhmmToMinutes(currentTimeInfo.hhmm);
-            const newStartMin = baseMin + offsetMinutesNum;
-            if (newStartMin >= 1440) {
-                if (prevEstado !== 'en_progreso') {
-                    return res.status(400).json({
-                        error: 'Meal/break postponement cannot cross midnight (23:59).',
-                        message: 'Meal/break postponement cannot cross midnight (23:59).',
-                        code: 'MEAL_BREAK_MIDNIGHT_CROSS'
-                    });
-                }
-                const dayCarry = Math.floor(newStartMin / 1440);
-                nextTargetFecha = shiftAgendaYmdDaysServer(fechaStr, dayCarry);
-                const nextHhMm = formatClockMinutesModServer(newStartMin % 1440);
-                nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
-            } else {
-                const nextHhMm = formatClockMinutesModServer(newStartMin);
-                nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
+            let baseFecha = fechaStr;
+            let baseMin = hhmmToMinutes(currentTimeInfo.hhmm);
+            if (body.fromNow === true) {
+                const actionNow = resolveActionNowDate(body, settings?.timezone);
+                const parts = getLocalNowParts(settings?.timezone, actionNow);
+                baseFecha = parts.dateStr || fechaStr;
+                baseMin = parts.hour * 60 + parts.minute;
             }
+            const newStartMin = baseMin + offsetMinutesNum;
+            const dayCarry = Math.floor(newStartMin / 1440);
+            nextTargetFecha = dayCarry !== 0 ? shiftAgendaYmdDaysServer(baseFecha, dayCarry) : baseFecha;
+            const nextHhMm = formatClockMinutesModServer(((newStartMin % 1440) + 1440) % 1440);
+            nextTimeInfo = { hhmm: nextHhMm, timeSql: `${nextHhMm}:00` };
         }
 
         let duracionMin = normalizeMealBreakDurationMin(
@@ -10618,11 +10785,15 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
             duracionMin = durRes.duracion_min;
         }
         const nextEstado = prevEstado === 'omitido' && row.tipo !== 'meal' ? 'programado' : prevEstado;
+        const updatedRealStartSql = prevEstado === 'en_progreso'
+            ? formatMySqlDateTime(new Date(zonedDateTimeToUtcMs(nextTargetFecha, nextTimeInfo.hhmm, settings?.timezone || 'America/Monterrey', 0)))
+            : undefined;
 
         const outcome = await executeMealBreakSaveOrPostpone({
             userId: req.user.id,
             settings,
             existingRow: row.id ? row : null,
+            previousFecha: fechaStr,
             targetFecha: nextTargetFecha,
             targetTipo: row.tipo,
             targetSlotClave: row.slot_clave || resolved.slotClave || null,
@@ -10633,6 +10804,7 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
             targetEstado: nextEstado,
             targetNotas: row.notas ?? null,
             preserveTimingFields: prevEstado === 'en_progreso',
+            overrideHoraInicioReal: updatedRealStartSql,
             conflictResolution: rawResolution,
             skipBreakOnKeepAgenda: body.skipBreakOnKeepAgenda === true || body.skipBreakOnKeepAgenda === 'true'
         });
@@ -13621,7 +13793,7 @@ function evaluateWorkoutReminders({
     }
 
     const lang = normalizeUiLang(uiLang || settings?.uiLanguage, 'en');
-    const tz = settings?.timezone || 'America/Monterrey';
+    const tz = validateTimeZoneName(localNow?.timeZone || settings?.timezone, process.env.TZ || 'America/Monterrey') || 'America/Monterrey';
     const effectiveNowMs = (nowMs !== null && nowMs !== undefined && typeof nowMs !== 'boolean' && Number.isFinite(Number(nowMs)))
         ? Number(nowMs)
         : resolveLocalNowEpochMs(localNow, tz);
@@ -13631,6 +13803,8 @@ function evaluateWorkoutReminders({
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
         return [];
     }
+    const yesterdayStr = shiftAgendaYmdDaysServer(dateStr, -1);
+    const tomorrowStr = shiftAgendaYmdDaysServer(dateStr, 1);
 
     const defaultDur = resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60);
     const rawTpls = Array.isArray(scheduledTemplates) && scheduledTemplates.length > 0
@@ -13639,7 +13813,7 @@ function evaluateWorkoutReminders({
     const normalizedTpls = sanitizeWorkoutSchedule(rawTpls, defaultDur);
     const tplById = new Map(normalizedTpls.map((t) => [String(t.id), t]));
 
-    const rawSessions = Array.isArray(todaySessions) ? todaySessions : [];
+    const rawSessions = dedupeRowsById(Array.isArray(todaySessions) ? todaySessions : []);
     const effectiveList = buildEffectiveWorkoutsForRange({
         dbRows: rawSessions,
         settings: {
@@ -13647,8 +13821,8 @@ function evaluateWorkoutReminders({
             workoutDefaultDurationMin: defaultDur,
             workoutSchedule: normalizedTpls
         },
-        beginDate: dateStr,
-        endDate: dateStr,
+        beginDate: yesterdayStr,
+        endDate: tomorrowStr,
         userId: Number(settings?.userId) || 1,
         nowMs: effectiveNowMs
     });
@@ -13684,6 +13858,7 @@ function evaluateWorkoutReminders({
         }
 
         const sFecha = String(session.fecha || dateStr).trim().slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(sFecha)) continue;
         const numericId = Number.isInteger(Number(session.id)) && Number(session.id) > 0
             ? Number(session.id)
             : null;
@@ -13703,7 +13878,7 @@ function evaluateWorkoutReminders({
         const duracion = normalizeWorkoutDurationMin(session.duracion_programada_min ?? session.duracionMin, defaultDur, 480);
 
         if (estado === 'programado') {
-            if (sFecha !== dateStr || !/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
+            if (!/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
             const startMs = zonedDateTimeToUtcMs(sFecha, hora, tz, 0);
             if (!Number.isFinite(startMs)) continue;
 
@@ -13741,15 +13916,17 @@ function evaluateWorkoutReminders({
                 });
             }
         } else if (estado === 'en_progreso') {
-            if (duracion <= 10) continue;
             const rawStartStr = serializeAgendaDateTime(session.hora_inicio_real || session.en_progreso_desde);
-            const startRealMs = parseServerDateTimeMs(rawStartStr);
+            const parsedStart = parseServerDateTimeMs(rawStartStr);
+            const startRealMs = Number.isFinite(parsedStart)
+                ? parsedStart
+                : (/^[0-2]\d:[0-5]\d$/.test(hora) ? zonedDateTimeToUtcMs(sFecha, hora, tz, 0) : NaN);
             if (!Number.isFinite(startRealMs)) continue;
             const pausedMs = Math.max(0, Number(session.segundos_pausados) || 0) * 1000;
-            const elapsedMs = Math.max(0, (effectiveNowMs - startRealMs) - pausedMs);
-            const remainingMs = (duracion * 60 * 1000) - elapsedMs;
+            const endRealMs = startRealMs + (duracion * 60 * 1000) + pausedMs;
+            const remainingMs = endRealMs - effectiveNowMs;
 
-            if (remainingMs > 0 && remainingMs <= 10 * 60 * 1000) {
+            if (duracion > 10 && remainingMs > 0 && remainingMs <= 10 * 60 * 1000) {
                 const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
                 out.push({
                     key: `workout-ending-10m:${idOrTpl}:${sFecha}`,
@@ -13760,6 +13937,26 @@ function evaluateWorkoutReminders({
                     workoutTargetId,
                     title: tServer(lang, 'workout.ending_title', { titulo }),
                     message: tServer(lang, 'workout.ending_message', { titulo, remainingMin }),
+                    targetView: 'workout',
+                    targetDate: sFecha,
+                    targetTime: hora,
+                    canSnooze: false,
+                    canComplete: false
+                });
+            } else if (remainingMs <= 0 && remainingMs >= -60 * 60 * 1000) {
+                const endHHMM = getLocalNowParts(tz, new Date(endRealMs)).hhmm;
+                const endUtcMin = Math.floor(endRealMs / 60000);
+                const endedKey = `workout-ended:${idOrTpl}:${sFecha}:${endUtcMin}`;
+                out.push({
+                    key: endedKey,
+                    ackKey: endedKey,
+                    type: 'workout',
+                    workoutStage: 'ended',
+                    endHora: endHHMM,
+                    refId: numericId,
+                    workoutTargetId,
+                    title: tServer(lang, 'workout.ended_title', { titulo }),
+                    message: tServer(lang, 'workout.ended_message', { titulo, endHHMM, duracion }),
                     targetView: 'workout',
                     targetDate: sFecha,
                     targetTime: hora,
@@ -13785,7 +13982,7 @@ function evaluateMealBreakReminders({
     }
 
     const lang = normalizeUiLang(uiLang || settings?.uiLanguage, 'en');
-    const tz = settings?.timezone || 'America/Monterrey';
+    const tz = validateTimeZoneName(localNow?.timeZone || settings?.timezone, process.env.TZ || 'America/Monterrey') || 'America/Monterrey';
     const effectiveNowMs = (nowMs !== null && nowMs !== undefined && typeof nowMs !== 'boolean' && Number.isFinite(Number(nowMs)))
         ? Number(nowMs)
         : resolveLocalNowEpochMs(localNow, tz);
@@ -13795,12 +13992,15 @@ function evaluateMealBreakReminders({
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
         return [];
     }
+    const yesterdayStr = shiftAgendaYmdDaysServer(dateStr, -1);
+    const tomorrowStr = shiftAgendaYmdDaysServer(dateStr, 1);
 
+    const rawItems = dedupeRowsById(Array.isArray(todayItems) ? todayItems : []);
     const effectiveList = buildEffectiveMealsBreaksForRange({
-        dbRows: Array.isArray(todayItems) ? todayItems : [],
+        dbRows: rawItems,
         settings,
-        beginDate: dateStr,
-        endDate: dateStr,
+        beginDate: yesterdayStr,
+        endDate: tomorrowStr,
         userId: Number(settings?.userId) || 1,
         includeUnconfiguredMandatoryMeals: true
     });
@@ -13817,7 +14017,7 @@ function evaluateMealBreakReminders({
         if (estado !== 'programado' && estado !== 'en_progreso') continue;
 
         const sFecha = String(item.fecha || dateStr).trim().slice(0, 10);
-        if (sFecha !== dateStr) continue;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(sFecha)) continue;
 
         const hora = String(item.hora || item.hora_programada || '').trim().slice(0, 5);
         if (!/^[0-2]\d:[0-5]\d$/.test(hora)) continue;
@@ -13841,25 +14041,51 @@ function evaluateMealBreakReminders({
         const duracion = normalizeMealBreakDurationMin(item.duracion_min, item.tipo, null, 480);
         const ackKey = `meals:${idOrSlot}:${sFecha}`;
 
-        let activeStartMs = schedStartMs;
-        let endHHMM = item.hora_fin || item.endHora || formatClockMinutesModServer(hhmmToMinutes(hora) + duracion);
+        let startMs = schedStartMs;
         if (estado === 'en_progreso' && item.hora_inicio_real) {
             const realStartMs = parseServerDateTimeMs(serializeAgendaDateTime(item.hora_inicio_real));
             if (Number.isFinite(realStartMs)) {
-                activeStartMs = realStartMs;
-                endHHMM = getLocalNowParts(tz, new Date(activeStartMs + duracion * 60 * 1000)).hhmm;
+                startMs = realStartMs;
             }
         }
-        const activeEndMs = activeStartMs + duracion * 60 * 1000;
+        const endMs = startMs + duracion * 60 * 1000;
+        const endHHMM = getLocalNowParts(tz, new Date(endMs)).hhmm;
+        const endUtcMin = Math.floor(endMs / 60000);
+        const kindKey = item.tipo === 'meal' ? 'meals.kind.meal' : (item.tipo === 'nap' ? 'meals.kind.nap' : 'meals.kind.break');
+
+        const isEndedWindow = Number.isFinite(endMs) &&
+            effectiveNowMs >= endMs &&
+            effectiveNowMs <= (endMs + 60 * 60 * 1000);
 
         const isEndingWindow = leadMin > 0 &&
             duracion > leadMin &&
-            Number.isFinite(activeEndMs) &&
-            effectiveNowMs >= (activeEndMs - leadMin * 60 * 1000) &&
-            effectiveNowMs < activeEndMs;
+            Number.isFinite(endMs) &&
+            effectiveNowMs >= (endMs - leadMin * 60 * 1000) &&
+            effectiveNowMs < endMs;
 
-        if (isEndingWindow) {
-            const kindKey = item.tipo === 'meal' ? 'meals.kind.meal' : (item.tipo === 'nap' ? 'meals.kind.nap' : 'meals.kind.break');
+        if (isEndedWindow) {
+            const endedKey = `meal-ended:${idOrSlot}:${sFecha}:${endUtcMin}`;
+            out.push({
+                key: endedKey,
+                ackKey: endedKey,
+                type: 'meals',
+                mealKind: item.tipo,
+                mealStage: 'ended',
+                endHora: endHHMM,
+                refId: numericId,
+                mealTargetId,
+                title: tServer(lang, 'meals.ended_title', {
+                    kind: tServer(lang, kindKey),
+                    titulo
+                }),
+                message: tServer(lang, 'meals.ended_message', { titulo, endHHMM, duracion }),
+                targetView: 'meals',
+                targetDate: sFecha,
+                targetTime: hora,
+                canSnooze: true,
+                canComplete: true
+            });
+        } else if (isEndingWindow) {
             out.push({
                 key: `meal-ending:${idOrSlot}:${sFecha}:${endHHMM}:m${leadMin}`,
                 ackKey: `meal-end:${idOrSlot}:${sFecha}:${endHHMM}`,
@@ -13883,9 +14109,13 @@ function evaluateMealBreakReminders({
                 canComplete: true
             });
         } else if (estado === 'programado') {
-            if ((item.tipo === 'meal' || item.tipo === 'nap') && effectiveNowMs >= schedStartMs - 15 * 60 * 1000 && effectiveNowMs < schedStartMs) {
-                const titleKey = item.tipo === 'nap' ? 'meals.nap_pre_title' : 'meals.meal_pre_title';
-                const msgKey = item.tipo === 'nap' ? 'meals.nap_pre_message' : 'meals.meal_pre_message';
+            if (effectiveNowMs >= startMs - 15 * 60 * 1000 && effectiveNowMs < startMs) {
+                const titleKey = item.tipo === 'meal'
+                    ? 'meals.meal_pre_title'
+                    : (item.tipo === 'nap' ? 'meals.nap_pre_title' : 'meals.break_pre_title');
+                const msgKey = item.tipo === 'meal'
+                    ? 'meals.meal_pre_message'
+                    : (item.tipo === 'nap' ? 'meals.nap_pre_message' : 'meals.break_pre_message');
                 out.push({
                     key: `meal-pre:${idOrSlot}:${sFecha}:${hora}`,
                     ackKey,
@@ -13902,7 +14132,7 @@ function evaluateMealBreakReminders({
                     canSnooze: true,
                     canComplete: false
                 });
-            } else if (effectiveNowMs >= schedStartMs && effectiveNowMs <= schedStartMs + 30 * 60 * 1000 && effectiveNowMs < activeEndMs) {
+            } else if (effectiveNowMs >= startMs && effectiveNowMs <= startMs + 30 * 60 * 1000 && effectiveNowMs < endMs) {
                 const titleKey = item.tipo === 'meal'
                     ? 'meals.meal_start_title'
                     : (item.tipo === 'nap' ? 'meals.nap_start_title' : 'meals.break_start_title');
@@ -13951,7 +14181,7 @@ function computeCandidateReminders({
     const attachMeta = (item) => {
         const actions = [];
         if (item.type === 'workout') {
-            if (item.workoutStage === 'ending') {
+            if (item.workoutStage === 'ending' || item.workoutStage === 'ended') {
                 actions.push(
                     { id: 'finish_workout', label: tServer(uiLang, 'action.finish_now') },
                     { id: 'ack', label: tServer(uiLang, 'action.ok') }
@@ -14290,7 +14520,14 @@ function computeCandidateReminders({
 
             const itemDate = item.fecha ? String(item.fecha).slice(0, 10) : dateStr;
             const itemTime = String(item.hora || '09:00').slice(0, 5);
-            const eventStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
+            const schedStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
+            let eventStartMs = schedStartMs;
+            if (estado === 'in_progress' && item.en_progreso_desde) {
+                const realStartMs = parseServerDateTimeMs(serializeAgendaDateTime(item.en_progreso_desde));
+                if (Number.isFinite(realStartMs) && Math.abs(realStartMs - schedStartMs) <= 18 * 3600 * 1000) {
+                    eventStartMs = realStartMs;
+                }
+            }
             const endMs = eventStartMs + durMin * 60 * 1000;
 
             if (evalNowMs < endMs || evalNowMs > (endMs + END_DURATION_WINDOW_MS)) {
@@ -14299,7 +14536,10 @@ function computeCandidateReminders({
 
             durationEndActiveIds.add(Number(item.id));
             if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
-            const endHora = formatClockMinutesModServer(hhmmToMinutes(itemTime) + durMin);
+            const startHoraDisplay = eventStartMs === schedStartMs
+                ? itemTime
+                : getLocalNowParts(evalTz, new Date(eventStartMs)).hhmm;
+            const endHora = getLocalNowParts(evalTz, new Date(endMs)).hhmm;
             const splitParts = splitAgendaTitleAndDescription(item.actividad, item.titulo, item.descripcion);
             const actDisplay = String(splitParts.titulo || item.actividad || tServer(uiLang, 'agenda.default_task_name')).trim();
             const endKey = `agenda-end:${item.id}:${itemDate}:${itemTime}:${durMin}`;
@@ -14315,7 +14555,7 @@ function computeCandidateReminders({
                 refId: item.id,
                 title: tServer(uiLang, 'agenda.duration_end_title', { activity: actDisplay.slice(0, 95) }),
                 message: tServer(uiLang, 'agenda.duration_end_message', {
-                    startHora: itemTime,
+                    startHora: startHoraDisplay,
                     endHora,
                     durationMin: durMin
                 }),
@@ -15035,7 +15275,7 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
                 };
             };
 
-            if (reminder.workoutStage === 'ending') {
+            if (reminder.workoutStage === 'ending' || reminder.workoutStage === 'ended') {
                 actions.push(
                     buildWorkoutNtfyHttpAction({
                         label: tServer(uiLang, 'action.finish_now'),
@@ -15324,7 +15564,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
     const yesterdayStr = getDateStrDaysAgo(localNow.dateStr, 1);
     const tomorrowStr = getDateStrDaysAgo(localNow.dateStr, -1);
 
-    const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, workoutRows, mealBreakRows, stateRows] = await Promise.all([
+    const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, workoutRows, activeWorkoutRows, mealBreakRows, activeMealBreakRows, stateRows] = await Promise.all([
         dbQueryAsync('SELECT momento_dia FROM RegistrosMood WHERE fecha = ?', [localNow.dateStr]),
         dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, horas, hora_dormir, hora_despertar, es_desvelo, tipo_registro
@@ -15371,7 +15611,21 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
              ORDER BY fecha ASC, hora ASC`
         ),
         queryWorkoutRangeRows(dbQueryAsync, user.id, yesterdayStr, tomorrowStr).catch(() => []),
+        dbQueryAsync(
+            `SELECT ${WORKOUT_SELECT_COLUMNS}
+             FROM RegistrosWorkout
+             WHERE usuario_id = ? AND estado IN ('en_progreso', 'pausado')
+             ORDER BY id ASC`,
+            [user.id]
+        ).catch(() => []),
         queryMealBreakRangeRows(dbQueryAsync, user.id, yesterdayStr, tomorrowStr).catch(() => []),
+        dbQueryAsync(
+            `SELECT ${MEAL_BREAK_SELECT_COLUMNS}
+             FROM RegistrosMealBreak
+             WHERE usuario_id = ? AND estado = 'en_progreso'
+             ORDER BY id ASC`,
+            [user.id]
+        ).catch(() => []),
         dbQueryAsync(
             'SELECT clave_unica, tipo, titulo, mensaje, estado, snooze_hasta, enviado_push_en FROM RecordatoriosEstado WHERE usuario_id = ?',
             [user.id]
@@ -15384,18 +15638,32 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
         console.warn('[COMMUTE_WARM_WARN]', warmErr.message);
     }
 
+    const dedupedInProgressAgenda = dedupeRowsById(Array.isArray(inProgressRows) ? inProgressRows : []);
+    const dedupedAgendaItems = dedupeRowsById([
+        ...(Array.isArray(agendaRows) ? agendaRows : []),
+        ...dedupedInProgressAgenda
+    ]);
+    const dedupedWorkoutSessions = dedupeRowsById([
+        ...(Array.isArray(workoutRows) ? workoutRows : []),
+        ...(Array.isArray(activeWorkoutRows) ? activeWorkoutRows : [])
+    ]);
+    const dedupedMealBreakItems = dedupeRowsById([
+        ...(Array.isArray(mealBreakRows) ? mealBreakRows : []),
+        ...(Array.isArray(activeMealBreakRows) ? activeMealBreakRows : [])
+    ]);
+
     const candidates = computeCandidateReminders({
         settings,
         localNow,
         lang: uiLang,
         moodLogsToday: Array.isArray(moodRows) ? moodRows : [],
         sleepLogsToday: Array.isArray(sleepRows) ? sleepRows : [],
-        agendaItemsToday: Array.isArray(agendaRows) ? agendaRows : [],
+        agendaItemsToday: dedupedAgendaItems,
         pendingTasksWeek: Array.isArray(weekAgendaRows) ? weekAgendaRows : [],
-        inProgressItems: Array.isArray(inProgressRows) ? inProgressRows : [],
-        workoutSessionsToday: Array.isArray(workoutRows) ? workoutRows : [],
+        inProgressItems: dedupedInProgressAgenda,
+        workoutSessionsToday: dedupedWorkoutSessions,
         workoutScheduledTemplates: Array.isArray(settings.workoutSchedule) ? settings.workoutSchedule : [],
-        mealBreakItemsToday: Array.isArray(mealBreakRows) ? mealBreakRows : [],
+        mealBreakItemsToday: dedupedMealBreakItems,
         queueCounts: { journal: journalQueue.size(), english: englishQueue.size() }
     });
 
@@ -17227,7 +17495,7 @@ const handleGetActiveOrPendingReminders = async (req, res) => {
 app.get('/api/reminders/active', apiReadLimiter.middleware, requireAdmin, handleGetActiveOrPendingReminders);
 app.get('/api/reminders/pending', apiReadLimiter.middleware, requireAdmin, handleGetActiveOrPendingReminders);
 
-async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins, snoozeSql, title, message }) {
+async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins, snoozeSql, title, message, nowDate = null }) {
     if (String(key || '').trim().startsWith('task-inprog:')) {
         return null;
     }
@@ -17262,12 +17530,13 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
         : String(currentRow.fecha || '').slice(0, 10);
     const origHora = String(currentRow.hora || '').trim().slice(0, 5);
     const settings = await loadUserSettings(userId);
-    const todayIso = getLocalNowParts(settings.timezone).dateStr;
+    const effectiveNow = nowDate instanceof Date ? nowDate : new Date();
+    const todayIso = getLocalNowParts(settings.timezone, effectiveNow).dateStr;
     const computed = computePostponedAgendaDateTime({
         currentFecha: origFecha,
         currentHora: origHora,
         offsetMinutes: safeMins,
-        nowDate: new Date(),
+        nowDate: effectiveNow,
         timeZone: settings.timezone,
         categoria: currentRow.categoria,
         fromNow: origFecha <= todayIso
@@ -17307,38 +17576,56 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
             'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
             [finalFecha, finalBloque, finalHora, resolvedAgendaId]
         );
-        await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [resolvedAgendaId]);
+        await clearAgendaReminders(queryTx, resolvedAgendaId, { userId });
 
         for (const cItem of cascadedItems) {
             await queryTx(
                 'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
                 [cItem.newFecha, cItem.newBloque, cItem.newHora, cItem.id]
             );
-            await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [cItem.id]);
+            await clearAgendaReminders(queryTx, cItem.id, { userId });
         }
 
-        const oldSeriesKey = `agenda:${resolvedAgendaId}:${origFecha}`;
         const nextAgendaKey = `agenda:${resolvedAgendaId}:${finalFecha}`;
-        await queryTx(
-            "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
-            [userId, oldSeriesKey]
-        );
-        if (nextAgendaKey !== oldSeriesKey) {
+        if (key && key !== nextAgendaKey) {
             await queryTx(
-                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND clave_unica LIKE CONCAT(?, ':s%')",
-                [userId, nextAgendaKey]
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'agenda' AND clave_unica LIKE ?",
+                [userId, key]
             );
         }
 
-        const keysToSnooze = new Set([key, nextAgendaKey].filter(Boolean));
-        for (const snoozeTargetKey of keysToSnooze) {
-            await queryTx(
-                `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
-                 VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
-                 ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
-                [userId, snoozeTargetKey, resolvedAgendaId, title.slice(0, 140), message.slice(0, 320), snoozeSql]
-            );
-        }
+        const basePreEnabled = settings.preReminderEnabled !== undefined
+            ? Boolean(settings.preReminderEnabled)
+            : (settings.agendaLeadMinutes !== undefined ? Number(settings.agendaLeadMinutes) > 0 : true);
+        const basePreDuration = settings.preReminderDurationMinutes !== undefined && settings.preReminderDurationMinutes !== null
+            ? Number(settings.preReminderDurationMinutes)
+            : (settings.agendaLeadMinutes !== undefined && Number(settings.agendaLeadMinutes) > 0
+                ? Number(settings.agendaLeadMinutes)
+                : 15);
+        const hasLeadOverride = currentRow.recordatorio_min !== null && currentRow.recordatorio_min !== undefined && String(currentRow.recordatorio_min).trim() !== '';
+        const itemLeadNum = hasLeadOverride ? Number(currentRow.recordatorio_min) : null;
+        const effPreMin = hasLeadOverride && Number.isFinite(itemLeadNum)
+            ? (itemLeadNum > 0 && basePreEnabled ? itemLeadNum : 0)
+            : (basePreEnabled ? basePreDuration : 0);
+        const eventStartMs = zonedDateTimeToUtcMs(finalFecha, finalHora, settings.timezone || 'America/Monterrey', 0);
+        const firstPreMs = Number.isFinite(eventStartMs) && effPreMin > 0
+            ? (eventStartMs - effPreMin * 60 * 1000)
+            : NaN;
+        const rawSnoozeMs = parseServerDateTimeMs(snoozeSql);
+        const effectiveSnoozeSql = (
+            Number.isFinite(firstPreMs) &&
+            firstPreMs > effectiveNow.getTime() &&
+            (!Number.isFinite(rawSnoozeMs) || firstPreMs < rawSnoozeMs)
+        )
+            ? formatMySqlDateTime(new Date(firstPreMs))
+            : snoozeSql;
+
+        await queryTx(
+            `INSERT INTO RecordatoriosEstado (usuario_id, clave_unica, tipo, ref_id, titulo, mensaje, estado, snooze_hasta, enviado_push_en)
+             VALUES (?, ?, 'agenda', ?, ?, ?, 'snoozed', ?, NULL)
+             ON DUPLICATE KEY UPDATE estado = 'snoozed', snooze_hasta = VALUES(snooze_hasta), enviado_push_en = NULL`,
+            [userId, nextAgendaKey, resolvedAgendaId, title.slice(0, 140), message.slice(0, 320), effectiveSnoozeSql]
+        );
 
         return { finalFecha, finalHora, finalBloque, cascadedItems };
     });
@@ -17346,9 +17633,11 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
     bumpSyncRevision('agenda');
     return {
         rescheduled: true,
+        previousFecha: origFecha,
         newFecha: txOutcome.finalFecha,
         newHora: txOutcome.finalHora,
         newBloque: txOutcome.finalBloque,
+        crossedMidnight: Boolean(txOutcome.finalFecha && origFecha && txOutcome.finalFecha > origFecha),
         cascadedCount: txOutcome.cascadedItems.length,
         cascadedItems: txOutcome.cascadedItems
     };
@@ -17430,7 +17719,7 @@ function parseWorkoutTargetFromReminder({ key = '', refId = null, workoutTargetI
         return { rawTargetId: String(numRef), fecha: null, templateId: null };
     }
     const cleanKey = String(key || '').trim();
-    const mKey = /^workout(?:-(?:pre|start|ending-10m|end))?:([^:]+):(\d{4}-\d{2}-\d{2})(?::([0-2]\d:[0-5]\d))?$/.exec(cleanKey);
+    const mKey = /^workout(?:-(?:pre|start|ending-10m|ended|end))?:([^:]+):(\d{4}-\d{2}-\d{2})(?::[0-9:]+)?$/.exec(cleanKey);
     if (mKey) {
         const seg = mKey[1];
         const fecha = mKey[2];
@@ -17697,20 +17986,73 @@ async function executeWorkoutReminderAction({
             ? Number(minutes)
             : 15;
         const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '18:00', timeSql: '18:00:00' };
-        const newStartMin = hhmmToMinutes(currentTimeInfo.hhmm) + safeMins;
-        if (newStartMin >= 1440) {
+        const duracionMin = normalizeWorkoutDurationMin(row.duracion_programada_min, resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60));
+
+        if (prevEstado === 'en_progreso' && row.id) {
+            const tz = settings?.timezone || 'America/Monterrey';
+            const rawStartStr = serializeAgendaDateTime(row.hora_inicio_real || row.en_progreso_desde);
+            const parsedStart = parseServerDateTimeMs(rawStartStr);
+            const startRealMs = Number.isFinite(parsedStart) ? parsedStart : zonedDateTimeToUtcMs(fechaStr, currentTimeInfo.hhmm, tz, 0);
+            const pausedMs = Math.max(0, Number(row.segundos_pausados) || 0) * 1000;
+            const curEndMs = startRealMs + duracionMin * 60 * 1000 + pausedMs;
+            const targetEndMs = Math.max(curEndMs, Date.now()) + safeMins * 60 * 1000;
+            const nextDur = Math.min(480, Math.max(duracionMin + 1, Math.round((targetEndMs - startRealMs - pausedMs) / 60000)));
+            const workoutId = Number(row.id);
+            const nextData = {
+                usuario_id: userId,
+                fecha: fechaStr,
+                titulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
+                hora_programada: currentTimeInfo.timeSql,
+                duracion_programada_min: nextDur,
+                estado: 'en_progreso',
+                hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
+                hora_fin_real: null,
+                en_progreso_desde: row.en_progreso_desde ? serializeAgendaDateTime(row.en_progreso_desde) : null,
+                pausado_desde: row.pausado_desde ? serializeAgendaDateTime(row.pausado_desde) : null,
+                segundos_pausados: Number(row.segundos_pausados) || 0,
+                duracion_real_min: null,
+                notas: row.notas ?? null
+            };
+            await updateWorkoutRowById(dbQueryAsync, workoutId, userId, nextData);
+            await clearWorkoutReminders(dbQueryAsync, workoutId, {
+                userId,
+                fecha: fechaStr,
+                previousFecha: shiftAgendaYmdDaysServer(fechaStr, 1),
+                extraTemplateId: tplId
+            });
+            if (key) {
+                await dbQueryAsync(
+                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
+                    [userId, key]
+                );
+            }
+            bumpSyncRevision('workout');
+            const updatedRows = await dbQueryAsync(WORKOUT_ACTION_SELECT_SQL, [workoutId, userId]);
+            const item = enrichWorkoutRow(updatedRows[0] || { id: workoutId, ...nextData }, Date.now(), settings);
+            const endParts = getLocalNowParts(tz, new Date(startRealMs + nextDur * 60 * 1000 + pausedMs));
             return {
-                status: 400,
+                status: 200,
                 payload: {
-                    error: 'Workout postponement cannot cross midnight (23:59).',
-                    message: 'Workout postponement cannot cross midnight (23:59).',
-                    code: 'WORKOUT_MIDNIGHT_CROSS'
+                    ok: true,
+                    key,
+                    action: 'snoozed',
+                    minutes: safeMins,
+                    rescheduled: true,
+                    previousFecha: fechaStr,
+                    newFecha: endParts.dateStr,
+                    newHora: endParts.hhmm,
+                    crossedMidnight: endParts.dateStr > fechaStr,
+                    item,
+                    message: tServer(uiLang, 'reminder.postponed', { minutes: safeMins })
                 }
             };
         }
-        const nextHhMm = formatClockMinutesModServer(newStartMin);
-        const duracionMin = normalizeWorkoutDurationMin(row.duracion_programada_min, resolveWorkoutDefaultDuration(settings?.workoutDefaultDurationMin, 60));
-        const keepActiveTiming = prevEstado === 'en_progreso' || prevEstado === 'pausado';
+
+        const newStartMin = hhmmToMinutes(currentTimeInfo.hhmm) + safeMins;
+        const dayCarry = Math.floor(newStartMin / 1440);
+        const nextTargetFecha = dayCarry !== 0 ? shiftAgendaYmdDaysServer(fechaStr, dayCarry) : fechaStr;
+        const nextHhMm = formatClockMinutesModServer(((newStartMin % 1440) + 1440) % 1440);
+        const keepActiveTiming = prevEstado === 'pausado';
         const nextEstado = prevEstado === 'omitido' ? 'programado' : prevEstado;
 
         const outcome = await executeWorkoutScheduleSaveOrPostpone({
@@ -17718,7 +18060,8 @@ async function executeWorkoutReminderAction({
             settings,
             existingRow: row.id ? row : null,
             excludeTemplateId: tplId,
-            targetFecha: fechaStr,
+            previousFecha: fechaStr,
+            targetFecha: nextTargetFecha,
             targetTitulo: String(row.titulo || 'Entrenamiento').slice(0, 120),
             targetHoraTimeSql: `${nextHhMm}:00`,
             targetHoraHhMm: nextHhMm,
@@ -17769,15 +18112,10 @@ async function executeWorkoutReminderAction({
         }
 
         if (key) {
-            await applyReminderSnoozeOrDismiss({
-                userId,
-                key,
-                type: 'workout',
-                refId: outcome.payload?.item?.id || row.id || null,
-                action: 'dismiss',
-                title,
-                message
-            });
+            await dbQueryAsync(
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'workout' AND clave_unica LIKE ?",
+                [userId, key]
+            );
         }
         return {
             status: 200,
@@ -17787,8 +18125,10 @@ async function executeWorkoutReminderAction({
                 action: 'snoozed',
                 minutes: safeMins,
                 rescheduled: true,
-                newFecha: fechaStr,
+                previousFecha: fechaStr,
+                newFecha: nextTargetFecha,
                 newHora: nextHhMm,
+                crossedMidnight: nextTargetFecha > fechaStr,
                 item: outcome.payload?.item || null,
                 message: tServer(uiLang, 'reminder.postponed', { minutes: safeMins })
             }
@@ -17812,7 +18152,7 @@ async function executeMealBreakReminderAction({
     allowConflictHttp409 = true
 }) {
     const parseKeyTarget = (rawKey) => {
-        const m = /^meal(?:s|-(?:pre|start|end|ending)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(String(rawKey || '').trim());
+        const m = /^meal(?:s|-(?:pre|start|end|ending|ended)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(String(rawKey || '').trim());
         if (!m) return null;
         return { idOrSlot: m[1], fecha: m[2] };
     };
@@ -17920,24 +18260,78 @@ async function executeMealBreakReminderAction({
     if (action === 'snooze') {
         const safeMins = Number.isInteger(Number(minutes)) && Number(minutes) >= 1 && Number(minutes) <= 240 ? Number(minutes) : 15;
         const currentTimeInfo = normalizeWorkoutTimeInput(row.hora_programada) || { hhmm: '12:00', timeSql: '12:00:00' };
-        const newStartMin = hhmmToMinutes(currentTimeInfo.hhmm) + safeMins;
-        if (newStartMin >= 1440) {
+        const prevEstado = String(row.estado || 'programado').toLowerCase();
+
+        if (prevEstado === 'en_progreso' && row.id) {
+            const tz = settings?.timezone || 'America/Monterrey';
+            const realStartMs = row.hora_inicio_real
+                ? parseServerDateTimeMs(serializeAgendaDateTime(row.hora_inicio_real))
+                : zonedDateTimeToUtcMs(fechaStr, currentTimeInfo.hhmm, tz, 0);
+            const safeStartMs = Number.isFinite(realStartMs) ? realStartMs : zonedDateTimeToUtcMs(fechaStr, currentTimeInfo.hhmm, tz, 0);
+            const curDur = normalizeMealBreakDurationMin(row.duracion_min, row.tipo, null, 480);
+            const curEndMs = safeStartMs + curDur * 60 * 1000;
+            const targetEndMs = Math.max(curEndMs, Date.now()) + safeMins * 60 * 1000;
+            const nextDur = Math.min(480, Math.max(curDur + 1, Math.round((targetEndMs - safeStartMs) / 60000)));
+            const mealId = Number(row.id);
+            const nextData = {
+                usuario_id: userId,
+                fecha: fechaStr,
+                tipo: row.tipo,
+                slot_clave: slotKey,
+                titulo: String(row.titulo || 'Comida').slice(0, 120),
+                hora_programada: currentTimeInfo.timeSql,
+                duracion_min: nextDur,
+                estado: 'en_progreso',
+                hora_inicio_real: row.hora_inicio_real ? serializeAgendaDateTime(row.hora_inicio_real) : null,
+                hora_fin_real: null,
+                notas: row.notas ?? null
+            };
+            await updateMealBreakRowById(dbQueryAsync, mealId, userId, nextData);
+            await clearMealBreakReminders(dbQueryAsync, mealId, {
+                userId,
+                fecha: fechaStr,
+                previousFecha: shiftAgendaYmdDaysServer(fechaStr, 1),
+                extraSlotKey: slotKey
+            });
+            if (key) {
+                await dbQueryAsync(
+                    "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                    [userId, key]
+                );
+            }
+            bumpSyncRevision('meals');
+            const updatedRows = await dbQueryAsync(MEAL_BREAK_ACTION_SELECT_SQL, [mealId, userId]);
+            const item = enrichMealBreakRow(updatedRows[0] || { id: mealId, ...nextData }, settings);
+            const endParts = getLocalNowParts(tz, new Date(safeStartMs + nextDur * 60 * 1000));
             return {
-                status: 400,
+                status: 200,
                 payload: {
-                    error: 'Meal/break postponement cannot cross midnight (23:59).',
-                    message: 'Meal/break postponement cannot cross midnight (23:59).',
-                    code: 'MEAL_BREAK_MIDNIGHT_CROSS'
+                    ok: true,
+                    key,
+                    action: 'snoozed',
+                    minutes: safeMins,
+                    rescheduled: true,
+                    previousFecha: fechaStr,
+                    newFecha: endParts.dateStr,
+                    newHora: endParts.hhmm,
+                    crossedMidnight: endParts.dateStr > fechaStr,
+                    item,
+                    message: tServer(uiLang, 'reminder.postponed', { minutes: safeMins })
                 }
             };
         }
-        const nextHhMm = formatClockMinutesModServer(newStartMin);
+
+        const newStartMin = hhmmToMinutes(currentTimeInfo.hhmm) + safeMins;
+        const dayCarry = Math.floor(newStartMin / 1440);
+        const nextTargetFecha = dayCarry !== 0 ? shiftAgendaYmdDaysServer(fechaStr, dayCarry) : fechaStr;
+        const nextHhMm = formatClockMinutesModServer(((newStartMin % 1440) + 1440) % 1440);
         const duracionMin = normalizeMealBreakDurationMin(row.duracion_min, row.tipo);
         const outcome = await executeMealBreakSaveOrPostpone({
             userId,
             settings,
             existingRow: row.id ? row : null,
-            targetFecha: fechaStr,
+            previousFecha: fechaStr,
+            targetFecha: nextTargetFecha,
             targetTipo: row.tipo,
             targetSlotClave: slotKey,
             targetTitulo: String(row.titulo || 'Comida').slice(0, 120),
@@ -17984,15 +18378,10 @@ async function executeMealBreakReminderAction({
         }
         if (outcome.status >= 400) return outcome;
         if (key) {
-            await applyReminderSnoozeOrDismiss({
-                userId,
-                key,
-                type: 'meals',
-                refId: outcome.payload?.item?.id || row.id || null,
-                action: 'dismiss',
-                title,
-                message
-            });
+            await dbQueryAsync(
+                "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'meals' AND clave_unica LIKE ?",
+                [userId, key]
+            );
         }
         return {
             status: 200,
@@ -18002,8 +18391,10 @@ async function executeMealBreakReminderAction({
                 action: 'snoozed',
                 minutes: safeMins,
                 rescheduled: true,
-                newFecha: fechaStr,
+                previousFecha: fechaStr,
+                newFecha: nextTargetFecha,
                 newHora: nextHhMm,
+                crossedMidnight: nextTargetFecha > fechaStr,
                 item: outcome.payload?.item || null,
                 message: tServer(uiLang, 'reminder.postponed', { minutes: safeMins })
             }
@@ -18081,6 +18472,18 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
             }
         }
         if (action === 'ack' && type === 'workout') {
+            const mEnding = /^workout-ending-10m:([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
+            if (mEnding) {
+                await applyReminderSnoozeOrDismiss({
+                    userId: req.user.id,
+                    key: `workout-end:${mEnding[1]}:${mEnding[2]}`,
+                    type: 'workout',
+                    refId,
+                    action: 'ack',
+                    title,
+                    message
+                });
+            }
             const mKey = /^workout(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
             if (mKey) {
                 await applyReminderSnoozeOrDismiss({
@@ -18355,6 +18758,18 @@ const handleReminderExternalAction = async (req, res) => {
 
         if (action === 'ack') {
             if (type === 'workout') {
+                const mEnding = /^workout-ending-10m:([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
+                if (mEnding) {
+                    await applyReminderSnoozeOrDismiss({
+                        userId: effectiveUserId,
+                        key: `workout-end:${mEnding[1]}:${mEnding[2]}`,
+                        type: 'workout',
+                        refId,
+                        action: 'ack',
+                        title,
+                        message
+                    });
+                }
                 const mKey = /^workout(?:-(?:pre|start)):([^:]+):(\d{4}-\d{2}-\d{2})/.exec(key);
                 if (mKey) {
                     await applyReminderSnoozeOrDismiss({
