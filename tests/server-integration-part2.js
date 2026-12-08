@@ -1801,7 +1801,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.strictEqual(postConflictRes.status, 409);
             assert.strictEqual(JSON.parse(postConflictRes.body).code, 'WORKOUT_AGENDA_CONFLICT');
 
-            // Posponer pasando medianoche -> 400 WORKOUT_MIDNIGHT_CROSS
+            // Posponer pasando medianoche -> avanza al día siguiente (200) y luego se restaura a biDate 16:00 para pruebas 5e
             const midnightRes = await request({
                 port,
                 method: 'POST',
@@ -1809,8 +1809,27 @@ module.exports = function registerServerIntegrationPart2(ctx) {
                 headers: { Cookie: adminCookie },
                 body: { offsetMinutes: 540 }
             });
-            assert.strictEqual(midnightRes.status, 400);
-            assert.strictEqual(JSON.parse(midnightRes.body).code, 'WORKOUT_MIDNIGHT_CROSS');
+            assert.strictEqual(midnightRes.status, 200);
+            const midnightJson = JSON.parse(midnightRes.body);
+            assert.strictEqual(midnightJson.crossedMidnight, true);
+            assert.strictEqual(midnightJson.item.fecha, '2027-01-15');
+            assert.strictEqual(midnightJson.item.hora, '01:00');
+
+            const restoreWkRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    id: biWorkoutId,
+                    fecha: biDate,
+                    titulo: 'Entrenamiento Tarde',
+                    hora_programada: '16:00',
+                    duracion_programada_min: 60,
+                    conflictResolution: 'shift_agenda_block'
+                }
+            });
+            assert.strictEqual(restoreWkRes.status, 200);
 
             // 5e. Protección en RegistrosAgenda: insert, update y postpone sobre workout activo (16:00-17:00) devuelven 409 AGENDA_TIME_CONFLICT
             const insertOverWorkout = await request({

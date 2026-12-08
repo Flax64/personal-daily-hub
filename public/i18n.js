@@ -3068,6 +3068,70 @@
                 'Tu bloque de ' + m[1] + ' termina a las ' + m[2] + '. Prepárate para retomar tus actividades.'
             );
         }
+        if ((m = trim.match(/^Postponed to tomorrow \((\d{4}-\d{2}-\d{2})\) at (\d{2}:\d{2})\.?$/i))
+            || (m = trim.match(/^Pospuesto para mañana \((\d{4}-\d{2}-\d{2})\) a las (\d{2}:\d{2})\.?$/i))) {
+            return pick(
+                'Postponed to tomorrow (' + m[1] + ') at ' + m[2] + '.',
+                'Pospuesto para mañana (' + m[1] + ') a las ' + m[2] + '.'
+            );
+        }
+        if ((m = trim.match(/^Postponed to (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2})\.?$/i))
+            || (m = trim.match(/^Pospuesto para el (\d{4}-\d{2}-\d{2}) a las (\d{2}:\d{2})\.?$/i))) {
+            return pick(
+                'Postponed to ' + m[1] + ' at ' + m[2] + '.',
+                'Pospuesto para el ' + m[1] + ' a las ' + m[2] + '.'
+            );
+        }
+        if ((m = trim.match(/^☕ Break in 15 min:\s*(.+?)\s*\((\d{2}:\d{2})\)$/i))
+            || (m = trim.match(/^☕ Break en 15 min:\s*(.+?)\s*\((\d{2}:\d{2})\)$/i))) {
+            return pick(
+                '☕ Break in 15 min: ' + m[1] + ' (' + m[2] + ')',
+                '☕ Break en 15 min: ' + m[1] + ' (' + m[2] + ')'
+            );
+        }
+        if ((m = trim.match(/^☕ Upcoming break in 15 min:\s*(.+?)\s*\((\d{2}:\d{2})\s*·\s*(\d+)\s*min\)$/i))
+            || (m = trim.match(/^☕ Próximo bloque de break en 15 min:\s*(.+?)\s*\((\d{2}:\d{2})\s*·\s*(\d+)\s*min\)$/i))) {
+            return pick(
+                '☕ Upcoming break in 15 min: ' + m[1] + ' (' + m[2] + ' · ' + m[3] + ' min)',
+                '☕ Próximo bloque de break en 15 min: ' + m[1] + ' (' + m[2] + ' · ' + m[3] + ' min)'
+            );
+        }
+        if ((m = trim.match(/^⏱️ Time's up \((meal|break|nap)\):\s*(.+)$/i))
+            || (m = trim.match(/^⏱️ Tiempo terminado \((comida|break|siesta)\):\s*(.+)$/i))) {
+            var endedKindMap = {
+                meal: ['meal', 'comida'],
+                comida: ['meal', 'comida'],
+                break: ['break', 'break'],
+                nap: ['nap', 'siesta'],
+                siesta: ['nap', 'siesta']
+            };
+            var ekPair = endedKindMap[String(m[1]).toLowerCase()] || ['break', 'break'];
+            return pick(
+                "⏱️ Time's up (" + ekPair[0] + '): ' + m[2],
+                '⏱️ Tiempo terminado (' + ekPair[1] + '): ' + m[2]
+            );
+        }
+        if ((m = trim.match(/^Your (.+) block ended at (\d{2}:\d{2}) \((\d+) min\)\.\s*Did you finish\?$/i))
+            || (m = trim.match(/^Tu bloque de (.+) terminó a las (\d{2}:\d{2}) \((\d+) min\)\.\s*¿Ya terminaste\?$/i))) {
+            return pick(
+                'Your ' + m[1] + ' block ended at ' + m[2] + ' (' + m[3] + ' min). Did you finish?',
+                'Tu bloque de ' + m[1] + ' terminó a las ' + m[2] + ' (' + m[3] + ' min). ¿Ya terminaste?'
+            );
+        }
+        if ((m = trim.match(/^⏱️ Workout time's up:\s*(.+)$/i))
+            || (m = trim.match(/^⏱️ Tiempo de entrenamiento terminado:\s*(.+)$/i))) {
+            return pick(
+                "⏱️ Workout time's up: " + m[1],
+                '⏱️ Tiempo de entrenamiento terminado: ' + m[1]
+            );
+        }
+        if ((m = trim.match(/^Your (.+) session ended at (\d{2}:\d{2}) \((\d+) min\)\.\s*Did you finish\?$/i))
+            || (m = trim.match(/^Tu sesión de (.+) terminó a las (\d{2}:\d{2}) \((\d+) min\)\.\s*¿Ya terminaste\?$/i))) {
+            return pick(
+                'Your ' + m[1] + ' session ended at ' + m[2] + ' (' + m[3] + ' min). Did you finish?',
+                'Tu sesión de ' + m[1] + ' terminó a las ' + m[2] + ' (' + m[3] + ' min). ¿Ya terminaste?'
+            );
+        }
         return null;
     }
 
