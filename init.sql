@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS RegistrosMood (
     momento_dia VARCHAR(20) NOT NULL,
     estado_animo VARCHAR(30) NOT NULL,
     color_hex VARCHAR(10) NOT NULL,
+    motivo VARCHAR(255) NULL DEFAULT NULL,
     fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(fecha, momento_dia)
 );

@@ -15037,3 +15037,274 @@ body.agenda-dragging-active {
         padding: 7px 10px;
     }
 }
+
+/* --- Mood Reason ("¿Por qué?") Modal, Checklist Preview & Weekly Summary Detail --- */
+.mood-reason-modal-card {
+    max-width: 470px;
+    width: min(94vw, 470px);
+}
+
+.mood-reason-subtitle {
+    margin: 2px 0 0;
+    font-size: 0.8rem;
+    font-weight: 700;
+}
+
+.mood-reason-subtitle.is-editing {
+    color: var(--accent-primary, #3b82f6);
+}
+
+.mood-reason-context-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-surface-alt);
+}
+
+.mood-reason-meta-pill {
+    font-size: 0.83rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.mood-reason-emotion-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-surface);
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.mood-reason-emotion-pill .color-dot {
+    width: 12px;
+    height: 12px;
+    margin-right: 0;
+    flex-shrink: 0;
+}
+
+.mood-reason-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.mood-reason-label-row label {
+    margin-bottom: 0;
+}
+
+.char-counter-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    background: var(--bg-surface-alt);
+    color: var(--text-muted);
+    border: 1px solid var(--border-color);
+    font-variant-numeric: tabular-nums;
+}
+
+.char-counter-pill.is-near-limit {
+    color: #b45309;
+    border-color: rgba(245, 158, 11, 0.55);
+    background: rgba(245, 158, 11, 0.14);
+}
+
+:root[data-theme="dark"] .char-counter-pill.is-near-limit {
+    color: #fcd34d;
+    border-color: rgba(251, 191, 36, 0.45);
+    background: rgba(245, 158, 11, 0.2);
+}
+
+#moodReasonInput {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    min-height: 82px;
+    max-height: 180px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-input, var(--bg-surface));
+    color: var(--text-main);
+    font: inherit;
+    font-size: 0.92rem;
+    line-height: 1.45;
+}
+
+.mood-reason-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.today-check-left {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.today-check-reason-preview {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    margin-top: 3px;
+    font-size: 0.76rem;
+    line-height: 1.3;
+    color: var(--text-main);
+    opacity: 0.86;
+    word-break: break-word;
+}
+
+.home-mood-reason-icon {
+    font-size: 0.78rem;
+    line-height: 1;
+}
+
+.mood-cell-trigger {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    cursor: pointer;
+    transition: transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.mood-cell-trigger:hover,
+.mood-cell-trigger:focus-visible {
+    transform: scale(1.07);
+    border-color: var(--accent-primary, #3b82f6);
+    background: rgba(59, 130, 246, 0.08);
+    outline: none;
+}
+
+.mood-cell-trigger.is-selected {
+    border-color: var(--accent-primary, #3b82f6);
+    background: rgba(59, 130, 246, 0.14);
+}
+
+.mood-reason-badge {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 3px;
+    border-radius: 999px;
+    font-size: 0.62rem;
+    line-height: 1;
+    background: var(--bg-surface, #ffffff);
+    border: 1.5px solid var(--border-color, #cbd5e1);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+}
+
+:root[data-theme="dark"] .mood-reason-badge {
+    background: #1e293b;
+    border-color: #475569;
+}
+
+.mood-reason-detail-card {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-surface-alt);
+    color: var(--text-main);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+
+.mood-reason-detail-card[hidden] {
+    display: none !important;
+}
+
+.mood-reason-detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+}
+
+.mood-reason-detail-title {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.mood-reason-detail-title .color-dot {
+    width: 13px;
+    height: 13px;
+    margin-right: 0;
+    flex-shrink: 0;
+}
+
+.mood-reason-detail-close {
+    border: 1px solid var(--border-color);
+    background: var(--bg-surface);
+    color: var(--text-main);
+    border-radius: 8px;
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.mood-reason-detail-body {
+    margin: 0;
+    font-size: 0.9rem;
+    line-height: 1.45;
+    word-break: break-word;
+    color: var(--text-main);
+}
+
+@media (max-width: 640px) {
+    .mood-reason-actions {
+        flex-direction: column-reverse;
+    }
+
+    .mood-reason-actions button {
+        width: 100%;
+        flex: 0 0 auto;
+        height: auto;
+        min-height: 44px;
+    }
+
+    .mood-reason-context-bar {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .mood-reason-detail-card {
+        padding: 10px 12px;
+    }
+}

@@ -2355,7 +2355,19 @@
         ['Alert before activity with duration ends:', 'Aviso antes de terminar actividad con duración:'],
         ['Activity ending alert margin (0–60 min):', 'Margen de aviso al terminar actividad (0–60 min):'],
         ['Minutes before agenda activity ends', 'Minutos antes de terminar actividad de Agenda'],
-        ['Agenda ending alert margin (agendaEndingLeadMinutes) must be an integer between 0 and 60 minutes.', 'El margen de aviso antes de terminar en Agenda (agendaEndingLeadMinutes) debe ser un entero entre 0 y 60 minutos.']
+        ['Agenda ending alert margin (agendaEndingLeadMinutes) must be an integer between 0 and 60 minutes.', 'El margen de aviso antes de terminar en Agenda (agendaEndingLeadMinutes) debe ser un entero entre 0 y 60 minutos.'],
+
+        // --- Mood Reason ("Why?") Modal & Auto-Postpone Settings ---
+        ['💬 Why do you feel this way?', '💬 ¿Por qué te sientes así?'],
+        ['New check-in', 'Nuevo registro'],
+        ['Editing current check-in', 'Editando registro actual'],
+        ['Short reason (1 per time block):', 'Motivo breve (1 por etapa del día):'],
+        ['Why do you feel this way? (optional, max 255 chars)', '¿Por qué te sientes así? (opcional, máx. 255 caracteres)'],
+        ['Save without note', 'Guardar sin texto'],
+        ['Save', 'Guardar'],
+        ['Reason / Why:', 'Porqué / Motivo:'],
+        ['This exact mood and reason are already saved for this date and time block.', 'Este mismo estado de ánimo y motivo ya están guardados para esta fecha y etapa del día.'],
+        ['Auto-postpone overdue "To Do" activities (+15 min every 10 min overdue, shifting collisions with a 5 min buffer)', 'Reprogramar automáticamente actividades "Por hacer" atrasadas (+15 min cada 10 min de atraso, recorriendo choques con 5 min de margen)']
     ];
 
     var EN_FROM_KEY = new Map();

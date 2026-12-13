@@ -795,6 +795,19 @@ function inicializarTablasSeguridad() {
         });
     };
     ejecutarMigracionSleepSecuencial(0);
+    db.query("SHOW COLUMNS FROM RegistrosMood LIKE 'motivo'", (errCol, cols) => {
+        if (!errCol && Array.isArray(cols) && cols.length === 0) {
+            db.query(
+                'ALTER TABLE RegistrosMood ADD COLUMN motivo VARCHAR(255) NULL DEFAULT NULL AFTER color_hex',
+                (errAlt) => {
+                    if (errAlt && !/Duplicate column/i.test(errAlt.message || '')) {
+                        console.error('Error migrando columna motivo en RegistrosMood:', errAlt.message);
+                    }
+                }
+            );
+        }
+    });
+
     db.query("SHOW COLUMNS FROM Usuarios LIKE 'estado'", (errCol, cols) => {
         if (!errCol && Array.isArray(cols) && cols.length === 0) {
             db.query(
@@ -2131,9 +2144,26 @@ function evaluateSleepClassification({
     };
 }
 
+function sanitizeMoodReasonInput(rawMotivo) {
+    if (rawMotivo === undefined || rawMotivo === null) {
+        return { valid: true, value: null };
+    }
+    if (typeof rawMotivo !== 'string') {
+        return { valid: false, error: 'Mood reason (motivo) must be a valid string.' };
+    }
+    const cleaned = rawMotivo
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/[\x00-\x1F\x7F]/g, '')
+        .trim();
+    if (cleaned.length > 255) {
+        return { valid: false, error: 'Mood reason (motivo) cannot exceed 255 characters.' };
+    }
+    return { valid: true, value: cleaned.length > 0 ? cleaned : null };
+}
+
 // Guardar el estado de ánimo (SOLO ADMIN)
 app.post('/api/insert-mood', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 10000 }), (req, res) => {
-    const { fecha, momento_dia, estado_animo, color_hex } = req.body;
+    const { fecha, momento_dia, estado_animo, color_hex, motivo } = req.body;
 
     if (!fecha || !FECHA_ISO_REGEX.test(fecha)) {
         return res.status(400).send('Invalid date (expected YYYY-MM-DD).');
@@ -2147,6 +2177,11 @@ app.post('/api/insert-mood', apiWriteLimiter.middleware, requireAdmin, requireNo
     if (typeof color_hex !== 'string' || !HEX_COLOR_REGEX.test(color_hex)) {
         return res.status(400).send('Invalid hex color.');
     }
+    const reasonCheck = sanitizeMoodReasonInput(motivo);
+    if (!reasonCheck.valid) {
+        return res.status(400).send(reasonCheck.error);
+    }
+    const motivoVal = reasonCheck.value;
 
     const checkSql = 'SELECT * FROM RegistrosMood WHERE fecha = ? AND momento_dia = ?';
 
@@ -2158,8 +2193,8 @@ app.post('/api/insert-mood', apiWriteLimiter.middleware, requireAdmin, requireNo
 
         if (result.length > 0) {
             if (puedeModificar(fecha, momento_dia)) {
-                const sqlUpdate = 'UPDATE RegistrosMood SET estado_animo = ?, color_hex = ? WHERE fecha = ? AND momento_dia = ?';
-                db.query(sqlUpdate, [estado_animo.trim(), color_hex, fecha, momento_dia], (errUpdate) => {
+                const sqlUpdate = 'UPDATE RegistrosMood SET estado_animo = ?, color_hex = ?, motivo = ? WHERE fecha = ? AND momento_dia = ?';
+                db.query(sqlUpdate, [estado_animo.trim(), color_hex, motivoVal, fecha, momento_dia], (errUpdate) => {
                     if (errUpdate) {
                         console.error(errUpdate);
                         return res.status(500).send('Error updating record.');
@@ -2171,8 +2206,8 @@ app.post('/api/insert-mood', apiWriteLimiter.middleware, requireAdmin, requireNo
                 res.status(400).send('The time window to edit this time of day has already expired.');
             }
         } else {
-            const sqlInsert = 'INSERT INTO RegistrosMood (fecha, momento_dia, estado_animo, color_hex) VALUES (?, ?, ?, ?)';
-            db.query(sqlInsert, [fecha, momento_dia, estado_animo.trim(), color_hex], (errInsert) => {
+            const sqlInsert = 'INSERT INTO RegistrosMood (fecha, momento_dia, estado_animo, color_hex, motivo) VALUES (?, ?, ?, ?, ?)';
+            db.query(sqlInsert, [fecha, momento_dia, estado_animo.trim(), color_hex, motivoVal], (errInsert) => {
                 if (errInsert) {
                     console.error(errInsert);
                     return res.status(500).send('Error saving to database.');
@@ -2549,7 +2584,7 @@ app.get('/api/get-moods', apiReadLimiter.middleware, requireAuth, (req, res) => 
         return res.status(400).send('Parameters begin and end are required (YYYY-MM-DD).');
     }
 
-    const sql = 'SELECT fecha, momento_dia, color_hex FROM RegistrosMood WHERE fecha BETWEEN ? AND ?';
+    const sql = 'SELECT fecha, momento_dia, estado_animo, color_hex, motivo FROM RegistrosMood WHERE fecha BETWEEN ? AND ?';
 
     db.query(sql, [begin, end], async (err, result) => {
         if (err) {
@@ -3344,7 +3379,7 @@ app.get('/api/archive/drive-range', apiReadLimiter.middleware, requireAuth, asyn
         }
 
         const [localMoods, localSleeps, localCrises] = await Promise.all([
-            dbQueryAsync('SELECT fecha, momento_dia, color_hex FROM RegistrosMood WHERE fecha BETWEEN ? AND ?', [begin, end]),
+            dbQueryAsync('SELECT fecha, momento_dia, estado_animo, color_hex, motivo FROM RegistrosMood WHERE fecha BETWEEN ? AND ?', [begin, end]),
             dbQueryAsync('SELECT id, fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo FROM RegistrosSleep WHERE fecha BETWEEN ? AND ? ORDER BY fecha DESC', [begin, end]),
             dbQueryAsync('SELECT id, fecha, hora, tipo_crisis, intensidad, motivo FROM RegistrosCrisis WHERE fecha BETWEEN ? AND ? ORDER BY fecha DESC, hora DESC', [begin, end])
         ]);
@@ -13352,6 +13387,7 @@ function getDefaultUserSettings() {
         agendaNotifyPendingTasks: true,
         agendaLeadMinutes: 10,
         agendaEndingLeadMinutes: 5,
+        autoPostponeOverdueTodoEnabled: true,
         agendaRepeatIntervalMinutes: 5,
         preReminderEnabled: true,
         preReminderDurationMinutes: 15,
@@ -13452,6 +13488,7 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
             ? Math.max(0, Math.min(60, Number(rest.agendaRepeatIntervalMinutes)))
             : 5,
         agendaEndingLeadMinutes: normalizeAgendaEndingLeadMinutes(rest.agendaEndingLeadMinutes, 5),
+        autoPostponeOverdueTodoEnabled: rest.autoPostponeOverdueTodoEnabled !== false,
         preReminderEnabled: rest.preReminderEnabled !== false,
         preReminderDurationMinutes: Number.isInteger(Number(rest.preReminderDurationMinutes))
             ? Math.max(1, Math.min(240, Number(rest.preReminderDurationMinutes)))
@@ -13547,6 +13584,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     next.mealRemindersPaused = Boolean(base.mealRemindersPaused);
     next.mealBreakEndingLeadMinutes = normalizeMealBreakEndingLeadMinutes(base.mealBreakEndingLeadMinutes, 5);
     next.agendaEndingLeadMinutes = normalizeAgendaEndingLeadMinutes(base.agendaEndingLeadMinutes, 5);
+    next.autoPostponeOverdueTodoEnabled = base.autoPostponeOverdueTodoEnabled !== false;
     next.mandatoryMealsConfigured = Boolean(base.mandatoryMealsConfigured);
 
     if (input.uiLanguage !== undefined) {
@@ -13592,6 +13630,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         'agendaNotifyEvents',
         'agendaNotifyTasks',
         'agendaNotifyPendingTasks',
+        'autoPostponeOverdueTodoEnabled',
         'preReminderEnabled',
         'postReminderEnabled',
         'inProgressReminderEnabled',
@@ -14199,6 +14238,765 @@ function zonedDateTimeToUtcMs(dateStr, hhmm = '00:00', timeZone = 'America/Monte
     const candidate1 = desiredUtcLike - offset1;
     const offset2 = getOffsetAt(candidate1);
     return desiredUtcLike - offset2;
+}
+
+function utcMsToZonedDateTime(utcMs, timeZone = 'America/Monterrey') {
+    const safeMs = Number(utcMs);
+    if (!Number.isFinite(safeMs)) {
+        return null;
+    }
+    const parts = getLocalNowParts(timeZone, new Date(safeMs));
+    return {
+        fecha: parts.dateStr,
+        dateStr: parts.dateStr,
+        hora: parts.hhmm,
+        hhmm: parts.hhmm,
+        minutesOfDay: parts.minutesOfDay,
+        weekday: parts.weekday,
+        seconds: parts.seconds,
+        timeZone: parts.timeZone,
+        utcMs: safeMs
+    };
+}
+
+function computeOverdueTodoAutoShiftTarget(scheduledStartMs, nowMs) {
+    const startMs = Number(scheduledStartMs);
+    const currentMs = Number(nowMs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(currentMs)) {
+        return {
+            shouldShift: false,
+            steps: 0,
+            shiftMinutes: 0,
+            elapsedMinutes: 0,
+            targetStartMs: startMs
+        };
+    }
+    const TEN_MIN_MS = 10 * 60 * 1000;
+    const FIVE_MIN_MS = 5 * 60 * 1000;
+    const FIFTEEN_MIN_MS = 15 * 60 * 1000;
+    const elapsedMs = currentMs - startMs;
+    if (elapsedMs < TEN_MIN_MS) {
+        return {
+            shouldShift: false,
+            steps: 0,
+            shiftMinutes: 0,
+            elapsedMinutes: Math.floor(elapsedMs / 60000),
+            targetStartMs: startMs
+        };
+    }
+    const steps = Math.floor((elapsedMs + FIVE_MIN_MS) / FIFTEEN_MIN_MS);
+    const shiftMinutes = steps * 15;
+    return {
+        shouldShift: steps > 0,
+        steps,
+        shiftMinutes,
+        elapsedMinutes: Math.floor(elapsedMs / 60000),
+        targetStartMs: startMs + (steps * FIFTEEN_MIN_MS)
+    };
+}
+
+function normalizeCrossDomainDominoDescriptor(item, timeZone = 'America/Monterrey') {
+    if (!item || typeof item !== 'object') return null;
+
+    const rawDomain = String(item.domain || item.module || '').trim().toLowerCase();
+    const rawTipo = String(item.tipo || '').trim().toLowerCase();
+    let domain = 'agenda';
+    if (rawDomain === 'meals' || rawDomain === 'meal' || rawDomain === 'meal_break' || (!rawDomain && (MEAL_BREAK_TIPOS_VALIDOS.has(rawTipo) || item.slot_clave))) {
+        domain = 'meals';
+    } else if (rawDomain === 'workout' || (!rawDomain && (item.duracion_programada_min !== undefined || item.templateId))) {
+        domain = 'workout';
+    } else if (rawDomain === 'agenda') {
+        domain = 'agenda';
+    }
+
+    if (item.paused === true) return null;
+
+    const estadoRaw = String(item.estado || '').trim().toLowerCase();
+    if (domain === 'agenda') {
+        const est = normalizeAgendaStatusInput(estadoRaw) || (Number(item.completada) === 1 ? 'done' : 'todo');
+        if (est === 'done' || est === 'skipped' || Number(item.completada) === 1) return null;
+    } else if (domain === 'meals') {
+        const est = estadoRaw || 'programado';
+        if (est === 'completado' || est === 'omitido' || est === 'done' || est === 'skipped') return null;
+    } else if (domain === 'workout') {
+        const est = estadoRaw || 'programado';
+        if (est === 'completado' || est === 'omitido' || est === 'done' || est === 'skipped') return null;
+    }
+
+    let isFixedBlocker = Boolean(item.isFixedBlocker === true);
+    if (!isFixedBlocker) {
+        if (domain === 'agenda') {
+            const est = normalizeAgendaStatusInput(estadoRaw) || 'todo';
+            if (est === 'in_progress') isFixedBlocker = true;
+        } else if (domain === 'meals') {
+            if (estadoRaw === 'en_progreso') isFixedBlocker = true;
+        } else if (domain === 'workout') {
+            if (estadoRaw === 'en_progreso' || estadoRaw === 'pausado') isFixedBlocker = true;
+        }
+    }
+
+    if (item.isCarryOverFromPreviousDay === true && !isFixedBlocker) {
+        return null;
+    }
+
+    const fechaStr = item.fecha instanceof Date
+        ? item.fecha.toISOString().slice(0, 10)
+        : String(item.fecha || '').trim().slice(0, 10);
+    const horaStr = String(item.hora || item.hora_programada || '').trim().slice(0, 5);
+
+    let startMs = Number(item.startMs);
+    if (!Number.isFinite(startMs)) {
+        if (!isValidIsoCalendarDate(fechaStr) || !HHMM_REGEX.test(horaStr)) return null;
+        startMs = zonedDateTimeToUtcMs(fechaStr, horaStr, timeZone, 0);
+    }
+    if (!Number.isFinite(startMs)) return null;
+
+    if (isFixedBlocker && !Number.isFinite(Number(item.startMs))) {
+        const realStartRaw = serializeAgendaDateTime(item.hora_inicio_real || item.en_progreso_desde || item.startedAt);
+        const parsedRealMs = parseServerDateTimeMs(realStartRaw);
+        if (Number.isFinite(parsedRealMs) && parsedRealMs < startMs) {
+            startMs = parsedRealMs;
+        }
+    }
+
+    const zonedStart = utcMsToZonedDateTime(startMs, timeZone);
+    const resolvedFecha = isValidIsoCalendarDate(fechaStr) ? fechaStr : zonedStart.fecha;
+    const resolvedHora = HHMM_REGEX.test(horaStr) ? horaStr : zonedStart.hora;
+
+    let duracionMin = null;
+    if (domain === 'workout') {
+        const rawW = item.duracion_programada_min ?? item.duracionMin ?? item.duracion_min;
+        duracionMin = normalizeWorkoutDurationMin(rawW, 60, 480);
+    } else if (domain === 'meals') {
+        const mTipo = MEAL_BREAK_TIPOS_VALIDOS.has(rawTipo) ? rawTipo : 'break';
+        const rawM = item.duracion_min ?? item.duracionMin;
+        duracionMin = normalizeMealBreakDurationMin(rawM, mTipo, null, 480);
+    } else {
+        const parsedDur = parseAgendaDurationMin(item.duracion_min ?? item.duracionMin);
+        duracionMin = (parsedDur.valid && parsedDur.value > 0) ? parsedDur.value : 0;
+    }
+
+    const spanMinutes = duracionMin > 0 ? duracionMin : 1;
+    const endMs = startMs + spanMinutes * 60000;
+
+    const rawId = item.id !== undefined && item.id !== null && String(item.id).trim() !== ''
+        ? String(item.id).trim()
+        : '';
+    const numericId = Number.isInteger(Number(rawId)) && Number(rawId) > 0 ? Number(rawId) : null;
+    const slotClave = item.slot_clave ? String(item.slot_clave).trim() : null;
+    const templateId = item.templateId ? String(item.templateId).trim() : null;
+
+    let uidKey = '';
+    if (rawId) {
+        uidKey = `${domain}:${rawId}`;
+    } else if (domain === 'meals' && (slotClave || templateId)) {
+        uidKey = `${domain}:${resolvedFecha}:${slotClave || templateId}`;
+    } else if (domain === 'workout' && templateId) {
+        uidKey = `${domain}:${resolvedFecha}:${templateId}`;
+    } else {
+        uidKey = `${domain}:${resolvedFecha}:${resolvedHora}:${String(item.titulo || item.actividad || '').trim()}`;
+    }
+
+    const split = domain === 'agenda'
+        ? splitAgendaTitleAndDescription(item.actividad, item.titulo, item.descripcion)
+        : { titulo: item.titulo || '' };
+    const titulo = String(split.titulo || item.titulo || item.actividad || (domain === 'workout' ? 'Entrenamiento' : (domain === 'meals' ? 'Comida / Break' : 'Actividad'))).trim();
+    const categoria = String(item.categoria || 'personal').trim().toLowerCase() === 'universidad' ? 'universidad' : 'personal';
+    const orderDomain = domain === 'agenda' ? 1 : (domain === 'workout' ? 2 : 3);
+
+    return {
+        uidKey,
+        domain,
+        orderDomain,
+        id: numericId || rawId || uidKey,
+        numericId,
+        isVirtual: domain !== 'agenda' && !numericId,
+        slot_clave: slotClave,
+        templateId,
+        tipo: rawTipo || (domain === 'meals' ? 'break' : (domain === 'agenda' ? 'tarea' : 'workout')),
+        categoria,
+        titulo,
+        fecha: resolvedFecha,
+        hora: resolvedHora,
+        startMs,
+        endMs,
+        duracionMin,
+        spanMinutes,
+        isFixedBlocker,
+        rawRow: item.rawRow || item
+    };
+}
+
+function intervalsOverlapMs(startA, endA, startB, endB) {
+    return startA < endB && startB < endA;
+}
+
+function computeCrossDomainDominoWithBuffer({
+    primaryItem = null,
+    targetStartMs,
+    allItems = [],
+    bufferMin = 5,
+    timeZone = 'America/Monterrey'
+} = {}) {
+    const cleanTargetMs = Number(targetStartMs);
+    if (!primaryItem || !Number.isFinite(cleanTargetMs)) {
+        return {
+            primaryShift: null,
+            shiftedItems: [],
+            allFinalIntervals: [],
+            hasZeroOverlaps: true
+        };
+    }
+
+    const safeBufferMin = Math.max(0, Number.isFinite(Number(bufferMin)) ? Number(bufferMin) : 5);
+    const bufferMs = safeBufferMin * 60000;
+
+    const normPrimary = normalizeCrossDomainDominoDescriptor(primaryItem, timeZone);
+    if (!normPrimary) {
+        return {
+            primaryShift: null,
+            shiftedItems: [],
+            allFinalIntervals: [],
+            hasZeroOverlaps: true
+        };
+    }
+
+    const normalizedAll = [];
+    const seenKeys = new Set();
+    for (const raw of (Array.isArray(allItems) ? allItems : [])) {
+        const desc = normalizeCrossDomainDominoDescriptor(raw, timeZone);
+        if (!desc) continue;
+        if (desc.uidKey === normPrimary.uidKey) continue;
+        if (seenKeys.has(desc.uidKey)) continue;
+        seenKeys.add(desc.uidKey);
+        normalizedAll.push(desc);
+    }
+
+    const fixedBlockers = normalizedAll
+        .filter((d) => d.isFixedBlocker)
+        .sort((a, b) => a.startMs - b.startMs || a.orderDomain - b.orderDomain);
+
+    const movableItems = normalizedAll
+        .filter((d) => !d.isFixedBlocker)
+        .sort((a, b) =>
+            a.startMs - b.startMs ||
+            a.orderDomain - b.orderDomain ||
+            String(a.uidKey).localeCompare(String(b.uidKey))
+        );
+
+    const spanAMs = normPrimary.spanMinutes * 60000;
+    let startA = cleanTargetMs;
+    let adjustedAgainstBlocker = true;
+    while (adjustedAgainstBlocker) {
+        adjustedAgainstBlocker = false;
+        const endCandidate = startA + spanAMs;
+        for (const fb of fixedBlockers) {
+            if (intervalsOverlapMs(startA, endCandidate, fb.startMs, fb.endMs)) {
+                startA = fb.endMs + bufferMs;
+                adjustedAgainstBlocker = true;
+                break;
+            }
+        }
+    }
+    const endA = startA + spanAMs;
+    const zonedPrimaryStart = utcMsToZonedDateTime(startA, timeZone);
+    const primaryVisualEndMs = startA + (normPrimary.duracionMin > 0 ? normPrimary.duracionMin * 60000 : 0);
+    const zonedPrimaryEnd = utcMsToZonedDateTime(primaryVisualEndMs, timeZone);
+    const primaryShift = {
+        uidKey: normPrimary.uidKey,
+        domain: normPrimary.domain,
+        id: normPrimary.numericId || normPrimary.id,
+        isVirtual: normPrimary.isVirtual,
+        slot_clave: normPrimary.slot_clave,
+        templateId: normPrimary.templateId,
+        tipo: normPrimary.tipo,
+        categoria: normPrimary.categoria,
+        titulo: normPrimary.titulo,
+        oldFecha: normPrimary.fecha,
+        oldHora: normPrimary.hora,
+        oldStartMs: normPrimary.startMs,
+        fecha: zonedPrimaryStart.fecha,
+        newFecha: zonedPrimaryStart.fecha,
+        hora: zonedPrimaryStart.hora,
+        newHora: zonedPrimaryStart.hora,
+        newEndHora: zonedPrimaryEnd.hora,
+        newBloque: normPrimary.domain === 'agenda'
+            ? computePostponedAgendaBlock(zonedPrimaryStart.hora, normPrimary.categoria)
+            : null,
+        duracion_min: normPrimary.duracionMin,
+        startMs: startA,
+        endMs: endA,
+        rawRow: normPrimary.rawRow
+    };
+
+    const activePushIntervals = [{ uidKey: normPrimary.uidKey, startMs: startA, endMs: endA }];
+    const allOccupiedIntervals = [
+        ...fixedBlockers.map((fb) => ({ uidKey: fb.uidKey, startMs: fb.startMs, endMs: fb.endMs })),
+        { uidKey: normPrimary.uidKey, startMs: startA, endMs: endA }
+    ];
+
+    const shiftedItems = [];
+    const finalMovableIntervals = [];
+
+    for (const cand of movableItems) {
+        const candSpanMs = cand.spanMinutes * 60000;
+        let maxCollidingEndMs = null;
+        for (const pushed of activePushIntervals) {
+            if (intervalsOverlapMs(cand.startMs, cand.endMs, pushed.startMs, pushed.endMs)) {
+                if (maxCollidingEndMs === null || pushed.endMs > maxCollidingEndMs) {
+                    maxCollidingEndMs = pushed.endMs;
+                }
+            }
+        }
+
+        if (maxCollidingEndMs === null) {
+            allOccupiedIntervals.push({ uidKey: cand.uidKey, startMs: cand.startMs, endMs: cand.endMs });
+            finalMovableIntervals.push({
+                uidKey: cand.uidKey,
+                domain: cand.domain,
+                id: cand.numericId || cand.id,
+                fecha: cand.fecha,
+                hora: cand.hora,
+                startMs: cand.startMs,
+                endMs: cand.endMs,
+                shifted: false
+            });
+            continue;
+        }
+
+        let newStartMs = maxCollidingEndMs + bufferMs;
+        let hasCollision = true;
+        while (hasCollision) {
+            hasCollision = false;
+            const candEnd = newStartMs + candSpanMs;
+            for (const occ of allOccupiedIntervals) {
+                if (intervalsOverlapMs(newStartMs, candEnd, occ.startMs, occ.endMs)) {
+                    newStartMs = occ.endMs + bufferMs;
+                    hasCollision = true;
+                    break;
+                }
+            }
+        }
+
+        const newEndMs = newStartMs + candSpanMs;
+        const zonedNewStart = utcMsToZonedDateTime(newStartMs, timeZone);
+        const visualEndMs = newStartMs + (cand.duracionMin > 0 ? cand.duracionMin * 60000 : 0);
+        const zonedNewEnd = utcMsToZonedDateTime(visualEndMs, timeZone);
+
+        const shiftInfo = {
+            uidKey: cand.uidKey,
+            domain: cand.domain,
+            id: cand.numericId || cand.id,
+            isVirtual: cand.isVirtual,
+            slot_clave: cand.slot_clave,
+            templateId: cand.templateId,
+            tipo: cand.tipo,
+            categoria: cand.categoria,
+            titulo: cand.titulo,
+            fecha: cand.fecha,
+            oldFecha: cand.fecha,
+            newFecha: zonedNewStart.fecha,
+            oldHora: cand.hora,
+            newHora: zonedNewStart.hora,
+            newEndHora: zonedNewEnd.hora,
+            newBloque: cand.domain === 'agenda'
+                ? computePostponedAgendaBlock(zonedNewStart.hora, cand.categoria)
+                : null,
+            duracion_min: cand.duracionMin,
+            oldStartMs: cand.startMs,
+            startMs: newStartMs,
+            endMs: newEndMs,
+            rawRow: cand.rawRow
+        };
+
+        shiftedItems.push(shiftInfo);
+        activePushIntervals.push({ uidKey: cand.uidKey, startMs: newStartMs, endMs: newEndMs });
+        allOccupiedIntervals.push({ uidKey: cand.uidKey, startMs: newStartMs, endMs: newEndMs });
+        finalMovableIntervals.push({
+            uidKey: cand.uidKey,
+            domain: cand.domain,
+            id: cand.numericId || cand.id,
+            fecha: zonedNewStart.fecha,
+            hora: zonedNewStart.hora,
+            startMs: newStartMs,
+            endMs: newEndMs,
+            shifted: true
+        });
+    }
+
+    const allFinalIntervals = [
+        ...fixedBlockers.map((fb) => ({
+            uidKey: fb.uidKey,
+            domain: fb.domain,
+            id: fb.numericId || fb.id,
+            fecha: fb.fecha,
+            hora: fb.hora,
+            startMs: fb.startMs,
+            endMs: fb.endMs,
+            isFixedBlocker: true
+        })),
+        {
+            uidKey: primaryShift.uidKey,
+            domain: primaryShift.domain,
+            id: primaryShift.id,
+            fecha: primaryShift.newFecha,
+            hora: primaryShift.newHora,
+            startMs: primaryShift.startMs,
+            endMs: primaryShift.endMs,
+            isPrimary: true
+        },
+        ...finalMovableIntervals
+    ].sort((a, b) => a.startMs - b.startMs || String(a.uidKey).localeCompare(String(b.uidKey)));
+
+    let hasZeroOverlaps = true;
+    for (let i = 0; i < allFinalIntervals.length; i += 1) {
+        for (let j = i + 1; j < allFinalIntervals.length; j += 1) {
+            if (allFinalIntervals[j].startMs >= allFinalIntervals[i].endMs) break;
+            if (intervalsOverlapMs(
+                allFinalIntervals[i].startMs,
+                allFinalIntervals[i].endMs,
+                allFinalIntervals[j].startMs,
+                allFinalIntervals[j].endMs
+            )) {
+                hasZeroOverlaps = false;
+                break;
+            }
+        }
+        if (!hasZeroOverlaps) break;
+    }
+
+    return {
+        primaryShift,
+        shiftedItems,
+        allFinalIntervals,
+        hasZeroOverlaps
+    };
+}
+
+const AUTO_POSTPONE_MAX_WINDOW_MS = 360 * 60 * 1000;
+
+async function runAutoPostponeOverdueAgendaItems({
+    userId = 1,
+    settings = null,
+    nowMs = null
+} = {}) {
+    const uid = Number(userId) || 1;
+    const effSettings = settings && typeof settings === 'object'
+        ? settings
+        : await loadUserSettings(uid);
+
+    if (effSettings.autoPostponeOverdueTodoEnabled === false) {
+        return {
+            ok: true,
+            skipped: 'disabled',
+            shiftedPrimaryCount: 0,
+            shiftedSecondaryCount: 0,
+            shiftedItems: [],
+            affectedScopes: []
+        };
+    }
+
+    const tz = effSettings.timezone || 'America/Monterrey';
+    const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const localNow = getLocalNowParts(tz, new Date(safeNowMs));
+    const todayStr = localNow.dateStr;
+    const yesterdayStr = shiftAgendaYmdDaysServer(todayStr, -1);
+    const tomorrowStr = shiftAgendaYmdDaysServer(todayStr, 1);
+
+    const txResult = await withMySqlTransaction(db, async (queryTx) => {
+        const [agendaRangeRows, agendaInProgressRows] = await Promise.all([
+            queryTx(
+                `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
+                        TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
+                        COALESCE(tipo, 'evento') AS tipo,
+                        COALESCE(categoria, 'personal') AS categoria,
+                        materia_id, materia_nombre,
+                        COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
+                        completada, recordatorio_min, duracion_min, en_progreso_desde, serie_id
+                 FROM RegistrosAgenda
+                 WHERE fecha BETWEEN ? AND ?
+                 ORDER BY fecha ASC, hora ASC, id ASC`,
+                [yesterdayStr, tomorrowStr]
+            ),
+            queryTx(
+                `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
+                        TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
+                        COALESCE(tipo, 'evento') AS tipo,
+                        COALESCE(categoria, 'personal') AS categoria,
+                        materia_id, materia_nombre,
+                        COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
+                        completada, recordatorio_min, duracion_min, en_progreso_desde, serie_id
+                 FROM RegistrosAgenda
+                 WHERE estado = 'in_progress' AND completada = 0
+                 ORDER BY fecha ASC, hora ASC, id ASC`
+            )
+        ]);
+
+        const allAgendaRows = dedupeRowsById([
+            ...(Array.isArray(agendaRangeRows) ? agendaRangeRows : []),
+            ...(Array.isArray(agendaInProgressRows) ? agendaInProgressRows : [])
+        ]);
+
+        const overdueAgendaSeeds = [];
+        for (const row of allAgendaRows) {
+            if (!row) continue;
+            const rFecha = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha || '').slice(0, 10);
+            if (rFecha !== yesterdayStr && rFecha !== todayStr) continue;
+            const est = normalizeAgendaStatusInput(row.estado) || (Number(row.completada) === 1 ? 'done' : 'todo');
+            if (est !== 'todo' || Number(row.completada) === 1) continue;
+            const rHora = String(row.hora || '').trim().slice(0, 5);
+            if (!HHMM_REGEX.test(rHora)) continue;
+            const schedMs = zonedDateTimeToUtcMs(rFecha, rHora, tz, 0);
+            const elapsedMs = safeNowMs - schedMs;
+            if (elapsedMs >= 10 * 60000 && elapsedMs <= AUTO_POSTPONE_MAX_WINDOW_MS) {
+                overdueAgendaSeeds.push({ row, schedMs });
+            }
+        }
+
+        if (overdueAgendaSeeds.length === 0) {
+            return {
+                shiftedPrimaryCount: 0,
+                shiftedSecondaryCount: 0,
+                shiftedItems: [],
+                affectedScopes: []
+            };
+        }
+
+        const [wkDbRows, mbDbRows] = await Promise.all([
+            queryWorkoutRangeRows(queryTx, uid, yesterdayStr, tomorrowStr).catch(() => []),
+            queryMealBreakRangeRows(queryTx, uid, yesterdayStr, tomorrowStr).catch(() => [])
+        ]);
+
+        const effectiveWorkouts = buildEffectiveWorkoutsForRange({
+            dbRows: wkDbRows,
+            settings: effSettings,
+            beginDate: yesterdayStr,
+            endDate: tomorrowStr,
+            userId: uid,
+            nowMs: safeNowMs
+        });
+        const effectiveMeals = buildEffectiveMealsBreaksForRange({
+            dbRows: mbDbRows,
+            settings: effSettings,
+            beginDate: yesterdayStr,
+            endDate: tomorrowStr,
+            userId: uid,
+            includeUnconfiguredMandatoryMeals: true
+        });
+
+        const workingMap = new Map();
+        const initialCoords = new Map();
+
+        const registerWorkingItem = (rawItem, domainHint) => {
+            const desc = normalizeCrossDomainDominoDescriptor({ ...rawItem, domain: domainHint }, tz);
+            if (!desc) return;
+            if (workingMap.has(desc.uidKey)) return;
+            workingMap.set(desc.uidKey, desc);
+            initialCoords.set(desc.uidKey, {
+                fecha: desc.fecha,
+                hora: desc.hora
+            });
+        };
+
+        for (const a of allAgendaRows) registerWorkingItem(a, 'agenda');
+        for (const w of effectiveWorkouts) registerWorkingItem(w, 'workout');
+        for (const m of effectiveMeals) registerWorkingItem(m, 'meals');
+
+        overdueAgendaSeeds.sort((a, b) => a.schedMs - b.schedMs || Number(a.row.id) - Number(b.row.id));
+
+        const dirtyPrimaryKeys = new Set();
+        const dirtyAllKeys = new Set();
+
+        for (const seed of overdueAgendaSeeds) {
+            const seedKey = `agenda:${Number(seed.row.id)}`;
+            const currentPrimary = workingMap.get(seedKey);
+            if (!currentPrimary || currentPrimary.isFixedBlocker) continue;
+            if (currentPrimary.fecha !== yesterdayStr && currentPrimary.fecha !== todayStr) continue;
+
+            const elapsedMs = safeNowMs - currentPrimary.startMs;
+            if (elapsedMs < 10 * 60000 || elapsedMs > AUTO_POSTPONE_MAX_WINDOW_MS) continue;
+
+            const shiftTarget = computeOverdueTodoAutoShiftTarget(currentPrimary.startMs, safeNowMs);
+            if (!shiftTarget.shouldShift) continue;
+
+            const domino = computeCrossDomainDominoWithBuffer({
+                primaryItem: currentPrimary,
+                targetStartMs: shiftTarget.targetStartMs,
+                allItems: Array.from(workingMap.values()),
+                bufferMin: 5,
+                timeZone: tz
+            });
+
+            if (domino.primaryShift) {
+                const ps = domino.primaryShift;
+                if (ps.newFecha !== currentPrimary.fecha || ps.newHora !== currentPrimary.hora) {
+                    workingMap.set(currentPrimary.uidKey, {
+                        ...currentPrimary,
+                        fecha: ps.newFecha,
+                        hora: ps.newHora,
+                        startMs: ps.startMs,
+                        endMs: ps.endMs
+                    });
+                    dirtyPrimaryKeys.add(currentPrimary.uidKey);
+                    dirtyAllKeys.add(currentPrimary.uidKey);
+                }
+            }
+
+            for (const sec of domino.shiftedItems) {
+                const existingSec = workingMap.get(sec.uidKey);
+                if (!existingSec) continue;
+                workingMap.set(sec.uidKey, {
+                    ...existingSec,
+                    fecha: sec.newFecha,
+                    hora: sec.newHora,
+                    startMs: sec.startMs,
+                    endMs: sec.endMs
+                });
+                dirtyAllKeys.add(sec.uidKey);
+            }
+        }
+
+        const affectedScopes = new Set();
+        const persistedShifts = [];
+        let shiftedPrimaryCount = 0;
+        let shiftedSecondaryCount = 0;
+
+        for (const key of dirtyAllKeys) {
+            const item = workingMap.get(key);
+            const init = initialCoords.get(key);
+            if (!item || !init) continue;
+            if (item.fecha === init.fecha && item.hora === init.hora) continue;
+
+            const isPrimary = dirtyPrimaryKeys.has(key);
+            if (isPrimary) shiftedPrimaryCount += 1;
+            else shiftedSecondaryCount += 1;
+
+            if (item.domain === 'agenda') {
+                const nextBloque = computePostponedAgendaBlock(item.hora, item.categoria || 'personal');
+                await queryTx(
+                    'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                    [item.fecha, nextBloque, item.hora, Number(item.numericId || item.id)]
+                );
+                await clearAgendaReminders(queryTx, Number(item.numericId || item.id), { userId: uid });
+                affectedScopes.add('agenda');
+                persistedShifts.push({
+                    domain: 'agenda',
+                    id: Number(item.numericId || item.id),
+                    titulo: item.titulo,
+                    oldFecha: init.fecha,
+                    oldHora: init.hora,
+                    fecha: item.fecha,
+                    newFecha: item.fecha,
+                    newHora: item.hora,
+                    duracion_min: item.duracionMin,
+                    isPrimary
+                });
+            } else if (item.domain === 'workout') {
+                const raw = item.rawRow || {};
+                const nextPayload = {
+                    usuario_id: uid,
+                    fecha: item.fecha,
+                    titulo: String(raw.titulo || item.titulo || 'Entrenamiento').slice(0, 120),
+                    hora_programada: `${item.hora}:00`,
+                    duracion_programada_min: item.duracionMin || 60,
+                    estado: 'programado',
+                    hora_inicio_real: null,
+                    hora_fin_real: null,
+                    en_progreso_desde: null,
+                    pausado_desde: null,
+                    segundos_pausados: 0,
+                    duracion_real_min: null,
+                    notas: raw.notas ?? null
+                };
+                let savedId = Number.isInteger(Number(item.numericId)) && Number(item.numericId) > 0
+                    ? Number(item.numericId)
+                    : null;
+                if (savedId) {
+                    await updateWorkoutRowById(queryTx, savedId, uid, nextPayload);
+                } else {
+                    savedId = await insertWorkoutRow(queryTx, nextPayload);
+                }
+                await clearWorkoutReminders(queryTx, savedId, {
+                    userId: uid,
+                    fecha: init.fecha,
+                    previousFecha: item.fecha,
+                    extraTemplateId: item.templateId
+                });
+                await clearWorkoutEndingReminders(queryTx, uid, savedId, init.fecha, item.templateId, [item.fecha]);
+                affectedScopes.add('workout');
+                persistedShifts.push({
+                    domain: 'workout',
+                    id: savedId,
+                    titulo: item.titulo,
+                    oldFecha: init.fecha,
+                    oldHora: init.hora,
+                    fecha: item.fecha,
+                    newFecha: item.fecha,
+                    newHora: item.hora,
+                    duracion_min: item.duracionMin,
+                    isPrimary
+                });
+            } else if (item.domain === 'meals') {
+                const raw = item.rawRow || {};
+                const nextPayload = {
+                    usuario_id: uid,
+                    fecha: item.fecha,
+                    tipo: item.tipo || raw.tipo || 'break',
+                    slot_clave: item.slot_clave || raw.slot_clave || null,
+                    titulo: String(raw.titulo || item.titulo || 'Comida / Break').slice(0, 120),
+                    hora_programada: `${item.hora}:00`,
+                    duracion_min: item.duracionMin || 30,
+                    estado: 'programado',
+                    hora_inicio_real: null,
+                    hora_fin_real: null,
+                    notas: raw.notas ?? null
+                };
+                let savedId = Number.isInteger(Number(item.numericId)) && Number(item.numericId) > 0
+                    ? Number(item.numericId)
+                    : null;
+                if (savedId) {
+                    await updateMealBreakRowById(queryTx, savedId, uid, nextPayload);
+                } else {
+                    savedId = await insertMealBreakRow(queryTx, nextPayload);
+                }
+                await clearMealBreakReminders(queryTx, savedId, {
+                    userId: uid,
+                    fecha: init.fecha,
+                    previousFecha: item.fecha,
+                    extraSlotKey: nextPayload.slot_clave
+                });
+                affectedScopes.add('meals');
+                persistedShifts.push({
+                    domain: 'meals',
+                    id: savedId,
+                    titulo: item.titulo,
+                    oldFecha: init.fecha,
+                    oldHora: init.hora,
+                    fecha: item.fecha,
+                    newFecha: item.fecha,
+                    newHora: item.hora,
+                    duracion_min: item.duracionMin,
+                    isPrimary
+                });
+            }
+        }
+
+        return {
+            shiftedPrimaryCount,
+            shiftedSecondaryCount,
+            shiftedItems: persistedShifts,
+            affectedScopes: Array.from(affectedScopes)
+        };
+    });
+
+    for (const scope of txResult.affectedScopes) {
+        bumpSyncRevision(scope);
+    }
+
+    return {
+        ok: true,
+        ...txResult
+    };
 }
 
 function resolveLocalNowEpochMs(localNow, fallbackTz = 'America/Monterrey') {
@@ -16385,8 +17183,19 @@ async function runReminderSchedulerTick({ nowDate = null, bypassSlotCheck = fals
                 }
                 if (!Array.isArray(admins) || admins.length === 0) return { ok: true, usersEvaluated: 0 };
                 let evaluated = 0;
+                const tickNowMs = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate.getTime() : Date.now();
                 for (const adminUser of admins) {
                     try {
+                        try {
+                            const adminSettingsForAuto = await loadUserSettings(adminUser.id);
+                            await runAutoPostponeOverdueAgendaItems({
+                                userId: adminUser.id,
+                                settings: adminSettingsForAuto,
+                                nowMs: tickNowMs
+                            });
+                        } catch (autoPostponeErr) {
+                            console.error('[AUTO_POSTPONE_SCHEDULER_ERROR]', adminUser.id, autoPostponeErr.message);
+                        }
                         await evaluateAndDispatchUserReminders(adminUser, { dispatchPush: true, nowDate });
                         evaluated += 1;
                     } catch (userErr) {
@@ -24016,6 +24825,10 @@ module.exports = {
     computeAgendaInProgressShiftPlan,
     normalizeAgendaEndingLeadMinutes,
     zonedDateTimeToUtcMs,
+    utcMsToZonedDateTime,
+    computeOverdueTodoAutoShiftTarget,
+    computeCrossDomainDominoWithBuffer,
+    runAutoPostponeOverdueAgendaItems,
     getLocalNowParts,
     evaluateWorkoutReminders,
     evaluateMealBreakReminders,
