@@ -2402,7 +2402,25 @@ function cargarInicioResumen() {
                     ? window.DailyHubI18n.momentLabel(r.momento_dia)
                     : (MOMENTOS_LABELS[r.momento_dia] || r.momento_dia);
                 txt.textContent = mLbl;
+                const hex = String(r.color_hex || '').toUpperCase();
+                const rawMood = r.estado_animo || MOOD_COLOR_LABELS[hex] || '';
+                const moodLbl = rawMood && window.DailyHubI18n && typeof window.DailyHubI18n.moodLabel === 'function'
+                    ? window.DailyHubI18n.moodLabel(rawMood)
+                    : rawMood;
+                const cleanMotivo = typeof r.motivo === 'string' ? r.motivo.trim() : '';
+                const tooltipText = cleanMotivo
+                    ? `${mLbl}${moodLbl ? ` (${moodLbl})` : ''} — ${cleanMotivo}`
+                    : `${mLbl}${moodLbl ? `: ${moodLbl}` : ''}`;
+                chip.title = tooltipText;
+                chip.setAttribute('aria-label', tooltipText);
                 chip.append(dot, txt);
+                if (cleanMotivo) {
+                    const icon = document.createElement('span');
+                    icon.className = 'home-mood-reason-icon';
+                    icon.setAttribute('aria-hidden', 'true');
+                    icon.textContent = '💬';
+                    chip.appendChild(icon);
+                }
                 wrap.appendChild(chip);
             });
             moodBox.appendChild(wrap);
@@ -2674,6 +2692,17 @@ function cargarInicioResumen() {
 // MOOD TRACKER FORM LOGIC
 // ==========================================
 const formRegistro = document.getElementById('moodForm');
+const todayMoodRowsByMoment = new Map();
+
+function sanitizeMoodReasonClient(raw) {
+    return String(raw || '')
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/[\x00-\x1F\x7F]/g, '')
+        .trim()
+        .slice(0, 255);
+}
+
+let selectMoodFromChecklistHandler = null;
 
 function renderMoodChecklist(rows = []) {
     const checklist = document.getElementById('moodTodayChecklist');
@@ -2684,8 +2713,12 @@ function renderMoodChecklist(rows = []) {
     if (!checklist) return;
 
     const byMomento = new Map();
+    todayMoodRowsByMoment.clear();
     (Array.isArray(rows) ? rows : []).forEach(r => {
-        if (r && r.momento_dia) byMomento.set(r.momento_dia, r);
+        if (r && r.momento_dia) {
+            byMomento.set(r.momento_dia, r);
+            todayMoodRowsByMoment.set(r.momento_dia, r);
+        }
     });
 
     checklist.replaceChildren(...MOOD_BLOCK_ORDER.map(block => {
@@ -2707,11 +2740,22 @@ function renderMoodChecklist(rows = []) {
         sub.textContent = block.range;
         left.append(title, sub);
 
+        const cleanMotivo = entry && typeof entry.motivo === 'string' ? entry.motivo.trim() : '';
+        if (cleanMotivo) {
+            const reasonPreview = document.createElement('span');
+            reasonPreview.className = 'today-check-reason-preview';
+            if (typeof protectUserNode === 'function') protectUserNode(reasonPreview);
+            else reasonPreview.setAttribute('data-no-i18n', 'true');
+            reasonPreview.textContent = `💬 ${cleanMotivo}`;
+            left.appendChild(reasonPreview);
+            btn.title = cleanMotivo;
+        }
+
         const status = document.createElement('div');
         status.className = 'today-check-status';
         if (entry && entry.color_hex) {
             const hex = String(entry.color_hex).toUpperCase();
-            const rawMood = MOOD_COLOR_LABELS[hex] || '';
+            const rawMood = entry.estado_animo || MOOD_COLOR_LABELS[hex] || '';
             const label = rawMood && window.DailyHubI18n && typeof window.DailyHubI18n.moodLabel === 'function'
                 ? window.DailyHubI18n.moodLabel(rawMood)
                 : (rawMood || tUi('Logged', 'Registrado'));
@@ -2735,6 +2779,9 @@ function renderMoodChecklist(rows = []) {
             if (momentoSelect) momentoSelect.value = block.key;
             checklist.querySelectorAll('.today-check-item').forEach(el => el.classList.remove('is-active'));
             btn.classList.add('is-active');
+            if (entry && typeof selectMoodFromChecklistHandler === 'function') {
+                selectMoodFromChecklistHandler(entry);
+            }
         });
         return btn;
     }));
@@ -2775,7 +2822,7 @@ if (formRegistro) {
         if (!preview) return;
         if (!estadoSeleccionado || !colorSeleccionado) {
             preview.classList.remove('has-mood');
-            preview.textContent = 'No mood selected yet';
+            preview.textContent = tUi('No mood selected yet', 'Aún no seleccionas una emoción');
             return;
         }
         preview.classList.add('has-mood');
@@ -2784,7 +2831,10 @@ if (formRegistro) {
         dot.style.backgroundColor = colorSeleccionado;
         dot.style.width = '12px';
         dot.style.height = '12px';
-        preview.replaceChildren(dot, document.createTextNode(estadoSeleccionado));
+        const displayMood = (window.DailyHubI18n && typeof window.DailyHubI18n.moodLabel === 'function')
+            ? window.DailyHubI18n.moodLabel(estadoSeleccionado)
+            : estadoSeleccionado;
+        preview.replaceChildren(dot, document.createTextNode(displayMood));
     };
 
     const botones = document.querySelectorAll('.mood-btn');
@@ -2798,6 +2848,27 @@ if (formRegistro) {
             setInlineBanner('moodStatusBanner', '', '');
         });
     });
+
+    selectMoodFromChecklistHandler = (entry) => {
+        if (!entry) return;
+        const targetHex = String(entry.color_hex || '').trim().toUpperCase();
+        const targetMood = String(entry.estado_animo || MOOD_COLOR_LABELS[targetHex] || '').trim();
+        let matchedBtn = null;
+        botones.forEach((b) => {
+            const bMood = String(b.getAttribute('data-mood') || '').trim();
+            const bColor = String(b.getAttribute('data-color') || '').trim().toUpperCase();
+            const isMatch = (targetMood && bMood.toLowerCase() === targetMood.toLowerCase())
+                || (targetHex && bColor === targetHex);
+            b.classList.toggle('selected', isMatch);
+            if (isMatch && !matchedBtn) matchedBtn = b;
+        });
+        if (matchedBtn) {
+            estadoSeleccionado = matchedBtn.getAttribute('data-mood') || targetMood;
+            colorSeleccionado = matchedBtn.getAttribute('data-color') || entry.color_hex || '';
+            updateMoodPreview();
+            setInlineBanner('moodStatusBanner', '', '');
+        }
+    };
 
     const fechaEl = document.getElementById('fecha');
     const momentoDia = document.getElementById('momento');
@@ -2827,6 +2898,181 @@ if (formRegistro) {
     }
 
     let lastSavedMoodSignature = '';
+    let pendingMoodDraft = null;
+    let isSavingMoodReason = false;
+
+    const reasonModal = document.getElementById('moodReasonModal');
+    const reasonInput = document.getElementById('moodReasonInput');
+    const reasonCharCount = document.getElementById('moodReasonCharCount');
+    const reasonModeBadge = document.getElementById('moodReasonModalModeBadge');
+    const reasonDateMoment = document.getElementById('moodReasonDateMoment');
+    const reasonColorDot = document.getElementById('moodReasonColorDot');
+    const reasonEmotionLabel = document.getElementById('moodReasonEmotionLabel');
+    const btnReasonClose = document.getElementById('btnCloseMoodReasonModal');
+    const btnReasonCancel = document.getElementById('btnMoodReasonCancel');
+    const btnReasonSave = document.getElementById('btnMoodReasonSave');
+    const btnReasonSaveNoText = document.getElementById('btnMoodReasonSaveWithoutText');
+
+    const updateMoodReasonCharCounter = () => {
+        if (!reasonCharCount || !reasonInput) return;
+        const len = String(reasonInput.value || '').length;
+        reasonCharCount.textContent = `${len} / 255`;
+        reasonCharCount.classList.toggle('is-near-limit', len >= 240);
+    };
+
+    const closeMoodReasonModal = ({ force = false } = {}) => {
+        if (!reasonModal) return;
+        if (isSavingMoodReason && !force) return;
+        reasonModal.hidden = true;
+        pendingMoodDraft = null;
+        if (typeof syncModalScrollLock === 'function') syncModalScrollLock();
+        if (typeof schedulePendingSyncFlush === 'function') schedulePendingSyncFlush();
+    };
+
+    const openMoodReasonModal = (draft) => {
+        if (!reasonModal || !draft) return false;
+        pendingMoodDraft = draft;
+        const existing = todayMoodRowsByMoment.get(draft.momento_dia);
+        const existingDate = existing?.fecha instanceof Date
+            ? existing.fecha.toISOString().slice(0, 10)
+            : String(existing?.fecha || '').slice(0, 10);
+        const isEditingExisting = Boolean(existing && (!existingDate || existingDate === draft.fecha));
+
+        if (reasonModeBadge) {
+            reasonModeBadge.classList.toggle('is-editing', isEditingExisting);
+            reasonModeBadge.textContent = isEditingExisting
+                ? tUi('Editing current check-in', 'Editando registro actual')
+                : tUi('New check-in', 'Nuevo registro');
+        }
+        if (reasonDateMoment) {
+            const mLoc = (window.DailyHubI18n && typeof window.DailyHubI18n.momentLabel === 'function')
+                ? window.DailyHubI18n.momentLabel(draft.momento_dia)
+                : draft.momento_dia;
+            reasonDateMoment.textContent = `${draft.fecha} · ${mLoc}`;
+        }
+        if (reasonColorDot) {
+            reasonColorDot.style.backgroundColor = draft.color_hex;
+        }
+        if (reasonEmotionLabel) {
+            const moodLoc = (window.DailyHubI18n && typeof window.DailyHubI18n.moodLabel === 'function')
+                ? window.DailyHubI18n.moodLabel(draft.estado_animo)
+                : draft.estado_animo;
+            reasonEmotionLabel.textContent = moodLoc;
+        }
+        if (reasonInput) {
+            reasonInput.value = isEditingExisting && typeof existing?.motivo === 'string'
+                ? existing.motivo.slice(0, 255)
+                : '';
+            updateMoodReasonCharCounter();
+        }
+        reasonModal.hidden = false;
+        if (typeof syncModalScrollLock === 'function') syncModalScrollLock();
+        if (reasonInput) {
+            setTimeout(() => {
+                try {
+                    reasonInput.focus();
+                    const endPos = reasonInput.value.length;
+                    reasonInput.setSelectionRange(endPos, endPos);
+                } catch (_) {}
+            }, 30);
+        }
+        return true;
+    };
+
+    const persistMoodEntry = async (draft, motivoRaw, triggerBtn) => {
+        const cleanMotivo = sanitizeMoodReasonClient(motivoRaw);
+        const payload = {
+            fecha: draft.fecha,
+            momento_dia: draft.momento_dia,
+            estado_animo: draft.estado_animo,
+            color_hex: draft.color_hex,
+            motivo: cleanMotivo || null
+        };
+        const moodSignature = `${payload.fecha}|${payload.momento_dia}|${payload.estado_animo}|${cleanMotivo}`;
+        if (moodSignature === lastSavedMoodSignature) {
+            closeMoodReasonModal({ force: true });
+            setInlineBanner(
+                'moodStatusBanner',
+                'info',
+                tUi(
+                    'This exact mood and reason are already saved for this date and time block.',
+                    'Este mismo estado de ánimo y motivo ya están guardados para esta fecha y etapa del día.'
+                )
+            );
+            return;
+        }
+
+        setInlineBanner('moodStatusBanner', '', '');
+        const lockEl = triggerBtn || document.getElementById('btn-save-mood');
+        const siblingBtn = lockEl === btnReasonSave ? btnReasonSaveNoText : btnReasonSave;
+
+        isSavingMoodReason = true;
+        if (siblingBtn) siblingBtn.disabled = true;
+        try {
+            await runWithButtonLock(lockEl, async () => {
+                try {
+                    const mensaje = await submitMutationRequest({
+                        url: '/api/insert-mood',
+                        method: 'POST',
+                        scopeKey: 'mood',
+                        signature: moodSignature,
+                        buildBody: () => payload
+                    });
+                    lastSavedMoodSignature = moodSignature;
+                    const cleanMsg = String(mensaje || 'Mood saved!').replace(/\n/g, ' · ');
+                    closeMoodReasonModal({ force: true });
+                    setInlineBanner('moodStatusBanner', 'ok', cleanMsg);
+                    showToast('ok', cleanMsg);
+                    botones.forEach(b => b.classList.remove('selected'));
+                    estadoSeleccionado = '';
+                    colorSeleccionado = '';
+                    updateMoodPreview();
+                    cargarMoodsHoy({ autoAdvancePending: true });
+                    cargarRecordatoriosActivos();
+                } catch (error) {
+                    setInlineBanner('moodStatusBanner', 'err', 'Error: ' + error.message);
+                    showToast('err', error.message);
+                }
+            }, { loadingText: tUi('Saving...', 'Guardando...') });
+        } finally {
+            isSavingMoodReason = false;
+            if (siblingBtn) siblingBtn.disabled = false;
+        }
+    };
+
+    if (reasonInput) {
+        reasonInput.addEventListener('input', updateMoodReasonCharCounter);
+        reasonInput.addEventListener('keydown', (ev) => {
+            if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && pendingMoodDraft && !isSavingMoodReason) {
+                ev.preventDefault();
+                persistMoodEntry(pendingMoodDraft, reasonInput.value, btnReasonSave);
+            }
+        });
+    }
+    if (btnReasonClose) btnReasonClose.addEventListener('click', () => closeMoodReasonModal());
+    if (btnReasonCancel) btnReasonCancel.addEventListener('click', () => closeMoodReasonModal());
+    if (reasonModal) {
+        reasonModal.addEventListener('click', (ev) => {
+            if (ev.target === reasonModal) closeMoodReasonModal();
+        });
+    }
+    if (btnReasonSave) {
+        btnReasonSave.addEventListener('click', () => {
+            if (!pendingMoodDraft || isSavingMoodReason) return;
+            persistMoodEntry(pendingMoodDraft, reasonInput ? reasonInput.value : '', btnReasonSave);
+        });
+    }
+    if (btnReasonSaveNoText) {
+        btnReasonSaveNoText.addEventListener('click', () => {
+            if (!pendingMoodDraft || isSavingMoodReason) return;
+            persistMoodEntry(pendingMoodDraft, '', btnReasonSaveNoText);
+        });
+    }
+    document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && reasonModal && !reasonModal.hidden && !isSavingMoodReason) {
+            closeMoodReasonModal();
+        }
+    });
 
     formRegistro.addEventListener('submit', (e) => {
         e.preventDefault();
@@ -2835,7 +3081,7 @@ if (formRegistro) {
         if (!btnGuardarMood || busyActionElements.has(btnGuardarMood) || btnGuardarMood.disabled) return;
 
         if (!estadoSeleccionado) {
-            setInlineBanner('moodStatusBanner', 'err', 'Please select a mood tile before saving.');
+            setInlineBanner('moodStatusBanner', 'err', tUi('Please select a mood tile before saving.', 'Selecciona una emoción antes de guardar.'));
             return;
         }
 
@@ -2847,43 +3093,74 @@ if (formRegistro) {
         };
 
         if (!datos.fecha || !datos.momento_dia) {
-            setInlineBanner('moodStatusBanner', 'err', 'Please select both date and time of day.');
+            setInlineBanner('moodStatusBanner', 'err', tUi('Please select both date and time of day.', 'Selecciona la fecha y el momento del día.'));
             return;
         }
 
-        const moodSignature = `${datos.fecha}|${datos.momento_dia}|${datos.estado_animo}`;
-        if (moodSignature === lastSavedMoodSignature) {
-            setInlineBanner('moodStatusBanner', 'info', 'This exact mood is already saved for this date and time block.');
-            return;
+        if (!openMoodReasonModal(datos)) {
+            persistMoodEntry(datos, '', btnGuardarMood);
         }
-
-        setInlineBanner('moodStatusBanner', '', '');
-
-        runWithButtonLock(btnGuardarMood, async () => {
-            try {
-                const mensaje = await submitMutationRequest({
-                    url: '/api/insert-mood',
-                    method: 'POST',
-                    scopeKey: 'mood',
-                    signature: moodSignature,
-                    buildBody: () => datos
-                });
-                lastSavedMoodSignature = moodSignature;
-                const cleanMsg = String(mensaje || 'Mood saved!').replace(/\n/g, ' · ');
-                setInlineBanner('moodStatusBanner', 'ok', cleanMsg);
-                showToast('ok', cleanMsg);
-                botones.forEach(b => b.classList.remove('selected'));
-                estadoSeleccionado = '';
-                colorSeleccionado = '';
-                updateMoodPreview();
-                cargarMoodsHoy({ autoAdvancePending: true });
-                cargarRecordatoriosActivos();
-            } catch (error) {
-                setInlineBanner('moodStatusBanner', 'err', 'Error: ' + error.message);
-                showToast('err', error.message);
-            }
-        }, { loadingText: 'Saving...' });
     });
+}
+
+function renderResumenMoodReasonDetail(detail = null) {
+    const box = document.getElementById('resumenMoodReasonDetail');
+    const panel = document.getElementById('resumenPanelMood');
+    if (panel) {
+        panel.querySelectorAll('.mood-cell-trigger.is-selected').forEach((el) => el.classList.remove('is-selected'));
+    }
+    if (!box) return;
+    if (!detail || !detail.motivo) {
+        box.hidden = true;
+        box.dataset.activeKey = '';
+        box.replaceChildren();
+        return;
+    }
+
+    const detailKey = `${detail.fechaIso}|${detail.momentoDia}`;
+    if (!box.hidden && box.dataset.activeKey === detailKey) {
+        box.hidden = true;
+        box.dataset.activeKey = '';
+        box.replaceChildren();
+        return;
+    }
+
+    if (detail.triggerEl) {
+        detail.triggerEl.classList.add('is-selected');
+    }
+    box.dataset.activeKey = detailKey;
+
+    const head = document.createElement('div');
+    head.className = 'mood-reason-detail-head';
+
+    const title = document.createElement('div');
+    title.className = 'mood-reason-detail-title';
+    const dot = document.createElement('span');
+    dot.className = 'color-dot';
+    dot.style.backgroundColor = detail.colorHex || '#94a3b8';
+    const metaText = document.createElement('span');
+    if (typeof protectUserNode === 'function') protectUserNode(metaText);
+    else metaText.setAttribute('data-no-i18n', 'true');
+    metaText.textContent = `${detail.fechaIso} (${detail.dayLoc}) · ${detail.momentLoc} · ${detail.moodName}`;
+    title.append(dot, metaText);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'mood-reason-detail-close';
+    closeBtn.setAttribute('aria-label', tUi('Close', 'Cerrar'));
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', () => renderResumenMoodReasonDetail(null));
+
+    head.append(title, closeBtn);
+
+    const body = document.createElement('p');
+    body.className = 'mood-reason-detail-body';
+    if (typeof protectUserNode === 'function') protectUserNode(body);
+    else body.setAttribute('data-no-i18n', 'true');
+    body.textContent = `${tUi('Reason / Why:', 'Porqué / Motivo:')} ${detail.motivo}`;
+
+    box.replaceChildren(head, body);
+    box.hidden = false;
 }
 
 // ==========================================
@@ -3147,6 +3424,7 @@ function cargarResumenSemanalActual() {
     };
 
     document.querySelectorAll('.mood-cell').forEach(celda => { celda.innerHTML = ''; });
+    renderResumenMoodReasonDetail(null);
     const diasSemanaEn = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     const orderedDayNames = win.days.map(d => d.dayNameEn);
 
@@ -3157,14 +3435,18 @@ function cargarResumenSemanalActual() {
             const moodList = Array.isArray(registros) ? registros : [];
             updateResumenTabBadgeCounts({ mood: moodList.length });
             document.querySelectorAll('.mood-cell').forEach(celda => { celda.innerHTML = ''; });
+            renderResumenMoodReasonDetail(null);
             moodList.forEach(registro => {
+                const fechaIso = registro.fecha instanceof Date
+                    ? registro.fecha.toISOString().slice(0, 10)
+                    : String(registro.fecha || '').slice(0, 10);
                 const fechaObj = new Date(registro.fecha);
                 const nombreDia = diasSemanaEn[fechaObj.getUTCDay()];
                 const celda = document.querySelector(`.mood-cell[data-day="${nombreDia}"][data-time="${registro.momento_dia}"]`);
 
                 if (celda) {
                     const hex = String(registro.color_hex || '').toUpperCase();
-                    const rawMood = MOOD_COLOR_LABELS[hex] || '';
+                    const rawMood = registro.estado_animo || MOOD_COLOR_LABELS[hex] || '';
                     const moodName = rawMood && window.DailyHubI18n && typeof window.DailyHubI18n.moodLabel === 'function'
                         ? window.DailyHubI18n.moodLabel(rawMood)
                         : (rawMood || tUi('Logged Mood', 'Ánimo registrado'));
@@ -3174,12 +3456,43 @@ function cargarResumenSemanalActual() {
                     const momentLoc = window.DailyHubI18n && typeof window.DailyHubI18n.momentLabel === 'function'
                         ? window.DailyHubI18n.momentLabel(registro.momento_dia)
                         : (registro.momento_dia === 'Madrugada' ? 'Late Night' : registro.momento_dia);
+                    const cleanMotivo = typeof registro.motivo === 'string' ? registro.motivo.trim() : '';
+                    const dotTitle = cleanMotivo
+                        ? `${dayLoc} · ${fechaIso} (${momentLoc}): ${moodName} — ${cleanMotivo}`
+                        : `${dayLoc} (${momentLoc}): ${moodName}`;
                     const dot = document.createElement('span');
                     dot.className = 'color-dot';
                     dot.style.backgroundColor = registro.color_hex;
-                    dot.title = `${dayLoc} (${momentLoc}): ${moodName}`;
-                    dot.setAttribute('aria-label', dot.title);
-                    celda.replaceChildren(dot);
+                    dot.title = dotTitle;
+                    dot.setAttribute('aria-label', dotTitle);
+
+                    if (cleanMotivo) {
+                        const triggerBtn = document.createElement('button');
+                        triggerBtn.type = 'button';
+                        triggerBtn.className = 'mood-cell-trigger has-reason';
+                        triggerBtn.title = dotTitle;
+                        triggerBtn.setAttribute('aria-label', dotTitle);
+                        const badge = document.createElement('span');
+                        badge.className = 'mood-reason-badge';
+                        badge.setAttribute('aria-hidden', 'true');
+                        badge.textContent = '💬';
+                        triggerBtn.append(dot, badge);
+                        triggerBtn.addEventListener('click', () => {
+                            renderResumenMoodReasonDetail({
+                                triggerEl: triggerBtn,
+                                fechaIso,
+                                momentoDia: registro.momento_dia,
+                                dayLoc,
+                                momentLoc,
+                                moodName,
+                                colorHex: registro.color_hex,
+                                motivo: cleanMotivo
+                            });
+                        });
+                        celda.replaceChildren(triggerBtn);
+                    } else {
+                        celda.replaceChildren(dot);
+                    }
                 }
             });
         })
@@ -19904,6 +20217,10 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
         syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
     }
+    const setAutoPostponeEl = document.getElementById('setAutoPostponeOverdueTodo');
+    if (setAutoPostponeEl) {
+        setAutoPostponeEl.checked = settings.autoPostponeOverdueTodoEnabled !== false;
+    }
 
     if (syncAgendaDefaults) {
         agendaState.manualLayoutOverride = false;
@@ -20251,6 +20568,7 @@ function populateSettingsForm(settings = {}) {
     if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
         syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
     }
+    setCheck('setAutoPostponeOverdueTodo', settings.autoPostponeOverdueTodoEnabled !== false);
 
     setCheck('setNtfyRemindersEnabled', settings.ntfyRemindersEnabled !== false);
     setVal('setAgendaRepeatIntervalMin', settings.agendaRepeatIntervalMinutes ?? 5);
@@ -20415,6 +20733,9 @@ function collectSettingsFormPayload() {
             const parsed = Number(rawVal);
             return Number.isInteger(parsed) && parsed >= 0 && parsed <= 60 ? parsed : 5;
         })(),
+        autoPostponeOverdueTodoEnabled: document.getElementById('setAutoPostponeOverdueTodo')
+            ? Boolean(document.getElementById('setAutoPostponeOverdueTodo').checked)
+            : (currentSettings?.autoPostponeOverdueTodoEnabled !== false),
 
         ntfyRemindersEnabled: document.getElementById('setNtfyRemindersEnabled')
             ? Boolean(document.getElementById('setNtfyRemindersEnabled').checked)
@@ -28023,6 +28344,41 @@ function getMealTypeDurationBounds(tipo = 'break') {
     if (clean === 'meal') return { min: 15, max: 180, suggested: 45 };
     if (clean === 'nap') return { min: 10, max: 120, suggested: 30 };
     return { min: 5, max: 180, suggested: 20 };
+}
+
+function computeOverdueTodoAutoShiftTarget(scheduledStartMs, nowMs) {
+    const startMs = Number(scheduledStartMs);
+    const currentMs = Number(nowMs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(currentMs)) {
+        return {
+            shouldShift: false,
+            steps: 0,
+            shiftMinutes: 0,
+            elapsedMinutes: 0,
+            targetStartMs: startMs
+        };
+    }
+    const TEN_MIN_MS = 10 * 60 * 1000;
+    const FIVE_MIN_MS = 5 * 60 * 1000;
+    const FIFTEEN_MIN_MS = 15 * 60 * 1000;
+    const elapsedMs = currentMs - startMs;
+    if (elapsedMs < TEN_MIN_MS) {
+        return {
+            shouldShift: false,
+            steps: 0,
+            shiftMinutes: 0,
+            elapsedMinutes: Math.floor(elapsedMs / 60000),
+            targetStartMs: startMs
+        };
+    }
+    const steps = Math.floor((elapsedMs + FIVE_MIN_MS) / FIFTEEN_MIN_MS);
+    return {
+        shouldShift: steps > 0,
+        steps,
+        shiftMinutes: steps * 15,
+        elapsedMinutes: Math.floor(elapsedMs / 60000),
+        targetStartMs: startMs + (steps * FIFTEEN_MIN_MS)
+    };
 }
 
 function getAgendaEndingLeadValue(settings = currentSettings) {

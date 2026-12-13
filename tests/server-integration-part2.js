@@ -478,6 +478,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
                 postReminderDurationMinutes: 20,
                 moodRemindersEnabled: false,
                 sleepReminderEnabled: false,
+                autoPostponeOverdueTodoEnabled: false,
                 commuteRemindersEnabled: false,
                 wordEodReminderEnabled: false,
                 englishReminderEnabled: false
@@ -715,6 +716,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
                     agendaNotifyTasks: true,
                     moodRemindersEnabled: false,
                     sleepReminderEnabled: false,
+                    autoPostponeOverdueTodoEnabled: false,
                     commuteRemindersEnabled: false,
                     wordEodReminderEnabled: false,
                     englishReminderEnabled: false

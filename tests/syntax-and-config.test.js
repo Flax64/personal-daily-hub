@@ -309,6 +309,7 @@ describe('Integridad de configuración, Docker, SQL y CI/CD', () => {
         ]) {
             assert.match(sql, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}\\b`), `Falta tabla ${table}`);
         }
+        assert.match(sql, /CREATE TABLE IF NOT EXISTS RegistrosMood[\s\S]*?motivo\s+VARCHAR\(255\)\s+NULL/i);
         assert.match(sql, /estado\s+ENUM\('activo',\s*'inactivo',\s*'suspendido'\)/);
         assert.match(sql, /hora_dormir\s+VARCHAR\(5\)/);
         assert.match(sql, /es_desvelo\s+TINYINT\(1\)/);
@@ -4157,5 +4158,42 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(i18nJs.includes("['💤 Scheduled Nap (Counts as Break)', '💤 Siesta programada (Cuenta como Break)']"));
         assert.ok(i18nJs.includes("['Save Break', 'Guardar Break']"));
         assert.ok(i18nJs.includes("['Save Nap', 'Guardar Siesta']"));
+    });
+
+    it('verifica modal #moodReasonModal (#moodReasonInput maxlength=255, #moodReasonCharCount), detalle en Resumen, toggle auto-postpone y paridad EN/ES + CSS responsivo', () => {
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const styleCss = readText('public/style.css');
+        const serverI18n = require('../lib/server-i18n');
+
+        assert.ok(indexHtml.includes('id="moodReasonModal"'), 'Falta #moodReasonModal en public/index.html');
+        assert.match(indexHtml, /id="moodReasonInput"[^>]*maxlength="255"/);
+        assert.ok(indexHtml.includes('id="moodReasonCharCount"'), 'Falta #moodReasonCharCount en public/index.html');
+        assert.ok(indexHtml.includes('id="resumenMoodReasonDetail"'), 'Falta #resumenMoodReasonDetail en public/index.html');
+        assert.ok(indexHtml.includes('id="setAutoPostponeOverdueTodo"'), 'Falta #setAutoPostponeOverdueTodo en public/index.html');
+
+        assert.match(frontendJs, /function\s+computeOverdueTodoAutoShiftTarget\s*\(/);
+        assert.match(frontendJs, /function\s+renderResumenMoodReasonDetail\s*\(/);
+        assert.ok(frontendJs.includes('todayMoodRowsByMoment'));
+
+        for (const key of [
+            'mood.error_invalid_reason',
+            'mood.error_reason_too_long',
+            'agenda.auto_postponed_overdue',
+            'agenda.auto_postponed_overdue_domino'
+        ]) {
+            assert.ok(serverI18n.DICTIONARIES.en[key], `Falta clave EN en server-i18n: ${key}`);
+            assert.ok(serverI18n.DICTIONARIES.es[key], `Falta clave ES en server-i18n: ${key}`);
+        }
+
+        assert.ok(i18nJs.includes("['💬 Why do you feel this way?', '💬 ¿Por qué te sientes así?']"));
+        assert.ok(i18nJs.includes("['Why do you feel this way? (optional, max 255 chars)', '¿Por qué te sientes así? (opcional, máx. 255 caracteres)']"));
+        assert.ok(i18nJs.includes("['Save without note', 'Guardar sin texto']"));
+
+        assert.ok(styleCss.includes('.mood-reason-modal-card'));
+        assert.ok(styleCss.includes('.mood-reason-detail-card'));
+        assert.ok(styleCss.includes('.mood-cell-trigger'));
+        assert.ok(styleCss.includes('.mood-reason-actions'));
     });
 });

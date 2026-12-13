@@ -3092,6 +3092,8 @@
                                 </table>
                             </div>
 
+                            <div id="resumenMoodReasonDetail" class="mood-reason-detail-card" hidden aria-live="polite"></div>
+
                             <aside class="mood-legend">
                                 <h3 class="legend-title">MY MOOD STATES</h3>
                                 <hr class="legend-divider">
@@ -3430,6 +3432,10 @@
                                         <input type="number" id="setAgendaEndingLeadMin" min="0" max="60" step="1" value="5" aria-label="Minutes before agenda activity ends">
                                     </div>
                                 </div>
+                                <label class="switch-row switch-sub-row" for="setAutoPostponeOverdueTodo">
+                                    <input type="checkbox" id="setAutoPostponeOverdueTodo" checked>
+                                    <span>Auto-postpone overdue "To Do" activities (+15 min every 10 min overdue, shifting collisions with a 5 min buffer)</span>
+                                </label>
                             </div>
 
                             <div class="reminder-rule-block" id="settingsJournalRulesBlock">
@@ -4972,6 +4978,43 @@
                 <button type="button" class="btn-secondary workout-conflict-btn" id="btnMealBreakConflictKeepAgenda">📅 Keep Scheduled Agenda</button>
                 <button type="button" class="btn-submit workout-conflict-btn" id="btnMealBreakConflictShiftBlock">⏩ Shift Activities in This Block</button>
                 <button type="button" class="btn-cancel workout-conflict-btn" id="btnMealBreakConflictCancel">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Mood "Why?" Reason (max 255 chars · 1 note per time block) -->
+    <div class="modal-overlay" id="moodReasonModal" hidden aria-modal="true" role="dialog"
+        aria-labelledby="moodReasonModalTitle">
+        <div class="modal-card modal-card-compact mood-reason-modal-card">
+            <div class="modal-header">
+                <div>
+                    <h3 id="moodReasonModalTitle">💬 Why do you feel this way?</h3>
+                    <p class="muted-text mood-reason-subtitle" id="moodReasonModalModeBadge">New check-in</p>
+                </div>
+                <button type="button" class="modal-close-btn" id="btnCloseMoodReasonModal" aria-label="Close">✕</button>
+            </div>
+
+            <div class="mood-reason-context-bar" id="moodReasonContextBar" data-no-i18n="true">
+                <span class="mood-reason-meta-pill" id="moodReasonDateMoment">—</span>
+                <span class="mood-reason-emotion-pill" id="moodReasonEmotionPill">
+                    <span class="color-dot" id="moodReasonColorDot"></span>
+                    <span id="moodReasonEmotionLabel">—</span>
+                </span>
+            </div>
+
+            <div class="form-group mood-reason-field-group">
+                <div class="mood-reason-label-row">
+                    <label for="moodReasonInput">Short reason (1 per time block):</label>
+                    <span id="moodReasonCharCount" class="char-counter-pill" data-no-i18n="true">0 / 255</span>
+                </div>
+                <textarea id="moodReasonInput" maxlength="255" rows="3"
+                    placeholder="Why do you feel this way? (optional, max 255 chars)"></textarea>
+            </div>
+
+            <div class="modal-actions mood-reason-actions">
+                <button type="button" class="btn-cancel" id="btnMoodReasonCancel">Cancel</button>
+                <button type="button" class="btn-secondary" id="btnMoodReasonSaveWithoutText">Save without note</button>
+                <button type="button" class="btn-submit" id="btnMoodReasonSave">Save</button>
             </div>
         </div>
     </div>

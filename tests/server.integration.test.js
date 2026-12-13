@@ -183,6 +183,10 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, [{ Field: 'anio' }]);
                 }
 
+                if (normalized.startsWith("SHOW COLUMNS FROM RegistrosMood LIKE 'motivo'")) {
+                    return finish(null, [{ Field: 'motivo' }]);
+                }
+
                 if (normalized.startsWith('SELECT id, rol, estado FROM Usuarios WHERE id = ?')) {
                     const targetId = Number(params[0]);
                     const u = users.find((x) => x.id === targetId);
@@ -216,9 +220,24 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         fecha: params[0],
                         momento_dia: params[1],
                         estado_animo: params[2],
-                        color_hex: params[3]
+                        color_hex: params[3],
+                        motivo: params.length >= 5 ? (params[4] ?? null) : null
                     });
                     return finish(null, { insertId: moodInserts.length });
+                }
+
+                if (normalized.startsWith('UPDATE RegistrosMood SET')) {
+                    const hasMotivoCol = normalized.includes('motivo = ?');
+                    const targetFecha = hasMotivoCol ? params[3] : params[2];
+                    const targetMomento = hasMotivoCol ? params[4] : params[3];
+                    const row = moodInserts.find((m) => m.fecha === targetFecha && m.momento_dia === targetMomento);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.estado_animo = params[0];
+                    row.color_hex = params[1];
+                    if (hasMotivoCol) {
+                        row.motivo = params[2] ?? null;
+                    }
+                    return finish(null, { affectedRows: 1 });
                 }
 
                 if (normalized.startsWith('SELECT * FROM RegistrosMood WHERE fecha = ?')) {
@@ -231,8 +250,18 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, existing);
                 }
 
+                if (normalized.includes('FROM RegistrosMood') && normalized.includes('WHERE fecha BETWEEN ? AND ?')) {
+                    const [begin, end] = params;
+                    return finish(
+                        null,
+                        moodInserts
+                            .filter((m) => m.fecha >= begin && m.fecha <= end)
+                            .map((m) => ({ ...m }))
+                    );
+                }
+
                 if (normalized.startsWith('SELECT fecha, momento_dia, color_hex FROM RegistrosMood')) {
-                    return finish(null, moodInserts);
+                    return finish(null, moodInserts.map((m) => ({ ...m })));
                 }
 
                 if (normalized.startsWith('INSERT INTO RegistrosSleep')) {
@@ -9183,6 +9212,379 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.ok(mbItems.some((m) => m.titulo === 'Siesta rápida' && m.hora === '16:15' && m.tipo === 'nap'));
         } finally {
             globalThis.fetch = origFetch;
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
+
+    it('Mood motivo (máx. 255 chars · 1 por etapa del día) + reprogramación automática progresiva de To Do atrasados + dominó 5 min y cruce exacto de medianoche', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        assert.strictEqual(typeof srv.computeOverdueTodoAutoShiftTarget, 'function');
+        assert.strictEqual(typeof srv.computeCrossDomainDominoWithBuffer, 'function');
+        assert.strictEqual(typeof srv.utcMsToZonedDateTime, 'function');
+        assert.strictEqual(typeof srv.runAutoPostponeOverdueAgendaItems, 'function');
+        assert.strictEqual(typeof srv.runReminderSchedulerTick, 'function');
+
+        // ---------------------------------------------------------------------
+        // 1. Mood con motivo (máx 255 chars), edición dentro de ventana y lectura admin + psiquiatra
+        // ---------------------------------------------------------------------
+        const backupMoods = [...moodInserts];
+        const backupAgenda = [...agendaInserts];
+        const backupWorkout = [...workoutInserts];
+        const backupMealBreak = [...mealBreakInserts];
+        const backupStates = new Map(reminderStatesMap);
+        const backupSettings = userSettingsMap.get(1);
+        const origFetch = globalThis.fetch;
+
+        try {
+            moodInserts.length = 0;
+
+            const nowLocal = new Date();
+            const todayIso = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+            const curHour = nowLocal.getHours();
+            const activeMomento = curHour < 6
+                ? 'Madrugada'
+                : (curHour < 12 ? 'Morning' : (curHour < 14 ? 'Noon' : (curHour < 20 ? 'Afternoon' : 'Night')));
+
+            const tooLongRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-mood',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'mood-motivo-256' },
+                body: {
+                    fecha: todayIso,
+                    momento_dia: activeMomento,
+                    estado_animo: 'Stressed',
+                    color_hex: '#991B1B',
+                    motivo: 'a'.repeat(256)
+                }
+            });
+            assert.strictEqual(tooLongRes.status, 400, 'motivo de 256 caracteres debe devolver HTTP 400');
+
+            const insertShortRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-mood',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'mood-motivo-ok-1' },
+                body: {
+                    fecha: todayIso,
+                    momento_dia: activeMomento,
+                    estado_animo: 'Focused',
+                    color_hex: '#14B8A6',
+                    motivo: 'Terminé la primera parte del sprint'
+                }
+            });
+            assert.strictEqual(insertShortRes.status, 200);
+            assert.strictEqual(moodInserts.length, 1);
+
+            for (const cookie of [adminCookie, medicoCookie]) {
+                const readRes = await request({
+                    port,
+                    reqPath: `/api/get-moods?begin=${todayIso}&end=${todayIso}`,
+                    headers: { Cookie: cookie }
+                });
+                assert.strictEqual(readRes.status, 200);
+                const rows = JSON.parse(readRes.body);
+                assert.strictEqual(rows.length, 1);
+                assert.strictEqual(rows[0].estado_animo, 'Focused');
+                assert.strictEqual(rows[0].motivo, 'Terminé la primera parte del sprint');
+            }
+
+            // Editar en la misma (fecha, momento_dia) dentro de ventana -> actualiza en sitio sin duplicar filas
+            const updateSameBlockRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-mood',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'mood-motivo-ok-2' },
+                body: {
+                    fecha: todayIso,
+                    momento_dia: activeMomento,
+                    estado_animo: 'Calm',
+                    color_hex: '#4ADE80',
+                    motivo: 'Ya quedó resuelto y me siento tranquilo'
+                }
+            });
+            assert.strictEqual(updateSameBlockRes.status, 200);
+            assert.strictEqual(moodInserts.length, 1, 'Debe mantenerse exactamente 1 registro por etapa del día');
+            assert.strictEqual(moodInserts[0].estado_animo, 'Calm');
+            assert.strictEqual(moodInserts[0].color_hex, '#4ADE80');
+            assert.strictEqual(moodInserts[0].motivo, 'Ya quedó resuelto y me siento tranquilo');
+
+            const readUpdatedPsych = await request({
+                port,
+                reqPath: `/api/get-moods?begin=${todayIso}&end=${todayIso}`,
+                headers: { Cookie: medicoCookie }
+            });
+            assert.strictEqual(readUpdatedPsych.status, 200);
+            const psychRows = JSON.parse(readUpdatedPsych.body);
+            assert.strictEqual(psychRows.length, 1);
+            assert.strictEqual(psychRows[0].motivo, 'Ya quedó resuelto y me siento tranquilo');
+
+            // -----------------------------------------------------------------
+            // 2. Pruebas unitarias de computeOverdueTodoAutoShiftTarget (base 17:00)
+            // -----------------------------------------------------------------
+            const tz = 'America/Monterrey';
+            const dUnit = '2027-01-04';
+            const msAt = (fecha, hhmm) => srv.zonedDateTimeToUtcMs(fecha, hhmm, tz, 0);
+
+            const base1700 = msAt(dUnit, '17:00');
+            const r1709 = srv.computeOverdueTodoAutoShiftTarget(base1700, msAt(dUnit, '17:09'));
+            assert.strictEqual(r1709.shouldShift, false);
+            assert.strictEqual(r1709.targetStartMs, base1700);
+
+            const r1710 = srv.computeOverdueTodoAutoShiftTarget(base1700, msAt(dUnit, '17:10'));
+            assert.strictEqual(r1710.shouldShift, true);
+            assert.strictEqual(srv.utcMsToZonedDateTime(r1710.targetStartMs, tz).hora, '17:15');
+
+            const base1715 = msAt(dUnit, '17:15');
+            const r1720 = srv.computeOverdueTodoAutoShiftTarget(base1715, msAt(dUnit, '17:20'));
+            assert.strictEqual(r1720.shouldShift, false);
+            assert.strictEqual(srv.utcMsToZonedDateTime(r1720.targetStartMs, tz).hora, '17:15');
+
+            const r1725 = srv.computeOverdueTodoAutoShiftTarget(base1700, msAt(dUnit, '17:25'));
+            assert.strictEqual(r1725.shouldShift, true);
+            assert.strictEqual(srv.utcMsToZonedDateTime(r1725.targetStartMs, tz).hora, '17:30');
+
+            const r1740 = srv.computeOverdueTodoAutoShiftTarget(base1700, msAt(dUnit, '17:40'));
+            assert.strictEqual(r1740.shouldShift, true);
+            assert.strictEqual(srv.utcMsToZonedDateTime(r1740.targetStartMs, tz).hora, '17:45');
+
+            const r1755 = srv.computeOverdueTodoAutoShiftTarget(base1700, msAt(dUnit, '17:55'));
+            assert.strictEqual(r1755.shouldShift, true);
+            assert.strictEqual(srv.utcMsToZonedDateTime(r1755.targetStartMs, tz).hora, '18:00');
+
+            // -----------------------------------------------------------------
+            // 3. Pruebas unitarias de computeCrossDomainDominoWithBuffer (5 min buffer + cruce medianoche)
+            // -----------------------------------------------------------------
+            const itemA = { id: 101, domain: 'agenda', fecha: dUnit, hora: '17:00', duracion_min: 30, estado: 'todo', categoria: 'personal', titulo: 'Tarea A' };
+            const itemB = { id: 102, domain: 'meals', tipo: 'break', fecha: dUnit, hora: '17:30', duracion_min: 20, estado: 'programado', titulo: 'Break B' };
+            const itemC = { id: 103, domain: 'workout', fecha: dUnit, hora: '18:00', duracion_programada_min: 30, estado: 'programado', titulo: 'Workout C' };
+            const itemD = { id: 104, domain: 'agenda', fecha: dUnit, hora: '19:00', duracion_min: 30, estado: 'todo', categoria: 'personal', titulo: 'Tarea D Lejana' };
+
+            const dominoCascade = srv.computeCrossDomainDominoWithBuffer({
+                primaryItem: itemA,
+                targetStartMs: msAt(dUnit, '17:15'),
+                allItems: [itemA, itemB, itemC, itemD],
+                bufferMin: 5,
+                timeZone: tz
+            });
+            assert.strictEqual(dominoCascade.hasZeroOverlaps, true);
+            assert.strictEqual(dominoCascade.primaryShift.newHora, '17:15');
+            assert.strictEqual(dominoCascade.primaryShift.newEndHora, '17:45');
+            assert.strictEqual(dominoCascade.shiftedItems.length, 2, 'Solo B y C chocan; D debe quedarse intacta');
+            const shiftB = dominoCascade.shiftedItems.find((x) => Number(x.id) === 102);
+            const shiftC = dominoCascade.shiftedItems.find((x) => Number(x.id) === 103);
+            assert.strictEqual(shiftB.newHora, '17:50');
+            assert.strictEqual(shiftB.newEndHora, '18:10');
+            assert.strictEqual(shiftC.newHora, '18:15');
+            assert.strictEqual(shiftC.newEndHora, '18:45');
+            const finalD = dominoCascade.allFinalIntervals.find((x) => Number(x.id) === 104);
+            assert.strictEqual(finalD.hora, '19:00');
+            assert.strictEqual(finalD.shifted, false);
+
+            // Cruce de medianoche: A (2027-01-04 23:45, 30 min -> termina 2027-01-05 00:15) choca con B (2027-01-05 00:00, 20 min)
+            const nightA = { id: 201, domain: 'agenda', fecha: '2027-01-04', hora: '23:30', duracion_min: 30, estado: 'todo', categoria: 'personal', titulo: 'Cierre Nocturno' };
+            const nextDayB = { id: 202, domain: 'meals', tipo: 'break', fecha: '2027-01-05', hora: '00:00', duracion_min: 20, estado: 'programado', titulo: 'Break Medianoche' };
+            const dominoMidnight = srv.computeCrossDomainDominoWithBuffer({
+                primaryItem: nightA,
+                targetStartMs: msAt('2027-01-04', '23:45'),
+                allItems: [nightA, nextDayB],
+                bufferMin: 5,
+                timeZone: tz
+            });
+            assert.strictEqual(dominoMidnight.hasZeroOverlaps, true);
+            assert.strictEqual(dominoMidnight.primaryShift.newFecha, '2027-01-04');
+            assert.strictEqual(dominoMidnight.primaryShift.newHora, '23:45');
+            assert.strictEqual(dominoMidnight.primaryShift.newEndHora, '00:15');
+            assert.strictEqual(dominoMidnight.shiftedItems.length, 1);
+            assert.strictEqual(dominoMidnight.shiftedItems[0].newFecha, '2027-01-05');
+            assert.strictEqual(dominoMidnight.shiftedItems[0].newHora, '00:20');
+
+            // Borde exacto 23:59 vs 00:01
+            const edge2359 = srv.computeCrossDomainDominoWithBuffer({
+                primaryItem: { id: 301, domain: 'agenda', fecha: '2027-01-04', hora: '23:44', duracion_min: 30, estado: 'todo', categoria: 'personal', titulo: 'Edge 23:59' },
+                targetStartMs: msAt('2027-01-04', '23:59'),
+                allItems: [],
+                bufferMin: 5,
+                timeZone: tz
+            });
+            assert.strictEqual(edge2359.primaryShift.newFecha, '2027-01-04');
+            assert.strictEqual(edge2359.primaryShift.newHora, '23:59');
+
+            const edge0001 = srv.computeCrossDomainDominoWithBuffer({
+                primaryItem: { id: 302, domain: 'agenda', fecha: '2027-01-04', hora: '23:46', duracion_min: 30, estado: 'todo', categoria: 'universidad', titulo: 'Edge 00:01' },
+                targetStartMs: msAt('2027-01-05', '00:01'),
+                allItems: [],
+                bufferMin: 5,
+                timeZone: tz
+            });
+            assert.strictEqual(edge0001.primaryShift.newFecha, '2027-01-05');
+            assert.strictEqual(edge0001.primaryShift.newHora, '00:01');
+            assert.strictEqual(edge0001.primaryShift.newBloque, 'escuela');
+
+            // -----------------------------------------------------------------
+            // 4. Integración completa en runReminderSchedulerTick (MySQL tx mock + clear RecordatoriosEstado + SSE)
+            // -----------------------------------------------------------------
+            globalThis.fetch = async (url) => {
+                if (String(url).startsWith('https://ntfy.sh')) {
+                    return { ok: true, status: 200, text: async () => '{"id":"ntfy_auto_ok"}' };
+                }
+                return { ok: true, status: 200, text: async () => '{}' };
+            };
+
+            agendaInserts.length = 0;
+            workoutInserts.length = 0;
+            mealBreakInserts.length = 0;
+            reminderStatesMap.clear();
+
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: tz,
+                    autoPostponeOverdueTodoEnabled: true,
+                    phoneNotificationsEnabled: false,
+                    moodRemindersEnabled: false,
+                    sleepReminderEnabled: false,
+                    commuteRemindersEnabled: false,
+                    wordEodReminderEnabled: false,
+                    englishReminderEnabled: false,
+                    workoutRemindersEnabled: false,
+                    mealRemindersEnabled: false
+                }
+            });
+
+            const agAId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'auto-sh-a' },
+                body: { fecha: '2027-01-04', bloque: 'tarde', hora: '17:00', duracion_min: 30, titulo: 'Auto A', tipo: 'tarea', categoria: 'personal' }
+            })).body).item.id;
+
+            const brkBId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: '2027-01-04', tipo: 'break', titulo: 'Auto Break B', hora_programada: '17:30', hora_fin: '17:50' }
+            })).body).item.id;
+
+            const wkCId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: '2027-01-04', titulo: 'Auto Workout C', hora_programada: '18:00', duracion_programada_min: 30 }
+            })).body).item.id;
+
+            const agDId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'auto-sh-d' },
+                body: { fecha: '2027-01-04', bloque: 'noche', hora: '19:00', duracion_min: 30, titulo: 'Auto D Intacta', tipo: 'tarea', categoria: 'personal' }
+            })).body).item.id;
+
+            // Sembrar claves viejas en RecordatoriosEstado para confirmar limpieza al reprogramar
+            reminderStatesMap.set(`1|agenda:${agAId}:17:00:0`, { usuario_id: 1, clave_unica: `agenda:${agAId}:17:00:0`, tipo: 'agenda', ref_id: agAId, estado: 'sent' });
+            reminderStatesMap.set(`1|meal-start:${brkBId}:2027-01-04:17:30`, { usuario_id: 1, clave_unica: `meal-start:${brkBId}:2027-01-04:17:30`, tipo: 'meals', ref_id: brkBId, estado: 'sent' });
+            reminderStatesMap.set(`1|workout-start:${wkCId}:2027-01-04:18:00`, { usuario_id: 1, clave_unica: `workout-start:${wkCId}:2027-01-04:18:00`, tipo: 'workout', ref_id: wkCId, estado: 'sent' });
+
+            const revBefore = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+
+            await srv.runReminderSchedulerTick({
+                nowDate: new Date(msAt('2027-01-04', '17:10')),
+                bypassSlotCheck: true
+            });
+
+            const agA = agendaInserts.find((a) => a.id === agAId);
+            const brkB = mealBreakInserts.find((m) => m.id === brkBId);
+            const wkC = workoutInserts.find((w) => w.id === wkCId);
+            const agD = agendaInserts.find((a) => a.id === agDId);
+
+            assert.strictEqual(agA.hora, '17:15');
+            assert.strictEqual(String(brkB.hora_programada).slice(0, 5), '17:50');
+            assert.strictEqual(String(wkC.hora_programada).slice(0, 5), '18:15');
+            assert.strictEqual(agD.hora, '19:00');
+
+            assert.strictEqual(reminderStatesMap.has(`1|agenda:${agAId}:17:00:0`), false);
+            assert.strictEqual(reminderStatesMap.has(`1|meal-start:${brkBId}:2027-01-04:17:30`), false);
+            assert.strictEqual(reminderStatesMap.has(`1|workout-start:${wkCId}:2027-01-04:18:00`), false);
+
+            const revAfter = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+            assert.ok(revAfter.agenda > revBefore.agenda, 'SSE agenda revision debe incrementarse');
+            assert.ok(revAfter.meals > revBefore.meals, 'SSE meals revision debe incrementarse');
+            assert.ok(revAfter.workout > revBefore.workout, 'SSE workout revision debe incrementarse');
+
+            // Verificar cruce a medianoche vía scheduler y consulta en /api/get-agenda del día siguiente (en fecha limpia)
+            const dMidNight = '2027-01-08';
+            const dMidNext = '2027-01-09';
+            const nightAgId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'auto-sh-midnight' },
+                body: { fecha: dMidNight, bloque: 'noche', hora: '23:50', duracion_min: 25, titulo: 'Cruce 00:05', tipo: 'tarea', categoria: 'personal' }
+            })).body).item.id;
+
+            await srv.runReminderSchedulerTick({
+                nowDate: new Date(msAt(dMidNext, '00:00')),
+                bypassSlotCheck: true
+            });
+
+            const nightRow = agendaInserts.find((a) => a.id === nightAgId);
+            assert.strictEqual(nightRow.fecha, dMidNext);
+            assert.strictEqual(nightRow.hora, '00:05');
+            assert.strictEqual(nightRow.bloque, 'manana');
+
+            const jan9Agenda = JSON.parse((await request({
+                port,
+                reqPath: `/api/get-agenda?begin=${dMidNext}&end=${dMidNext}`,
+                headers: { Cookie: adminCookie }
+            })).body);
+            assert.ok(jan9Agenda.some((x) => x.id === nightAgId && x.fecha === dMidNext && x.hora === '00:05'));
+
+            // Verificar que apagar autoPostponeOverdueTodoEnabled pausa los movimientos automáticos
+            await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: { autoPostponeOverdueTodoEnabled: false }
+            });
+            const pausedAgId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'auto-sh-paused' },
+                body: { fecha: dMidNext, bloque: 'tarde', hora: '15:00', duracion_min: 20, titulo: 'Pausada 15:00', tipo: 'tarea', categoria: 'personal' }
+            })).body).item.id;
+            await srv.runReminderSchedulerTick({
+                nowDate: new Date(msAt(dMidNext, '15:15')),
+                bypassSlotCheck: true
+            });
+            assert.strictEqual(agendaInserts.find((a) => a.id === pausedAgId).hora, '15:00');
+        } finally {
+            globalThis.fetch = origFetch;
+            moodInserts.length = 0;
+            moodInserts.push(...backupMoods);
             agendaInserts.length = 0;
             agendaInserts.push(...backupAgenda);
             workoutInserts.length = 0;
