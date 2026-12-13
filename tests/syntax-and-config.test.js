@@ -2251,6 +2251,43 @@ describe('Arquitectura Blue-Green Caddy + Rollback y Modal de Canción (#musicSo
         assert.ok(skipHistoryIdx !== -1, 'deploy.yml debe marcar version-history.json con --skip-worktree');
     });
 
+    it('blinda conexión SSH/Tailscale en deploy.yml y rollback.yml y habilita apagado graceful Blue-Green', () => {
+        const deploy = readText('.github/workflows/deploy.yml');
+        const rollback = readText('.github/workflows/rollback.yml');
+        const compose = readText('docker-compose.yml');
+        const serverJs = readText('server.js');
+
+        for (const [label, wf] of [['deploy.yml', deploy], ['rollback.yml', rollback]]) {
+            assert.match(wf, /uses:\s*appleboy\/ssh-action@v1\.2\.5/, `${label} debe usar appleboy/ssh-action@v1.2.5`);
+            assert.match(wf, /timeout:\s*60s/, `${label} debe configurar timeout: 60s en ssh-action`);
+            assert.match(wf, /if:\s*steps\.ts_mode\.outputs\.mode\s*!=\s*'none'/, `${label} debe verificar túnel Tailscale antes de SSH`);
+            assert.match(wf, /tailscale ping -c 3 --timeout=10s "\$TARGET_HOST"/, `${label} debe calentar la ruta Tailscale con tailscale ping`);
+            assert.ok(wf.includes('export COMPOSE_ANSI=never'), `${label} debe desactivar ANSI en docker compose`);
+            assert.ok(wf.includes('export BUILDKIT_PROGRESS=plain'), `${label} debe usar progreso plain en BuildKit`);
+            assert.match(wf, /trap cleanup_all EXIT INT TERM HUP/, `${label} debe limpiar secretos temporales también en señal HUP`);
+            assert.match(wf, /\$DOCKER_CMD stop -t 5 "\$TARGET_CONTAINER"/, `${label} debe pre-detener el contenedor inactivo con timeout corto antes de recrear`);
+        }
+
+        for (const sshToken of ["'TCPKeepAlive yes'", "'ClientAliveInterval 30'", "'ClientAliveCountMax 6'"]) {
+            assert.ok(deploy.includes(sshToken), `deploy.yml debe configurar ${sshToken} en 99-hardening.conf`);
+        }
+
+        const blueBlockMatch = compose.match(/^\s{2}app_blue:\r?\n([\s\S]*?)\r?\n\s{2}app_green:/m);
+        const greenBlockMatch = compose.match(/^\s{2}app_green:\r?\n([\s\S]*?)\r?\n\s{2}proxy:/m);
+        assert.ok(blueBlockMatch && greenBlockMatch, 'docker-compose.yml debe definir app_blue y app_green');
+        for (const [slotName, block] of [['app_blue', blueBlockMatch[1]], ['app_green', greenBlockMatch[1]]]) {
+            assert.match(block, /^\s*init:\s*true\s*$/m, `${slotName} debe habilitar init: true`);
+            assert.match(block, /^\s*stop_grace_period:\s*10s\s*$/m, `${slotName} debe definir stop_grace_period: 10s`);
+        }
+
+        assert.match(serverJs, /function handleGracefulShutdown\s*\(/, 'server.js debe definir handleGracefulShutdown()');
+        assert.match(
+            serverJs,
+            /if\s*\(\s*!isAutomatedTestEnv\(\)\s*\)\s*\{[\s\S]*?process\.on\('SIGTERM'[\s\S]*?process\.on\('SIGINT'/,
+            'server.js debe registrar SIGTERM y SIGINT protegidos con !isAutomatedTestEnv()'
+        );
+    });
+
     it('unifica tokens de color principal, habilita edición de tipos de crisis y mejora simetría/scroll de Agenda', () => {
         const styleCss = readText('public/style.css');
         const indexHtml = readText('public/index.html');
