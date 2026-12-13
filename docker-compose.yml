@@ -54,6 +54,8 @@ services:
     image: personal-daily-hub-app:${BLUE_IMAGE_TAG:-blue}
     container_name: mood_app_blue
     restart: always
+    init: true
+    stop_grace_period: 10s
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     mem_limit: 1024m
     cpus: "2.0"
@@ -142,6 +144,8 @@ services:
     image: personal-daily-hub-app:${GREEN_IMAGE_TAG:-green}
     container_name: mood_app_green
     restart: always
+    init: true
+    stop_grace_period: 10s
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     mem_limit: 1024m
     cpus: "2.0"

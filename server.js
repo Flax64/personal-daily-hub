@@ -24790,6 +24790,45 @@ httpServer.requestTimeout = 90000;
 httpServer.maxHeadersCount = 64;
 httpServer.on('close', closeAllSseClients);
 
+let isGracefulShutdownInProgress = false;
+function handleGracefulShutdown(signalName) {
+    if (isGracefulShutdownInProgress) return;
+    isGracefulShutdownInProgress = true;
+    serverLogger.info('SYSTEM', `Señal ${signalName} recibida; cerrando servidor de forma ordenada`, {
+        replicaId: REPLICA_ID,
+        signal: signalName
+    });
+    const forceTimer = setTimeout(() => {
+        process.exit(0);
+    }, 4000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+    try { closeAllSseClients(); } catch (_) { /* ignore */ }
+    try {
+        if (typeof httpServer.closeIdleConnections === 'function') httpServer.closeIdleConnections();
+    } catch (_) { /* ignore */ }
+
+    const finishShutdown = () => {
+        try {
+            db.end(() => process.exit(0));
+        } catch (_) {
+            process.exit(0);
+        }
+    };
+
+    try {
+        httpServer.close(() => finishShutdown());
+        if (typeof httpServer.closeAllConnections === 'function') httpServer.closeAllConnections();
+    } catch (_) {
+        finishShutdown();
+    }
+}
+
+if (!isAutomatedTestEnv()) {
+    process.on('SIGTERM', () => handleGracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => handleGracefulShutdown('SIGINT'));
+}
+
 // Capturar errores imprevistos para saber por qué se cayó
 process.on('uncaughtException', (err) => {
     serverLogger.crash('PROCESS', 'Server crashed with uncaughtException', {

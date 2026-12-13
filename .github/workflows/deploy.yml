@@ -134,8 +134,17 @@ jobs:
         with:
           authkey: ${{ secrets.TS_AUTHKEY }}
 
+      - name: Verificar túnel Tailscale antes de SSH
+        if: steps.ts_mode.outputs.mode != 'none'
+        env:
+          TARGET_HOST: ${{ vars.SERVER_HOST || secrets.SERVER_HOST || vars.EC2_HOST || secrets.EC2_HOST }}
+        run: |
+          if [ -n "${TARGET_HOST:-}" ] && command -v tailscale >/dev/null 2>&1; then
+            tailscale ping -c 3 --timeout=10s "$TARGET_HOST" 2>/dev/null || sudo tailscale ping -c 3 --timeout=10s "$TARGET_HOST" 2>/dev/null || true
+          fi
+
       - name: Desplegar en Ubuntu Server vía SSH
-        uses: appleboy/ssh-action@v1.0.0
+        uses: appleboy/ssh-action@v1.2.5
         env:
           GITHUB_REPO: ${{ github.repository }}
           APP_VERSION: ${{ needs.release.outputs.version }}
@@ -198,10 +207,13 @@ jobs:
           username: ${{ vars.SERVER_USER || secrets.SERVER_USER || vars.EC2_USER || secrets.EC2_USER || 'ubuntu' }}
           port: ${{ vars.SERVER_SSH_PORT || secrets.SERVER_SSH_PORT || 22 }}
           key: ${{ secrets.SERVER_SSH_KEY || secrets.EC2_SSH_KEY }}
+          timeout: 60s
           command_timeout: 25m
           envs: GITHUB_REPO,APP_VERSION,RELEASE_HISTORY_B64,DEPLOY_EC2_HOST,DEPLOY_VIA_TAILSCALE,SERVER_SSH_PORT,SECRET_DB_HOST,SECRET_DB_USER,SECRET_DB_PASS,SECRET_DB_NAME,SECRET_PORT,SECRET_TZ,SECRET_ADMIN_EMAIL,SECRET_ADMIN_SECRET,SECRET_WORD_PASSWORD,SECRET_JOURNAL_SECRET_KEY,SECRET_SMTP_USER,SECRET_SMTP_PASS,SECRET_APP_BASE_URL,SECRET_TRUST_PROXY,SECRET_SITE_ADDRESS,SECRET_PROXY_HTTP_PORT,SECRET_PROXY_HTTPS_PORT,SECRET_REQUIRE_HTTPS,SECRET_REQUIRE_PC_BRIDGE_AUTH,SECRET_CORS_ALLOWED_ORIGINS,SEAL_ENV_AFTER_DEPLOY,BACKUP_CRON_SCHEDULE,SECRET_DB_RETENTION_DAYS,SECRET_LOCAL_SQL_DAILY_BACKUP_DAYS,SECRET_LOCAL_WORD_BACKUP_DAYS,SECRET_ENABLE_LOGIN_MFA,SECRET_REQUIRE_DRIVE_BACKUP,SECRET_RCLONE_REMOTE,SECRET_RCLONE_BACKUP_DIR,RCLONE_CONF_B64,SECRET_STUDY_RCLONE_REMOTE,SECRET_STUDY_RCLONE_DIR,STUDY_RCLONE_CONF_B64,SECRET_GEMINI_API_KEY,SECRET_YOUTUBE_API_KEY,SECRET_YT_DLP_PATH,AUTO_CONFIGURE_SERVER,ENABLE_TAILSCALE_SERVE,ENABLE_UFW,UFW_CLOSE_LAN_SSH,ENABLE_SSH_HARDENING,ENABLE_FAIL2BAN,ENABLE_UNATTENDED_UPGRADES,ENABLE_KERNEL_DOS_HARDENING,ENABLE_PROC_HIDEPID,ENABLE_AUDITD,DISABLE_SYSTEM_SLEEP,IGNORE_LID_SWITCH,RUN_POST_DEPLOY_VERIFY,SECRET_SERVER_SUDO_PASS
           script: |
             set -euo pipefail
+            export COMPOSE_ANSI=never
+            export BUILDKIT_PROGRESS=plain
 
             DEPLOY_ENV_FILE=""
             SUDO_ASKPASS_SECRET=""
@@ -229,7 +241,7 @@ jobs:
               cleanup_sudo_askpass_files
               command sudo -k 2>/dev/null || true
             }
-            trap cleanup_all EXIT INT TERM
+            trap cleanup_all EXIT INT TERM HUP
 
             FINAL_AUTO_CONFIGURE_SERVER="${AUTO_CONFIGURE_SERVER:-true}"
             FINAL_ENABLE_TAILSCALE_SERVE="${ENABLE_TAILSCALE_SERVE:-$FINAL_AUTO_CONFIGURE_SERVER}"
@@ -699,6 +711,10 @@ jobs:
             ENV_FILE_OVERRIDE="$DEPLOY_ENV_FILE" ./scripts/restore.sh --if-empty
 
             echo "🚀 Levantando slot inactivo app_${TARGET_SLOT} (${TARGET_CONTAINER}) sin tocar el tráfico actual..."
+            if $DOCKER_CMD ps -q -f "name=^/${TARGET_CONTAINER}$" | grep -q .; then
+              echo "🛑 Deteniendo slot inactivo previo ${TARGET_CONTAINER} (timeout 5s)..."
+              $DOCKER_CMD stop -t 5 "$TARGET_CONTAINER" >/dev/null 2>&1 || true
+            fi
             BLUE_IMAGE_TAG=blue GREEN_IMAGE_TAG=green $DOCKER_CMD compose --env-file "$DEPLOY_ENV_FILE" up -d --no-deps --no-build "app_${TARGET_SLOT}"
 
             echo "⏳ Ejecutando smoke test estricto sobre ${TARGET_CONTAINER} (127.0.0.1:${TARGET_PORT}) antes del corte de tráfico..."
@@ -924,8 +940,9 @@ jobs:
                 'X11Forwarding no' \
                 'AllowAgentForwarding no' \
                 'AllowTcpForwarding no' \
-                'ClientAliveInterval 300' \
-                'ClientAliveCountMax 2' \
+                'TCPKeepAlive yes' \
+                'ClientAliveInterval 30' \
+                'ClientAliveCountMax 6' \
                 "AllowUsers ${DEPLOY_USER}")"
               if [ ! -f "$SSH_HARDEN_CONF" ] || [ "$($SUDO cat "$SSH_HARDEN_CONF" 2>/dev/null || true)" != "$SSH_HARDEN_CONTENT" ]; then
                 printf '%s\n' "$SSH_HARDEN_CONTENT" | $SUDO tee "$SSH_HARDEN_CONF" >/dev/null
