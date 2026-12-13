@@ -3815,8 +3815,7 @@ describe('Módulo de Comer, Breaks y Siestas (#view-meals) + Integración en #vi
             'id="mealsTodayCard"',
             'id="mealsMandatoryProgressBadge"',
             'id="mealsBreaksSummaryBadge"',
-            'id="mealsMandatoryTodayList"',
-            'id="mealsBreaksTodayList"',
+            'id="mealsUnifiedTodayList"',
             'id="mealBreakPostponeControls"',
             'id="mealBreakTodayForm"',
             'id="mealBreakTodayEndTimeInput"',
@@ -4099,5 +4098,64 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(styleCss.includes('.active-session-conflict-banner'));
         assert.ok(styleCss.includes('.active-session-conflict-banner:empty'));
         assert.ok(styleCss.includes('.live-extend-strip'));
+    });
+
+    it('soporta crear Break/Siesta desde #agendaModal, orden cronológico unificado en #view-meals, agendaEndingLeadMinutes y paridad EN/ES', () => {
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        // 1. #agendaTipo incluye break y nap; #agendaModal tiene Hora de fin y botón 🕒 Ahora; #view-settings tiene agendaEndingLeadMinutes
+        const tipoStart = indexHtml.indexOf('id="agendaTipo"');
+        const tipoEnd = indexHtml.indexOf('</select>', tipoStart);
+        assert.ok(tipoStart > 0 && tipoEnd > tipoStart);
+        const tipoHtml = indexHtml.slice(tipoStart, tipoEnd);
+        assert.ok(tipoHtml.includes('value="break"'), '#agendaTipo debe incluir option value="break"');
+        assert.ok(tipoHtml.includes('value="nap"'), '#agendaTipo debe incluir option value="nap"');
+        assert.ok(indexHtml.includes('id="agendaBreakEndTime"'), '#agendaModal debe incluir input #agendaBreakEndTime');
+        assert.ok(indexHtml.includes('id="btnAgendaUseNow"'), '#agendaModal debe incluir botón 🕒 Ahora #btnAgendaUseNow');
+        assert.ok(indexHtml.includes('id="setAgendaEndingLeadMin"'), '#view-settings debe incluir #setAgendaEndingLeadMin');
+
+        // 2. Render cronológico unificado de comidas + breaks/siestas en #mealsUnifiedTodayList
+        assert.ok(indexHtml.includes('id="mealsUnifiedTodayList"'));
+        assert.match(frontendJs, /function\s+sortMealsTodayChronologically\s*\(/);
+        assert.ok(frontendJs.includes("sortMealsTodayChronologically([...mandatoryItems, ...breakAndNapItems])"));
+        assert.ok(frontendJs.includes("getElementById('mealsUnifiedTodayList')"));
+
+        const fnMatch = frontendJs.match(/function\s+sortMealsTodayChronologically\s*\(list\)\s*\{[\s\S]*?\n\}/);
+        assert.ok(fnMatch, 'Debe encontrarse sortMealsTodayChronologically en frontend.js');
+        const sortCtx = vm.createContext({
+            hhmmToMinutes: (hhmm) => {
+                const [h, m] = String(hhmm || '00:00').split(':').map(Number);
+                return (h * 60) + m;
+            }
+        });
+        vm.runInContext(fnMatch[0], sortCtx);
+        const sortedMeals = sortCtx.sortMealsTodayChronologically([
+            { id: 'meal:dinner', tipo: 'meal', titulo: 'Cena', hora: '22:40', duracion_min: 40 },
+            { id: 99, tipo: 'break', titulo: 'Chilling', hora: '12:54', duracion_min: 20 },
+            { id: 'meal:breakfast', tipo: 'meal', titulo: 'Desayuno', hora: '07:30', duracion_min: 40 },
+            { id: 'meal:lunch', tipo: 'meal', titulo: 'Comida', hora: '16:00', duracion_min: 50 }
+        ]);
+        assert.deepStrictEqual(
+            Array.from(sortedMeals, (x) => `${x.titulo}@${x.hora}`),
+            ['Desayuno@07:30', 'Chilling@12:54', 'Comida@16:00', 'Cena@22:40']
+        );
+
+        // 3. Paridad EN/ES en server-i18n y public/i18n.js
+        for (const key of [
+            'agenda.duration_ending_title',
+            'agenda.duration_ending_message',
+            'agenda.error_invalid_ending_lead',
+            'session.started_shifted'
+        ]) {
+            assert.ok(serverI18n.DICTIONARIES.en[key], `Falta clave EN en server-i18n: ${key}`);
+            assert.ok(serverI18n.DICTIONARIES.es[key], `Falta clave ES en server-i18n: ${key}`);
+        }
+        assert.ok(i18nJs.includes("['☕ Break / Recharge (Rest / YouTube)', '☕ Break / Despeje (Descanso / YouTube)']"));
+        assert.ok(i18nJs.includes("['💤 Scheduled Nap (Counts as Break)', '💤 Siesta programada (Cuenta como Break)']"));
+        assert.ok(i18nJs.includes("['Save Break', 'Guardar Break']"));
+        assert.ok(i18nJs.includes("['Save Nap', 'Guardar Siesta']"));
     });
 });

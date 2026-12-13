@@ -12844,6 +12844,31 @@ function notifyOverrunDominoIfAny(resData) {
     return true;
 }
 
+function notifyAgendaStartedIfAny(resData, wasInProgressBefore = false) {
+    const nextEstado = String(resData?.estado || resData?.item?.estado || '').toLowerCase();
+    if (wasInProgressBefore || nextEstado !== 'in_progress') return false;
+    const shiftedCount = Number(resData?.shiftedCount) || 0;
+    const startHora = String(resData?.hora || resData?.item?.hora || '').slice(0, 5);
+    if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+    if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
+    if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+    if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+        cargarInicioResumen();
+    }
+    if (shiftedCount > 0) {
+        showToast('ok', tUi(
+            `Started at ${startHora} · ${shiftedCount} ${shiftedCount === 1 ? 'item' : 'items'} shifted.`,
+            `Iniciada a las ${startHora} · ${shiftedCount} ${shiftedCount === 1 ? 'elemento recorrido' : 'elementos recorridos'}.`
+        ));
+        return true;
+    }
+    if (startHora) {
+        showToast('ok', tUi(`Started at ${startHora}.`, `Iniciada a las ${startHora}.`));
+        return true;
+    }
+    return false;
+}
+
 function computeDefaultExtendTargetTimeClient(currentStartHhMm, currentDurationMin, currentEndHhMm = '') {
     const startMin = typeof hhmmToMinutes === 'function'
         ? hhmmToMinutes(String(currentStartHhMm || '12:00').slice(0, 5))
@@ -14922,11 +14947,16 @@ function toggleAgendaItem(item, ui = {}, targetEstado = null) {
             });
             item.estado = nextEstado;
             item.completada = nuevoCompletada;
+            if (respData?.fecha) item.fecha = respData.fecha;
+            if (respData?.hora) item.hora = String(respData.hora).slice(0, 5);
+            if (respData?.bloque) item.bloque = respData.bloque;
+            if (respData?.endHora !== undefined) item.endHora = respData.endHora;
+            if (respData?.en_progreso_desde !== undefined) item.en_progreso_desde = respData.en_progreso_desde;
             syncDetectedActiveSession();
             renderAgendaBoard();
             if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
             cargarRecordatoriosActivos();
-            if (!notifyOverrunDominoIfAny(respData)) {
+            if (!notifyOverrunDominoIfAny(respData) && !notifyAgendaStartedIfAny(respData, prevEstado === 'in_progress')) {
                 const movedLabel = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaStatusLabel === 'function')
                     ? window.DailyHubI18n.agendaStatusLabel(nextEstado)
                     : (nextEstado === 'done'
@@ -15889,6 +15919,7 @@ function abrirAgendaModal(prefill = {}) {
     if (modalCalBox) modalCalBox.hidden = true;
     if (modalCalToggleBtn) modalCalToggleBtn.setAttribute('aria-expanded', 'false');
 
+    syncAgendaModalModeUI();
     syncAgendaMateriaFieldUI(resolvedMateriaId, prefill.materia_nombre || '');
     updateAgendaDurationPreviewAndConflictUI();
     updateAgendaRepeatPreviewUI();
@@ -15980,6 +16011,124 @@ function updateAgendaDurationPreviewAndConflictUI() {
             conflictEl.hidden = true;
             conflictEl.textContent = '';
         }
+    }
+}
+
+let agendaBreakPreferredDur = 20;
+
+function updateAgendaBreakRangeUI() {
+    const tipoVal = document.getElementById('agendaTipo')?.value || 'evento';
+    if (tipoVal !== 'break' && tipoVal !== 'nap') return;
+    const startEl = document.getElementById('agendaHora');
+    const endEl = document.getElementById('agendaBreakEndTime');
+    if (!startEl || !endEl) return;
+    const res = evaluateMealRangeClient(startEl.value, endEl.value, tipoVal);
+    if (res && res.valid && Number.isInteger(res.durMin)) {
+        agendaBreakPreferredDur = res.durMin;
+    }
+    renderMealRangePreview('agendaBreakDurationPreview', null, res);
+}
+
+function syncAgendaModalModeUI() {
+    const editId = String(document.getElementById('agendaEditId')?.value || '').trim();
+    const isEdit = Boolean(editId);
+    const tipoEl = document.getElementById('agendaTipo');
+    if (tipoEl) {
+        Array.from(tipoEl.options).forEach((opt) => {
+            if (opt.value === 'break' || opt.value === 'nap') {
+                opt.hidden = isEdit;
+                opt.disabled = isEdit;
+            }
+        });
+        if (isEdit && (tipoEl.value === 'break' || tipoEl.value === 'nap')) {
+            tipoEl.value = 'evento';
+        }
+    }
+    const tipoVal = tipoEl?.value || 'evento';
+    const isBreakOrNap = !isEdit && (tipoVal === 'break' || tipoVal === 'nap');
+
+    document.querySelectorAll('#agendaSuggestions .suggestion-chip').forEach((chip) => {
+        const scope = chip.getAttribute('data-chip-scope') || 'agenda';
+        chip.hidden = isBreakOrNap ? scope !== 'break' : scope !== 'agenda';
+    });
+
+    const actInput = document.getElementById('agendaActividad');
+    const descLabel = document.getElementById('agendaDescripcionLabel');
+    const descInput = document.getElementById('agendaDescripcion');
+    const horaLabel = document.getElementById('agendaHoraLabel');
+    const proofingPanel = document.getElementById('agendaProofingPanel');
+    const tipoCatRow = tipoEl ? tipoEl.closest('.agenda-form-row') : null;
+    const catGroup = document.getElementById('agendaCategoriaGroup');
+    const materiaGroup = document.getElementById('agendaMateriaGroup');
+    const durationRow = document.getElementById('agendaDurationRow');
+    const breakEndRow = document.getElementById('agendaBreakEndRow');
+    const breakEndInput = document.getElementById('agendaBreakEndTime');
+    const quickDateBar = document.getElementById('agendaModalQuickDateBar');
+    const modalCalBox = document.getElementById('agendaModalCalendarBox');
+    const bloqueEstadoRow = document.getElementById('agendaBloque')?.closest('.agenda-form-row') || null;
+    const subcatRemRow = document.getElementById('agendaSubcategoria')?.closest('.agenda-form-row') || null;
+    const repeatSection = document.getElementById('agendaRepeatSection');
+    const conflictEl = document.getElementById('agendaModalConflictAlert');
+    const btnSave = document.getElementById('btnSaveAgenda');
+
+    if (proofingPanel) proofingPanel.hidden = isBreakOrNap;
+    if (catGroup) catGroup.hidden = isBreakOrNap;
+    if (tipoCatRow) tipoCatRow.classList.toggle('is-single-col', isBreakOrNap);
+    if (durationRow) durationRow.hidden = isBreakOrNap;
+    if (breakEndRow) breakEndRow.hidden = !isBreakOrNap;
+    if (breakEndInput) breakEndInput.required = isBreakOrNap;
+    if (quickDateBar) quickDateBar.hidden = isBreakOrNap;
+    if (isBreakOrNap && modalCalBox) modalCalBox.hidden = true;
+    if (bloqueEstadoRow) bloqueEstadoRow.hidden = isBreakOrNap;
+    if (subcatRemRow) subcatRemRow.hidden = isBreakOrNap;
+    if (repeatSection) repeatSection.hidden = isBreakOrNap || isEdit;
+    if (isBreakOrNap && materiaGroup) materiaGroup.hidden = true;
+    if (isBreakOrNap && conflictEl) {
+        conflictEl.hidden = true;
+        conflictEl.textContent = '';
+    }
+
+    if (actInput) {
+        actInput.placeholder = isBreakOrNap
+            ? (tipoVal === 'nap'
+                ? tUi('e.g. Afternoon Power Nap, Rest Break...', 'ej. Siesta rápida, Descanso breve...')
+                : tUi('e.g. Watch YouTube, Chilling / Rest, Snack...', 'ej. Ver YouTube, Descanso / Chilling, Snack...'))
+            : tUi('e.g. SCG1009 Project Management, Finish Lab Report...', 'ej. SCG1009 Gestión de Proyectos, Terminar reporte...');
+    }
+    if (descLabel) {
+        descLabel.textContent = isBreakOrNap
+            ? tUi('Notes (optional):', 'Notas (opcional):')
+            : tUi('Description / Classroom / Details (optional):', 'Descripción / Aula / Detalles (opcional):');
+    }
+    if (descInput) {
+        descInput.placeholder = isBreakOrNap
+            ? tUi('e.g. Rest away from screen or watch 1 episode', 'ej. Descansar de la pantalla o ver 1 episodio')
+            : tUi('e.g. Room R11 (Campus Blvd / Glorieta) · Bring sprint backlog and architecture diagram...', 'ej. Salón R11 · Llevar avance o detalles...');
+    }
+    if (horaLabel) {
+        horaLabel.textContent = isBreakOrNap ? tUi('Start Time:', 'Hora de inicio:') : tUi('Time:', 'Hora:');
+    }
+    if (btnSave) {
+        btnSave.textContent = isBreakOrNap
+            ? (tipoVal === 'nap' ? tUi('Save Nap', 'Guardar Siesta') : tUi('Save Break', 'Guardar Break'))
+            : tUi('Save Activity', 'Guardar Actividad');
+    }
+
+    if (isBreakOrNap) {
+        const horaEl = document.getElementById('agendaHora');
+        const defaultDur = tipoVal === 'nap' ? 30 : 20;
+        agendaBreakPreferredDur = defaultDur;
+        if (horaEl && breakEndInput) {
+            const startMin = parseAgendaHhMmToMinutes(horaEl.value);
+            if (startMin !== null) {
+                breakEndInput.value = clampSameDayEndHhmm(startMin, defaultDur);
+            }
+        }
+        updateAgendaBreakRangeUI();
+    } else {
+        syncAgendaMateriaFieldUI();
+        updateAgendaDurationPreviewAndConflictUI();
+        updateAgendaRepeatPreviewUI();
     }
 }
 
@@ -16264,8 +16413,7 @@ if (agendaForm) {
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange(() => {
             if (agendaModal && !agendaModal.hidden) {
-                updateAgendaRepeatPreviewUI();
-                updateAgendaDurationPreviewAndConflictUI();
+                syncAgendaModalModeUI();
             }
         });
     }
@@ -16363,7 +16511,10 @@ if (agendaForm) {
         chip.addEventListener('click', () => {
             const input = document.getElementById('agendaActividad');
             if (input) {
-                input.value = chip.getAttribute('data-text') || '';
+                const scope = chip.getAttribute('data-chip-scope') || 'agenda';
+                input.value = scope === 'break'
+                    ? String(chip.textContent || chip.getAttribute('data-text') || '').trim()
+                    : (chip.getAttribute('data-text') || '');
                 input.focus();
                 input.dispatchEvent(new Event('input'));
             }
@@ -16373,14 +16524,44 @@ if (agendaForm) {
     const agendaHoraInput = document.getElementById('agendaHora');
     const agendaCatInput = document.getElementById('agendaCategoria');
     const agendaTipoInput = document.getElementById('agendaTipo');
+    const agendaBreakEndInput = document.getElementById('agendaBreakEndTime');
+    const btnAgendaUseNow = document.getElementById('btnAgendaUseNow');
     if (agendaHoraInput) {
-        agendaHoraInput.addEventListener('change', () => {
+        const handleAgendaHoraChange = () => {
             syncAgendaBlockFromTimeUI();
-            updateAgendaDurationPreviewAndConflictUI();
-        });
-        agendaHoraInput.addEventListener('input', () => {
+            const tipoVal = agendaTipoInput?.value || 'evento';
+            const editId = document.getElementById('agendaEditId')?.value || '';
+            if (!editId && (tipoVal === 'break' || tipoVal === 'nap') && agendaBreakEndInput) {
+                syncMealEndInputOnStartChange(agendaHoraInput, agendaBreakEndInput, tipoVal, agendaBreakPreferredDur);
+                updateAgendaBreakRangeUI();
+            } else {
+                updateAgendaDurationPreviewAndConflictUI();
+            }
+        };
+        agendaHoraInput.addEventListener('change', handleAgendaHoraChange);
+        agendaHoraInput.addEventListener('input', handleAgendaHoraChange);
+    }
+    if (agendaBreakEndInput) {
+        agendaBreakEndInput.addEventListener('input', updateAgendaBreakRangeUI);
+        agendaBreakEndInput.addEventListener('change', updateAgendaBreakRangeUI);
+    }
+    if (btnAgendaUseNow && agendaHoraInput) {
+        btnAgendaUseNow.addEventListener('click', () => {
+            const nowHhmm = getLocalCurrentHhmm();
+            agendaHoraInput.value = nowHhmm;
             syncAgendaBlockFromTimeUI();
-            updateAgendaDurationPreviewAndConflictUI();
+            const tipoVal = agendaTipoInput?.value || 'evento';
+            const editId = document.getElementById('agendaEditId')?.value || '';
+            if (!editId && (tipoVal === 'break' || tipoVal === 'nap') && agendaBreakEndInput) {
+                const startMin = parseAgendaHhMmToMinutes(nowHhmm);
+                if (startMin !== null) {
+                    agendaBreakEndInput.value = clampSameDayEndHhmm(startMin, agendaBreakPreferredDur);
+                }
+                updateAgendaBreakRangeUI();
+            } else {
+                updateAgendaDurationPreviewAndConflictUI();
+            }
+            agendaHoraInput.dispatchEvent(new Event('change'));
         });
     }
     if (agendaCatInput) {
@@ -16390,7 +16571,9 @@ if (agendaForm) {
         });
     }
     if (agendaTipoInput) {
-        agendaTipoInput.addEventListener('change', () => syncAgendaMateriaFieldUI());
+        agendaTipoInput.addEventListener('change', () => {
+            syncAgendaModalModeUI();
+        });
         const agendaSubcatInput = document.getElementById('agendaSubcategoria');
         if (agendaSubcatInput) {
             agendaSubcatInput.addEventListener('change', () => {
@@ -16423,6 +16606,75 @@ if (agendaForm) {
 
         const editId = document.getElementById('agendaEditId').value;
         const tipoVal = document.getElementById('agendaTipo')?.value || 'evento';
+        if (!editId && (tipoVal === 'break' || tipoVal === 'nap')) {
+            const mbFecha = String(document.getElementById('agendaFecha')?.value || '').trim().slice(0, 10);
+            const mbHora = String(document.getElementById('agendaHora')?.value || '').trim().slice(0, 5);
+            const mbEnd = String(document.getElementById('agendaBreakEndTime')?.value || '').trim().slice(0, 5);
+            const mbTitulo = String(document.getElementById('agendaActividad')?.value || '').replace(/\s+/g, ' ').trim();
+            const mbNotas = String(document.getElementById('agendaDescripcion')?.value || '').replace(/\s+/g, ' ').trim();
+            if (!mbFecha || !mbHora || !mbTitulo) {
+                showToast('err', tUi('Please fill in title, date, and start time.', 'Por favor completa título, fecha y hora de inicio.'));
+                return;
+            }
+            const rangeCheck = evaluateMealRangeClient(mbHora, mbEnd, tipoVal);
+            if (!rangeCheck.valid) {
+                renderMealRangePreview('agendaBreakDurationPreview', null, rangeCheck);
+                showToast('err', rangeCheck.labelText);
+                document.getElementById('agendaBreakEndTime')?.focus();
+                return;
+            }
+            const mealPayload = {
+                fecha: mbFecha,
+                tipo: tipoVal,
+                titulo: mbTitulo,
+                hora_programada: mbHora,
+                hora_fin: mbEnd,
+                ...(mbNotas ? { notas: mbNotas } : {})
+            };
+            runWithButtonLock(btnSave, async () => {
+                try {
+                    await submitMutationRequest({
+                        url: '/api/meals-breaks/save-day',
+                        method: 'POST',
+                        scopeKey: 'agenda-modal-meal-break',
+                        signature: JSON.stringify(mealPayload),
+                        buildBody: () => mealPayload,
+                        parseJson: true
+                    });
+                    agendaState.selectedDate = mbFecha;
+                    if (typeof computeWeekOffsetForDate === 'function') {
+                        agendaState.weekOffset = computeWeekOffsetForDate(mbFecha);
+                    }
+                    cerrarAgendaModal();
+                    if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+                    if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+                    if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                        cargarInicioResumen();
+                    }
+                    if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
+                    cargarRecordatoriosActivos();
+                    showToast('ok', tipoVal === 'nap'
+                        ? tUi('Scheduled nap added to your day!', '¡Siesta programada agregada a tu día!')
+                        : tUi('Break added to your day!', '¡Break agregado a tu día!'));
+                } catch (err) {
+                    const handledActive = handleActiveSessionConflictError(err);
+                    if (err && err.status === 409 && err.payload?.code === 'MEAL_BREAK_AGENDA_CONFLICT' && typeof openMealBreakConflictModal === 'function') {
+                        cerrarAgendaModal();
+                        openMealBreakConflictModal({
+                            url: '/api/meals-breaks/save-day',
+                            method: 'POST',
+                            body: mealPayload,
+                            itemTipo: tipoVal,
+                            conflictData: err.payload
+                        });
+                        return;
+                    }
+                    const msg = tServer(err?.payload?.error || err?.payload?.message || err?.message || 'Error saving meal/break entry.');
+                    if (!handledActive) showToast('err', msg);
+                }
+            }, { loadingText: tUi('Saving...', 'Guardando...') });
+            return;
+        }
         const catVal = document.getElementById('agendaCategoria')?.value || 'personal';
         const estadoVal = document.getElementById('agendaEstado')?.value || 'todo';
         const remRaw = document.getElementById('agendaRecordatorioMin')?.value ?? '';
@@ -16481,7 +16733,8 @@ if (agendaForm) {
             materia_nombre: materiaVal ? (materiaNombreVal || null) : null,
             estado: estadoVal,
             recordatorio_min: remVal,
-            duracion_min: durVal
+            duracion_min: durVal,
+            ...(!editId && estadoVal === 'in_progress' ? { useNowOnStart: true } : {})
         };
 
         if (!payload.fecha || !payload.bloque || !payload.hora || !payload.actividad) {
@@ -16618,14 +16871,18 @@ if (agendaForm) {
                     parseJson: true
                 });
                 if (!editId) {
-                    agendaState.selectedDate = payload.fecha;
+                    agendaState.selectedDate = respData?.fecha || respData?.item?.fecha || payload.fecha;
                 }
                 cerrarAgendaModal();
                 cargarAgendaSemana({ preserveScroll: Boolean(editId) });
                 if (editId) restoreAgendaScrollSnapshot(scrollSnap);
                 refreshOpenAgendaHeaderCalendar();
                 cargarRecordatoriosActivos();
-                if (!notifyOverrunDominoIfAny(respData)) {
+                const wasInProgressBefore = editId ? (agendaOriginalSnapshot?.estado === 'in_progress') : false;
+                const startPayload = respData?.item
+                    ? { ...respData, estado: respData.item.estado, hora: respData.hora || respData.item.hora }
+                    : respData;
+                if (!notifyOverrunDominoIfAny(respData) && !notifyAgendaStartedIfAny(startPayload, wasInProgressBefore)) {
                     const updatedCount = Number(respData?.updatedCount) || 1;
                     if (editId && editScope === 'following' && updatedCount > 1) {
                         const extraCount = updatedCount - 1;
@@ -19082,7 +19339,7 @@ function renderReminderTray(data) {
         if (
             reminder.type === 'agenda' &&
             reminder.refId &&
-            (reminder.isDurationEndAlert || String(reminder.key || '').startsWith('task-inprog:'))
+            (reminder.isDurationEndAlert || reminder.isDurationEndingAlert)
         ) {
             [5, 10].forEach((extMins) => {
                 const extBtn = document.createElement('button');
@@ -19138,9 +19395,7 @@ function renderReminderTray(data) {
         const dismissBtn = document.createElement('button');
         dismissBtn.type = 'button';
         dismissBtn.className = 'reminder-btn';
-        dismissBtn.textContent = String(reminder.key || '').startsWith('task-inprog:')
-            ? tUi('OK / Dismiss', 'OK / Ocultar')
-            : tUi('Dismiss', 'Ocultar');
+        dismissBtn.textContent = tUi('Dismiss', 'Ocultar');
         dismissBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'dismiss', 0, dismissBtn));
         actions.appendChild(dismissBtn);
         }
@@ -19646,6 +19901,9 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (typeof syncSettingsMealEndingLeadUI === 'function') {
         syncSettingsMealEndingLeadUI(settings.mealBreakEndingLeadMinutes);
     }
+    if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
+        syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
+    }
 
     if (syncAgendaDefaults) {
         agendaState.manualLayoutOverride = false;
@@ -19990,6 +20248,9 @@ function populateSettingsForm(settings = {}) {
     setCheck('setAgendaTasks', settings.agendaNotifyTasks !== false);
     setCheck('setAgendaNotifyPendingTasks', settings.agendaNotifyPendingTasks !== false);
     setVal('setAgendaLeadMin', settings.agendaLeadMinutes ?? 10);
+    if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
+        syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
+    }
 
     setCheck('setNtfyRemindersEnabled', settings.ntfyRemindersEnabled !== false);
     setVal('setAgendaRepeatIntervalMin', settings.agendaRepeatIntervalMinutes ?? 5);
@@ -20035,6 +20296,9 @@ function populateSettingsForm(settings = {}) {
     setCheck('setMealRemindersPaused', settings.mealRemindersPaused === true);
     if (typeof syncSettingsMealEndingLeadUI === 'function') {
         syncSettingsMealEndingLeadUI(settings.mealBreakEndingLeadMinutes);
+    }
+    if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
+        syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
     }
 
     setVal('setDefaultCat', settings.defaultAgendaCategory || 'all');
@@ -20146,6 +20410,11 @@ function collectSettingsFormPayload() {
         agendaNotifyTasks: Boolean(document.getElementById('setAgendaTasks')?.checked),
         agendaNotifyPendingTasks: Boolean(document.getElementById('setAgendaNotifyPendingTasks')?.checked),
         agendaLeadMinutes: Number(document.getElementById('setAgendaLeadMin')?.value ?? 10),
+        agendaEndingLeadMinutes: (() => {
+            const rawVal = document.getElementById('setAgendaEndingLeadMin')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 0 && parsed <= 60 ? parsed : 5;
+        })(),
 
         ntfyRemindersEnabled: document.getElementById('setNtfyRemindersEnabled')
             ? Boolean(document.getElementById('setNtfyRemindersEnabled').checked)
@@ -20431,6 +20700,23 @@ function initSettingsHandlers() {
         setMealLeadMinEl.addEventListener('input', () => {
             const raw = String(setMealLeadMinEl.value || '').trim();
             setMealLeadPresetEl.value = ['0', '5', '10', '15'].includes(raw) ? raw : 'custom';
+        });
+    }
+
+    const setAgendaEndPresetEl = document.getElementById('setAgendaEndingLeadPreset');
+    const setAgendaEndMinEl = document.getElementById('setAgendaEndingLeadMin');
+    if (setAgendaEndPresetEl && setAgendaEndMinEl) {
+        setAgendaEndPresetEl.addEventListener('change', () => {
+            const v = setAgendaEndPresetEl.value;
+            if (v === 'custom') {
+                setAgendaEndMinEl.focus();
+                return;
+            }
+            setAgendaEndMinEl.value = v;
+        });
+        setAgendaEndMinEl.addEventListener('input', () => {
+            const raw = String(setAgendaEndMinEl.value || '').trim();
+            setAgendaEndPresetEl.value = ['0', '5', '10', '15'].includes(raw) ? raw : 'custom';
         });
     }
 
@@ -27739,6 +28025,25 @@ function getMealTypeDurationBounds(tipo = 'break') {
     return { min: 5, max: 180, suggested: 20 };
 }
 
+function getAgendaEndingLeadValue(settings = currentSettings) {
+    const raw = settings?.agendaEndingLeadMinutes;
+    if (raw === undefined || raw === null || raw === '') return 5;
+    const num = Number(raw);
+    return Number.isInteger(num) && num >= 0 && num <= 60 ? num : 5;
+}
+
+function syncSettingsAgendaEndingLeadUI(rawLead) {
+    const leadVal = getAgendaEndingLeadValue({ agendaEndingLeadMinutes: rawLead });
+    const minEl = document.getElementById('setAgendaEndingLeadMin');
+    const presetEl = document.getElementById('setAgendaEndingLeadPreset');
+    if (minEl && document.activeElement !== minEl) {
+        minEl.value = String(leadVal);
+    }
+    if (presetEl && document.activeElement !== presetEl) {
+        presetEl.value = ['0', '5', '10', '15'].includes(String(leadVal)) ? String(leadVal) : 'custom';
+    }
+}
+
 function getMealBreakEndingLeadValue(settings = currentSettings) {
     const raw = settings?.mealBreakEndingLeadMinutes;
     if (raw === undefined || raw === null || raw === '') return 5;
@@ -27876,14 +28181,42 @@ function getDefaultMandatoryMealsClient() {
     ];
 }
 
+function sortMealsTodayChronologically(list) {
+    const items = Array.isArray(list) ? [...list] : [];
+    const getStartMin = (it) => {
+        const hhmm = String(it?.hora || it?.hora_programada || '00:00').trim().slice(0, 5);
+        const m = hhmmToMinutes(hhmm);
+        return Number.isFinite(m) ? m : 0;
+    };
+    const getEndMin = (it, startMin) => {
+        const endStr = String(it?.hora_fin || it?.endHora || '').trim().slice(0, 5);
+        if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(endStr)) {
+            const m = hhmmToMinutes(endStr);
+            if (Number.isFinite(m)) return m < startMin ? (m + 1440) : m;
+        }
+        return startMin + (Number(it?.duracion_min) || 0);
+    };
+    return items.sort((a, b) => {
+        const sA = getStartMin(a);
+        const sB = getStartMin(b);
+        if (sA !== sB) return sA - sB;
+        const eA = getEndMin(a, sA);
+        const eB = getEndMin(b, sB);
+        if (eA !== eB) return eA - eB;
+        return String(a?.id ?? a?.slot_clave ?? '').localeCompare(String(b?.id ?? b?.slot_clave ?? ''));
+    });
+}
+if (typeof window !== 'undefined') {
+    window.sortMealsTodayChronologically = sortMealsTodayChronologically;
+}
+
 function renderMealsTodayCard() {
     const todayDate = mealsState.todayDate || formatLocalDate(new Date());
     const dateBadge = document.getElementById('mealsTodayDateBadge');
     const progBadge = document.getElementById('mealsMandatoryProgressBadge');
     const brkBadge = document.getElementById('mealsBreaksSummaryBadge');
     const carryOverBox = document.getElementById('mealsCarryOverTodayBox');
-    const mealsListEl = document.getElementById('mealsMandatoryTodayList');
-    const breaksListEl = document.getElementById('mealsBreaksTodayList');
+    const unifiedListEl = document.getElementById('mealsUnifiedTodayList');
 
     if (dateBadge) dateBadge.textContent = todayDate;
 
@@ -27894,6 +28227,7 @@ function renderMealsTodayCard() {
     const regularTodayItems = items.filter((i) => !(i && i.isCarryOverFromPreviousDay === true && (i.fechaOriginal || i.fecha) !== todayDate));
     const mandatoryItems = regularTodayItems.filter((i) => i && i.tipo === 'meal');
     const breakAndNapItems = regularTodayItems.filter((i) => i && (i.tipo === 'break' || i.tipo === 'nap'));
+    const unifiedTimelineItems = sortMealsTodayChronologically([...mandatoryItems, ...breakAndNapItems]);
 
     const summary = mealsState.todaySummary || {
         mealsTotal: Math.max(3, mandatoryItems.length),
@@ -28095,32 +28429,19 @@ function renderMealsTodayCard() {
         }
     }
 
-    if (mealsListEl) {
-        if (mandatoryItems.length === 0) {
-            const p = document.createElement('p');
-            p.className = 'muted-text';
-            p.textContent = tUi('No mandatory meals loaded.', 'No se cargaron comidas obligatorias.');
-            mealsListEl.replaceChildren(p);
-        } else {
-            const frag = document.createDocumentFragment();
-            mandatoryItems.forEach((m) => frag.appendChild(buildCard(m)));
-            mealsListEl.replaceChildren(frag);
-        }
-    }
-
-    if (breaksListEl) {
-        if (breakAndNapItems.length === 0) {
+    if (unifiedListEl) {
+        if (unifiedTimelineItems.length === 0) {
             const p = document.createElement('p');
             p.className = 'muted-text';
             p.textContent = tUi(
-                'No breaks or naps scheduled for today yet. Add one anytime.',
-                'Sin breaks o siestas programados hoy todavía. Puedes agregar uno cuando gustes.'
+                'No meals, breaks, or naps loaded for today.',
+                'No se cargaron comidas, breaks ni siestas para hoy.'
             );
-            breaksListEl.replaceChildren(p);
+            unifiedListEl.replaceChildren(p);
         } else {
             const frag = document.createDocumentFragment();
-            breakAndNapItems.forEach((b) => frag.appendChild(buildCard(b)));
-            breaksListEl.replaceChildren(frag);
+            unifiedTimelineItems.forEach((entryItem) => frag.appendChild(buildCard(entryItem)));
+            unifiedListEl.replaceChildren(frag);
         }
     }
 }
@@ -28449,8 +28770,8 @@ async function submitMealBreakMutation({ url, method = 'POST', body = {}, btnEl 
 
             await cargarMealsVista({ silent: true });
 
-            if (data?.action === 'shifted_agenda_block' && typeof cargarAgendaSemana === 'function') {
-                cargarAgendaSemana();
+            if (typeof cargarAgendaSemana === 'function') {
+                cargarAgendaSemana({ preserveScroll: true });
             }
             if (document.querySelector('.app-view.active')?.id === 'view-inicio' && typeof cargarInicioResumen === 'function') {
                 cargarInicioResumen();

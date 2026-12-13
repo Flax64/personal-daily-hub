@@ -96,9 +96,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         process.env.SMTP_USER = 'smtp@example.com';
         process.env.SMTP_PASS = 'abcdefghijklmnop';
         process.env.DISABLE_REMINDER_SCHEDULER = 'true';
-        process.env.RATE_LIMIT_WRITE_MAX = '500';
-        process.env.RATE_LIMIT_READ_MAX = '800';
-        process.env.RATE_LIMIT_API_MAX = '2000';
+        process.env.RATE_LIMIT_WRITE_MAX = '1000';
+        process.env.RATE_LIMIT_READ_MAX = '1200';
+        process.env.RATE_LIMIT_API_MAX = '3000';
 
         const mockDb = {
             query(sql, paramsOrCb, maybeCb) {
@@ -1947,8 +1947,10 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             body: { estado: 'in_progress' }
         });
         assert.strictEqual(toInProgress.status, 200);
-        assert.strictEqual(JSON.parse(toInProgress.body).estado, 'in_progress');
-        assert.strictEqual(JSON.parse(toInProgress.body).completada, 0);
+        const toInProgressJson = JSON.parse(toInProgress.body);
+        assert.strictEqual(toInProgressJson.estado, 'in_progress');
+        assert.strictEqual(toInProgressJson.completada, 0);
+        const inProgFecha = toInProgressJson.fecha || '2026-11-16';
 
         const toDone = await request({
             port,
@@ -1985,7 +1987,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
 
         const weekRead = await request({
             port,
-            reqPath: '/api/get-agenda?begin=2026-11-16&end=2026-11-16',
+            reqPath: `/api/get-agenda?begin=${inProgFecha}&end=${inProgFecha}`,
             headers: { Cookie: adminCookie }
         });
         assert.strictEqual(weekRead.status, 200);
@@ -8153,7 +8155,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 'Al registrar OK (ack), deben detenerse los avisos restantes de traslado para esa clase'
             );
 
-            // 4. Tareas en estado 'in_progress' (en_progreso): silenciosas < 60 min y 1 seguimiento >= 60 min
+            // 4. Tareas en estado 'in_progress' sin duración: silencio total (sin avisos task-inprog de 1 hora)
             const createTaskRes = await request({
                 port,
                 method: 'POST',
@@ -8185,7 +8187,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 method: 'PATCH',
                 reqPath: `/api/toggle-agenda/${inProgTaskId}`,
                 headers: { Cookie: adminCookie },
-                body: { estado: 'en_progreso' }
+                body: { estado: 'in_progress' }
             });
             assert.strictEqual(moveInProgRes.status, 200);
             const moveInProgJson = JSON.parse(moveInProgRes.body);
@@ -8195,43 +8197,24 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             const storedRow = agendaInserts.find((a) => a.id === inProgTaskId);
             assert.ok(storedRow && storedRow.en_progreso_desde);
 
-            // Recién puesta en progreso (< 60 min): NO debe haber aviso normal ni de seguimiento
+            // Recién puesta en progreso (< 60 min): NO debe haber aviso normal ni task-inprog
             const activeJustStarted = JSON.parse((await request({ port, reqPath: '/api/reminders/active', headers: { Cookie: adminCookie } })).body).active;
             assert.strictEqual(
                 activeJustStarted.some((r) => Number(r.refId) === inProgTaskId),
                 false,
-                'En progreso < 60 min debe silenciar avisos normales y no disparar seguimiento aún'
+                'En progreso sin duración debe permanecer en silencio sin avisos normales ni de seguimiento'
             );
 
-            // Simular que transcurrieron 65 minutos en progreso
-            const sixtyFiveMinAgo = new Date(Date.now() - 65 * 60 * 1000);
-            storedRow.en_progreso_desde = sixtyFiveMinAgo.toISOString();
+            // Simular que transcurrieron 75 minutos en progreso sin duración -> NO debe disparar task-inprog:*
+            const seventyFiveMinAgo = new Date(Date.now() - 75 * 60 * 1000);
+            storedRow.en_progreso_desde = seventyFiveMinAgo.toISOString();
 
             const activeAfter1h = JSON.parse((await request({ port, reqPath: '/api/reminders/active', headers: { Cookie: adminCookie } })).body).active;
-            const followUpRem = activeAfter1h.find((r) => Number(r.refId) === inProgTaskId && r.key.startsWith('task-inprog:'));
-            assert.ok(followUpRem, 'Después de >= 60 min en progreso debe disparar seguimiento');
-            assert.ok(followUpRem.title.includes('Llevas 1 hora en progreso'));
-
-            // Posponer 30m respeta snooze_hasta sin mover fecha/hora ni reaparecer inmediatamente
-            const snoozeInProgRes = await request({
-                port,
-                method: 'POST',
-                reqPath: '/api/reminders/snooze',
-                headers: { Cookie: adminCookie },
-                body: {
-                    key: followUpRem.key,
-                    action: 'snooze',
-                    minutes: 30,
-                    type: 'agenda',
-                    refId: inProgTaskId,
-                    title: followUpRem.title,
-                    message: followUpRem.message
-                }
-            });
-            assert.strictEqual(snoozeInProgRes.status, 200);
-            const afterSnoozeInProg = JSON.parse((await request({ port, reqPath: '/api/reminders/active', headers: { Cookie: adminCookie } })).body);
-            assert.strictEqual(afterSnoozeInProg.active.some((r) => r.key === followUpRem.key), false);
-            assert.strictEqual(afterSnoozeInProg.snoozed.some((r) => r.key === followUpRem.key), true);
+            assert.strictEqual(
+                activeAfter1h.some((r) => Number(r.refId) === inProgTaskId || String(r.key || '').startsWith('task-inprog:')),
+                false,
+                'Nunca debe generar recordatorio task-inprog de 1 hora en progreso'
+            );
 
             // Al volver a 'todo', limpia en_progreso_desde y reanuda recordatorio normal
             const backToTodoRes = await request({
@@ -8868,6 +8851,336 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             });
             assert.ok(resWkNextStart.active.some((r) => r.key === `workout-start:${wk2Id}:${dWkNext}:00:20`));
             assert.strictEqual(ntfyCalls.length, 1);
+        } finally {
+            globalThis.fetch = origFetch;
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupStates.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
+
+    it('elimina task-inprog (1h), avisa antes de terminar con agendaEndingLeadMinutes (EN/ES), al iniciar fija hora actual + dominó por colisión y crea break/siesta desde Agenda', async () => {
+        const srv = require('../server');
+        const tz = 'America/Monterrey';
+        const origFetch = globalThis.fetch;
+        const backupAgenda = agendaInserts.map((x) => ({ ...x }));
+        const backupWorkout = workoutInserts.map((x) => ({ ...x }));
+        const backupMealBreak = mealBreakInserts.map((x) => ({ ...x }));
+        const backupStates = new Map([...reminderStatesMap.entries()].map(([k, v]) => [k, { ...v }]));
+        const backupSettings = userSettingsMap.get(1);
+        const ntfyCalls = [];
+        const adminUser = { id: 1, rol: 'admin', estado: 'activo' };
+
+        try {
+            agendaInserts.length = 0;
+            workoutInserts.length = 0;
+            mealBreakInserts.length = 0;
+            reminderStatesMap.clear();
+
+            globalThis.fetch = async (url, options) => {
+                if (String(url).startsWith('https://ntfy.sh')) {
+                    ntfyCalls.push({ url, options });
+                    return { ok: true, status: 200, text: async () => '{"id":"ntfy_4imp_ok"}' };
+                }
+                return { ok: true, status: 200, text: async () => '{}' };
+            };
+
+            const badLeadRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: { agendaEndingLeadMinutes: 99 }
+            });
+            assert.strictEqual(badLeadRes.status, 400);
+
+            const putSetRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: tz,
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'hub_flavio_4imp_test',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://hub.example.com',
+                    ntfyRemindersEnabled: true,
+                    agendaRemindersEnabled: true,
+                    agendaNotifyEvents: true,
+                    agendaNotifyTasks: true,
+                    agendaEndingLeadMinutes: 5,
+                    moodRemindersEnabled: false,
+                    sleepReminderEnabled: false,
+                    commuteRemindersEnabled: false,
+                    wordEodReminderEnabled: false,
+                    englishReminderEnabled: false,
+                    workoutRemindersEnabled: false,
+                    mealRemindersEnabled: false
+                }
+            });
+            assert.strictEqual(putSetRes.status, 200);
+            assert.strictEqual(JSON.parse(putSetRes.body).settings.agendaEndingLeadMinutes, 5);
+
+            // 1a. Actividad en_progreso sin duración durante 75 min -> CERO avisos task-inprog:*
+            const dTest = '2026-12-12';
+            const noDurRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'no-dur-silent-75m' },
+                body: {
+                    fecha: dTest,
+                    bloque: 'manana',
+                    hora: '09:00',
+                    titulo: 'Lectura libre sin duración',
+                    tipo: 'tarea',
+                    categoria: 'personal',
+                    estado: 'in_progress',
+                    simulatedNow: `${dTest}T09:00:00`
+                }
+            });
+            assert.strictEqual(noDurRes.status, 201);
+            const noDurId = JSON.parse(noDurRes.body).item.id;
+            const noDurRow = agendaInserts.find((a) => a.id === noDurId);
+            noDurRow.en_progreso_desde = new Date(srv.zonedDateTimeToUtcMs(dTest, '09:00', tz, 0)).toISOString();
+
+            ntfyCalls.length = 0;
+            const res75m = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dTest, '10:15', tz, 0))
+            });
+            assert.strictEqual(
+                res75m.active.some((r) => Number(r.refId) === Number(noDurId) || String(r.key || '').startsWith('task-inprog:')),
+                false,
+                'Actividad in_progress sin duración no debe generar task-inprog tras 75 min'
+            );
+            assert.strictEqual(ntfyCalls.length, 0);
+
+            assert.strictEqual((await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${noDurId}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', completada: 1 }
+            })).status, 200);
+
+            // 1b. Actividad in_progress con duracion_min: 30 y agendaEndingLeadMinutes: 5 -> silente a los 15m, avisa a los 25m (ES/EN con sequence_id), agenda-end a los 30m
+            const dur30Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'dur30-ending-lead' },
+                body: {
+                    fecha: dTest,
+                    bloque: 'manana',
+                    hora: '11:00',
+                    titulo: 'Revisión Arquitectura',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    duracion_min: 30,
+                    estado: 'in_progress',
+                    simulatedNow: `${dTest}T11:00:00`
+                }
+            });
+            assert.strictEqual(dur30Res.status, 201);
+            const dur30Id = JSON.parse(dur30Res.body).item.id;
+            const dur30Row = agendaInserts.find((a) => a.id === dur30Id);
+            dur30Row.en_progreso_desde = new Date(srv.zonedDateTimeToUtcMs(dTest, '11:00', tz, 0)).toISOString();
+
+            ntfyCalls.length = 0;
+            const resAt15 = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dTest, '11:15', tz, 0))
+            });
+            assert.strictEqual(
+                resAt15.active.some((r) => Number(r.refId) === Number(dur30Id)),
+                false,
+                'A los 15 min de 30 min (lead 5) no debe avisar aún'
+            );
+            assert.strictEqual(ntfyCalls.length, 0);
+
+            const resAt25Es = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dTest, '11:25', tz, 0))
+            });
+            const endingEs = resAt25Es.active.find((r) => Number(r.refId) === Number(dur30Id) && r.key.startsWith(`agenda-ending:${dur30Id}:`));
+            assert.ok(endingEs, 'A los 25 min debe disparar agenda-ending (5 min antes de terminar)');
+            assert.strictEqual(endingEs.title, '⏱️ Quedan 5 min: Revisión Arquitectura');
+            assert.strictEqual(endingEs.message, 'Tu actividad termina a las 11:30.');
+            assert.strictEqual(ntfyCalls.length, 1);
+            const pushEndingEs = JSON.parse(ntfyCalls[0].options.body);
+            assert.match(pushEndingEs.sequence_id, /^[a-z0-9-]{1,64}$/);
+            assert.ok(pushEndingEs.actions.some((a) => a.label === 'Marcar hecha'));
+            assert.ok(pushEndingEs.actions.some((a) => a.label === 'OK'));
+
+            // Verificar también en EN
+            const resAt25En = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: false,
+                langOverride: 'en',
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dTest, '11:26', tz, 0))
+            });
+            const endingEn = resAt25En.active.find((r) => Number(r.refId) === Number(dur30Id) && r.key.startsWith(`agenda-ending:${dur30Id}:`));
+            assert.ok(endingEn);
+            assert.strictEqual(endingEn.title, '⏱️ 5 min left: Revisión Arquitectura');
+            assert.strictEqual(endingEn.message, 'Your activity ends at 11:30.');
+
+            // A los 30 min dispara agenda-end
+            ntfyCalls.length = 0;
+            const resAt30 = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dTest, '11:30', tz, 0))
+            });
+            const endedCand = resAt30.active.find((r) => Number(r.refId) === Number(dur30Id) && r.key.startsWith(`agenda-end:${dur30Id}:`));
+            assert.ok(endedCand, 'A los 30 min debe disparar agenda-end');
+            assert.strictEqual(ntfyCalls.length, 1);
+
+            assert.strictEqual((await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${dur30Id}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', completada: 1 }
+            })).status, 200);
+
+            // 2. Iniciar actividad de Agenda (in_progress) fija hora actual + duración y recorre en dominó lo que interfiera
+            const dShift = '2026-12-13';
+            const mkAg = async (key, payload) => {
+                const r = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/insert-agenda',
+                    headers: { Cookie: adminCookie, 'X-Idempotency-Key': key },
+                    body: { fecha: dShift, categoria: 'personal', tipo: 'tarea', ...payload }
+                });
+                assert.strictEqual(r.status, 201);
+                return JSON.parse(r.body).item.id;
+            };
+
+            const idOverdue = await mkAg('sh-overdue', { bloque: 'manana', hora: '07:30', duracion_min: 20, actividad: 'Atrasada 07:30' });
+            const idA = await mkAg('sh-A', { bloque: 'tarde', hora: '16:00', duracion_min: 45, actividad: 'Actividad A' });
+            const idB = await mkAg('sh-B', { bloque: 'manana', hora: '10:15', duracion_min: 20, actividad: 'Actividad B Choca' });
+            const idC = await mkAg('sh-C', { bloque: 'tarde', hora: '12:30', duracion_min: 25, actividad: 'Actividad C Lejana' });
+            const brkCollisionRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dShift, tipo: 'break', titulo: 'Break 10:50', hora_programada: '10:50', hora_fin: '11:10' }
+            });
+            assert.strictEqual(brkCollisionRes.status, 201);
+            const brkCollisionId = JSON.parse(brkCollisionRes.body).item.id;
+
+            // Iniciar A a las 10:02 con duración 45m -> intervalo [10:02, 10:47) -> B (10:15, 20m) choca y pasa a 10:50..11:10 -> Break (10:50, 20m) choca en dominó y pasa a 11:10; Overdue (07:30) y C (12:30) intactas
+            const startARes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress', simulatedNow: `${dShift}T10:02:00` }
+            });
+            assert.strictEqual(startARes.status, 200);
+            const startAJson = JSON.parse(startARes.body);
+            assert.strictEqual(startAJson.estado, 'in_progress');
+            assert.strictEqual(startAJson.fecha, dShift);
+            assert.strictEqual(startAJson.hora, '10:02');
+            assert.strictEqual(startAJson.duracion_min, 45);
+            assert.strictEqual(startAJson.shiftedCount, 2);
+
+            const rowA = agendaInserts.find((a) => a.id === idA);
+            const rowB = agendaInserts.find((a) => a.id === idB);
+            const rowC = agendaInserts.find((a) => a.id === idC);
+            const rowOverdue = agendaInserts.find((a) => a.id === idOverdue);
+            const rowBrk = mealBreakInserts.find((m) => m.id === brkCollisionId);
+            assert.strictEqual(rowA.hora, '10:02');
+            assert.strictEqual(rowB.hora, '10:50');
+            assert.strictEqual(String(rowBrk.hora_programada).slice(0, 5), '11:10');
+            assert.strictEqual(rowOverdue.hora, '07:30', 'Tarea atrasada antes de now NO debe moverse');
+            assert.strictEqual(rowC.hora, '12:30', 'Actividad C sin colisión NO debe moverse');
+
+            // Mientras A está in_progress, intentar iniciar C devuelve 409 ACTIVE_SESSION_CONFLICT
+            const clashStartC = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idC}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress' }
+            });
+            assert.strictEqual(clashStartC.status, 409);
+            assert.strictEqual(JSON.parse(clashStartC.body).code, 'ACTIVE_SESSION_CONFLICT');
+
+            assert.strictEqual((await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${idA}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', completada: 1 }
+            })).status, 200);
+
+            // 3. Crear Break y Siesta desde el flujo del modal de Agenda (POST /api/meals-breaks/save-day) + anti-empalmes + GET /api/get-meals-breaks
+            const dMb = '2026-12-14';
+            const agBlockRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'mb-agenda-conflict' },
+                body: { fecha: dMb, bloque: 'tarde', hora: '15:00', duracion_min: 60, titulo: 'Clase Arquitectura', tipo: 'evento', categoria: 'universidad' }
+            });
+            assert.strictEqual(agBlockRes.status, 201);
+
+            const clashBrkFromAgenda = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dMb, tipo: 'break', titulo: 'Chilling', hora_programada: '15:15', hora_fin: '15:35' }
+            });
+            assert.strictEqual(clashBrkFromAgenda.status, 409);
+            assert.strictEqual(JSON.parse(clashBrkFromAgenda.body).code, 'MEAL_BREAK_AGENDA_CONFLICT');
+
+            const okBrkFromAgenda = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dMb, tipo: 'break', titulo: 'Chilling', hora_programada: '12:54', hora_fin: '13:14', notas: 'Ver YouTube' }
+            });
+            assert.strictEqual(okBrkFromAgenda.status, 201);
+            assert.strictEqual(JSON.parse(okBrkFromAgenda.body).item.duracion_min, 20);
+
+            const okNapFromAgenda = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dMb, tipo: 'nap', titulo: 'Siesta rápida', hora_programada: '16:15', hora_fin: '16:45' }
+            });
+            assert.strictEqual(okNapFromAgenda.status, 201);
+            assert.strictEqual(JSON.parse(okNapFromAgenda.body).item.duracion_min, 30);
+
+            const getMbRes = await request({
+                port,
+                reqPath: `/api/get-meals-breaks?begin=${dMb}&end=${dMb}`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(getMbRes.status, 200);
+            const mbItems = JSON.parse(getMbRes.body).items;
+            assert.ok(mbItems.some((m) => m.titulo === 'Chilling' && m.hora === '12:54' && m.tipo === 'break'));
+            assert.ok(mbItems.some((m) => m.titulo === 'Siesta rápida' && m.hora === '16:15' && m.tipo === 'nap'));
         } finally {
             globalThis.fetch = origFetch;
             agendaInserts.length = 0;

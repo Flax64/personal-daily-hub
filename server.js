@@ -4893,6 +4893,14 @@ function normalizeMealBreakEndingLeadMinutes(rawVal, fallback = 5) {
     return Number.isInteger(num) && num >= 0 && num <= 60 ? num : fallback;
 }
 
+function normalizeAgendaEndingLeadMinutes(rawVal, fallback = 5) {
+    if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
+        return fallback;
+    }
+    const num = Number(rawVal);
+    return Number.isInteger(num) && num >= 0 && num <= 60 ? num : fallback;
+}
+
 function resolveMealBreakDurationFromTimes({
     hora_inicio,
     hora_fin,
@@ -5786,6 +5794,7 @@ async function clearAgendaReminders(queryFn, agendaId, { userId = 1 } = {}) {
     for (const pattern of [
         `agenda:${numId}:%`,
         `agenda-end:${numId}:%`,
+        `agenda-ending:${numId}:%`,
         `task-pending:${numId}:%`,
         `task-inprog:${numId}:%`
     ]) {
@@ -6459,6 +6468,357 @@ async function applyOverrunRoundedShiftInTx(queryTx, {
     };
 }
 
+function computeAgendaInProgressShiftPlan({
+    startedItem = null,
+    startMinutesOfDay,
+    durationMin = null,
+    sameDayAgenda = [],
+    sameDayWorkouts = [],
+    sameDayMealsBreaks = []
+} = {}) {
+    if (!startedItem || typeof startedItem !== 'object' || !Number.isFinite(Number(startMinutesOfDay))) {
+        return {
+            applied: false,
+            startMin: 0,
+            occupiedEndMin: 0,
+            firstRoundedTargetMin: 0,
+            roundedNextHora: '00:00',
+            shiftedItems: []
+        };
+    }
+
+    const startMin = Math.max(0, Math.round(Number(startMinutesOfDay)));
+    const parsedDur = parseAgendaDurationMin(durationMin ?? startedItem.duracion_min);
+    const validDur = parsedDur.valid && parsedDur.value > 0 ? parsedDur.value : 0;
+    const spanOccupied = validDur > 0 ? validDur : 1;
+    const occupiedEndMin = startMin + spanOccupied;
+    const firstRoundedTargetMin = roundUpMinutesToNext5(occupiedEndMin);
+    const roundedNextHora = formatClockMinutesModServer(((firstRoundedTargetMin % 1440) + 1440) % 1440);
+
+    const startedIdNum = Number.isInteger(Number(startedItem.id)) && Number(startedItem.id) > 0
+        ? Number(startedItem.id)
+        : null;
+    const fechaStr = startedItem.fecha instanceof Date
+        ? startedItem.fecha.toISOString().slice(0, 10)
+        : String(startedItem.fecha || '').trim().slice(0, 10);
+    if (!isValidIsoCalendarDate(fechaStr)) {
+        return {
+            applied: false,
+            startMin,
+            occupiedEndMin,
+            firstRoundedTargetMin,
+            roundedNextHora,
+            shiftedItems: []
+        };
+    }
+
+    const candidates = [];
+
+    for (const a of (Array.isArray(sameDayAgenda) ? sameDayAgenda : [])) {
+        if (!a) continue;
+        const aFecha = a.fecha instanceof Date ? a.fecha.toISOString().slice(0, 10) : String(a.fecha || '').slice(0, 10);
+        if (aFecha !== fechaStr) continue;
+        const aid = Number(a.id);
+        if (startedIdNum && aid === startedIdNum) continue;
+        const aEst = normalizeAgendaStatusInput(a.estado) || (Number(a.completada) === 1 ? 'done' : 'todo');
+        if (aEst !== 'todo' || Number(a.completada) === 1) continue;
+        const aHora = String(a.hora || '').trim().slice(0, 5);
+        if (!HHMM_REGEX.test(aHora)) continue;
+        const parsedCandDur = parseAgendaDurationMin(a.duracion_min);
+        const durMin = (parsedCandDur.valid && parsedCandDur.value > 0) ? parsedCandDur.value : 0;
+        const split = splitAgendaTitleAndDescription(a.actividad, a.titulo, a.descripcion);
+        candidates.push({
+            domain: 'agenda',
+            orderDomain: 1,
+            id: aid,
+            isVirtual: false,
+            fecha: aFecha,
+            hora: aHora,
+            startMin: hhmmToMinutes(aHora),
+            duracionMin: durMin,
+            titulo: String(split.titulo || a.actividad || 'Actividad').trim(),
+            rawRow: a
+        });
+    }
+
+    for (const w of (Array.isArray(sameDayWorkouts) ? sameDayWorkouts : [])) {
+        if (!w || w.paused === true) continue;
+        const wFecha = w.fecha instanceof Date ? w.fecha.toISOString().slice(0, 10) : String(w.fecha || '').slice(0, 10);
+        if (wFecha !== fechaStr) continue;
+        const wid = Number.isInteger(Number(w.id)) && Number(w.id) > 0 ? Number(w.id) : null;
+        const wTpl = w.templateId ? String(w.templateId).trim() : null;
+        const wEst = String(w.estado || 'programado').trim().toLowerCase();
+        if (wEst !== 'programado') continue;
+        const wHora = String(w.hora || w.hora_programada || '').trim().slice(0, 5);
+        if (!HHMM_REGEX.test(wHora)) continue;
+        const durMin = normalizeWorkoutDurationMin(w.duracion_programada_min ?? w.duracionMin, 60, 480);
+        candidates.push({
+            domain: 'workout',
+            orderDomain: 2,
+            id: wid || w.id,
+            isVirtual: !wid,
+            templateId: wTpl,
+            fecha: wFecha,
+            hora: wHora,
+            startMin: hhmmToMinutes(wHora),
+            duracionMin: durMin,
+            titulo: String(w.titulo || 'Entrenamiento').trim(),
+            rawRow: w
+        });
+    }
+
+    for (const m of (Array.isArray(sameDayMealsBreaks) ? sameDayMealsBreaks : [])) {
+        if (!m || m.paused === true || m.isCarryOverFromPreviousDay === true) continue;
+        const mFecha = m.fecha instanceof Date ? m.fecha.toISOString().slice(0, 10) : String(m.fecha || '').slice(0, 10);
+        if (mFecha !== fechaStr) continue;
+        const mid = Number.isInteger(Number(m.id)) && Number(m.id) > 0 ? Number(m.id) : null;
+        const mEst = String(m.estado || 'programado').trim().toLowerCase();
+        if (mEst !== 'programado') continue;
+        const mHora = String(m.hora || m.hora_programada || '').trim().slice(0, 5);
+        if (!HHMM_REGEX.test(mHora)) continue;
+        const mTipo = MEAL_BREAK_TIPOS_VALIDOS.has(String(m.tipo || '').toLowerCase()) ? String(m.tipo).toLowerCase() : 'break';
+        const durMin = normalizeMealBreakDurationMin(m.duracion_min ?? m.duracionMin, mTipo, null, 480);
+        candidates.push({
+            domain: 'meals',
+            orderDomain: 3,
+            id: mid || m.id,
+            isVirtual: !mid,
+            slot_clave: m.slot_clave || null,
+            tipo: mTipo,
+            fecha: mFecha,
+            hora: mHora,
+            startMin: hhmmToMinutes(mHora),
+            duracionMin: durMin,
+            titulo: String(m.titulo || 'Comida / Break').trim(),
+            rawRow: m
+        });
+    }
+
+    candidates.sort((a, b) =>
+        a.startMin - b.startMin ||
+        a.orderDomain - b.orderDomain ||
+        String(a.id).localeCompare(String(b.id))
+    );
+
+    const eligible = candidates.filter((c) => c.startMin >= startMin);
+    const shiftedItems = [];
+    let pushedCursorEnd = null;
+
+    for (const cand of eligible) {
+        let newStartMin = null;
+        if (pushedCursorEnd === null) {
+            if (cand.startMin < occupiedEndMin) {
+                newStartMin = firstRoundedTargetMin;
+            } else {
+                break;
+            }
+        } else {
+            if (cand.startMin < pushedCursorEnd) {
+                newStartMin = Math.max(firstRoundedTargetMin, roundUpMinutesToNext5(pushedCursorEnd));
+            } else {
+                break;
+            }
+        }
+
+        const dayCarry = Math.floor(newStartMin / 1440);
+        const modStartMin = ((newStartMin % 1440) + 1440) % 1440;
+        const newFecha = dayCarry > 0 ? shiftAgendaYmdDaysServer(fechaStr, dayCarry) : fechaStr;
+        const newHora = formatClockMinutesModServer(modStartMin);
+        const candEndSpan = cand.duracionMin > 0 ? cand.duracionMin : 0;
+        const candCollisionSpan = cand.duracionMin > 0 ? cand.duracionMin : 1;
+        const newEndMin = newStartMin + candEndSpan;
+        const modEndMin = ((newEndMin % 1440) + 1440) % 1440;
+        const newEndHora = formatClockMinutesModServer(modEndMin);
+
+        pushedCursorEnd = Math.max(pushedCursorEnd !== null ? pushedCursorEnd : 0, newStartMin + candCollisionSpan);
+
+        shiftedItems.push({
+            domain: cand.domain,
+            id: cand.id,
+            isVirtual: cand.isVirtual,
+            templateId: cand.templateId || null,
+            slot_clave: cand.slot_clave || null,
+            tipo: cand.tipo || null,
+            titulo: cand.titulo,
+            fecha: fechaStr,
+            newFecha,
+            oldHora: cand.hora,
+            newHora,
+            duracion_min: cand.duracionMin,
+            newEndHora,
+            rawRow: cand.rawRow
+        });
+    }
+
+    return {
+        applied: shiftedItems.length > 0,
+        startMin,
+        occupiedEndMin,
+        firstRoundedTargetMin,
+        roundedNextHora,
+        shiftedItems
+    };
+}
+
+async function applyAgendaInProgressShiftInTx(queryTx, {
+    userId,
+    settings,
+    startedItem,
+    startMinutesOfDay,
+    durationMin = null,
+    fechaStr
+} = {}) {
+    if (!startedItem || !Number.isFinite(Number(startMinutesOfDay)) || !isValidIsoCalendarDate(fechaStr)) {
+        return {
+            shiftedCount: 0,
+            shiftedItems: [],
+            roundedNextHora: null,
+            affectedScopes: []
+        };
+    }
+
+    const uid = Number(userId) || 1;
+    const sameDayAgenda = await queryAgendaWindowRows(queryTx, fechaStr, fechaStr);
+    const wkDbRows = await queryWorkoutRangeRows(queryTx, uid, fechaStr, fechaStr);
+    const sameDayWorkouts = buildEffectiveWorkoutsForRange({
+        dbRows: wkDbRows,
+        settings,
+        beginDate: fechaStr,
+        endDate: fechaStr,
+        userId: uid
+    });
+    const mbDbRows = await queryMealBreakRangeRows(queryTx, uid, fechaStr, fechaStr);
+    const sameDayMealsBreaks = buildEffectiveMealsBreaksForRange({
+        dbRows: mbDbRows,
+        settings,
+        beginDate: fechaStr,
+        endDate: fechaStr,
+        userId: uid,
+        includeUnconfiguredMandatoryMeals: true
+    });
+
+    const plan = computeAgendaInProgressShiftPlan({
+        startedItem: { ...startedItem, fecha: fechaStr },
+        startMinutesOfDay,
+        durationMin,
+        sameDayAgenda,
+        sameDayWorkouts,
+        sameDayMealsBreaks
+    });
+
+    const affectedScopes = new Set();
+    const responseShifts = [];
+
+    for (const shift of plan.shiftedItems) {
+        if (shift.domain === 'agenda') {
+            const raw = shift.rawRow || {};
+            const nextBloque = computePostponedAgendaBlock(shift.newHora, raw.categoria || 'personal');
+            await queryTx(
+                'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?',
+                [shift.newFecha, nextBloque, shift.newHora, Number(shift.id)]
+            );
+            await clearAgendaReminders(queryTx, Number(shift.id), { userId: uid });
+            affectedScopes.add('agenda');
+            responseShifts.push({
+                domain: 'agenda',
+                id: Number(shift.id),
+                titulo: shift.titulo,
+                fecha: shift.newFecha,
+                oldHora: shift.oldHora,
+                newHora: shift.newHora,
+                duracion_min: shift.duracion_min,
+                newEndHora: shift.newEndHora
+            });
+        } else if (shift.domain === 'workout') {
+            const raw = shift.rawRow || {};
+            const nextPayload = {
+                usuario_id: uid,
+                fecha: shift.newFecha,
+                titulo: String(raw.titulo || shift.titulo || 'Entrenamiento').slice(0, 120),
+                hora_programada: `${shift.newHora}:00`,
+                duracion_programada_min: shift.duracion_min || 60,
+                estado: 'programado',
+                hora_inicio_real: null,
+                hora_fin_real: null,
+                en_progreso_desde: null,
+                pausado_desde: null,
+                segundos_pausados: 0,
+                duracion_real_min: null,
+                notas: raw.notas ?? null
+            };
+            let savedId = Number.isInteger(Number(shift.id)) && Number(shift.id) > 0 ? Number(shift.id) : null;
+            if (savedId) {
+                await updateWorkoutRowById(queryTx, savedId, uid, nextPayload);
+            } else {
+                savedId = await insertWorkoutRow(queryTx, nextPayload);
+            }
+            await clearWorkoutReminders(queryTx, savedId, {
+                userId: uid,
+                fecha: shift.fecha,
+                previousFecha: shift.newFecha,
+                extraTemplateId: shift.templateId
+            });
+            await clearWorkoutEndingReminders(queryTx, uid, savedId, shift.fecha, shift.templateId, [shift.newFecha]);
+            affectedScopes.add('workout');
+            responseShifts.push({
+                domain: 'workout',
+                id: savedId,
+                titulo: shift.titulo,
+                fecha: shift.newFecha,
+                oldHora: shift.oldHora,
+                newHora: shift.newHora,
+                duracion_min: shift.duracion_min,
+                newEndHora: shift.newEndHora
+            });
+        } else if (shift.domain === 'meals') {
+            const raw = shift.rawRow || {};
+            const nextPayload = {
+                usuario_id: uid,
+                fecha: shift.newFecha,
+                tipo: shift.tipo || raw.tipo || 'break',
+                slot_clave: shift.slot_clave || raw.slot_clave || null,
+                titulo: String(raw.titulo || shift.titulo || 'Comida / Break').slice(0, 120),
+                hora_programada: `${shift.newHora}:00`,
+                duracion_min: shift.duracion_min || 30,
+                estado: 'programado',
+                hora_inicio_real: null,
+                hora_fin_real: null,
+                notas: raw.notas ?? null
+            };
+            let savedId = Number.isInteger(Number(shift.id)) && Number(shift.id) > 0 ? Number(shift.id) : null;
+            if (savedId) {
+                await updateMealBreakRowById(queryTx, savedId, uid, nextPayload);
+            } else {
+                savedId = await insertMealBreakRow(queryTx, nextPayload);
+            }
+            await clearMealBreakReminders(queryTx, savedId, {
+                userId: uid,
+                fecha: shift.fecha,
+                previousFecha: shift.newFecha,
+                extraSlotKey: nextPayload.slot_clave
+            });
+            affectedScopes.add('meals');
+            responseShifts.push({
+                domain: 'meals',
+                id: savedId,
+                titulo: shift.titulo,
+                fecha: shift.newFecha,
+                oldHora: shift.oldHora,
+                newHora: shift.newHora,
+                duracion_min: shift.duracion_min,
+                newEndHora: shift.newEndHora
+            });
+        }
+    }
+
+    return {
+        shiftedCount: responseShifts.length,
+        shiftedItems: responseShifts,
+        roundedNextHora: plan.roundedNextHora,
+        affectedScopes: Array.from(affectedScopes)
+    };
+}
+
 function normalizeAgendaItemFields(body = {}) {
     const tipo = body.tipo === undefined || body.tipo === null || body.tipo === ''
         ? 'evento'
@@ -6764,6 +7124,18 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         const completada = estado === 'done' ? 1 : 0;
         const nowActionDate = resolveActionNowDate(req.body, settingsForLang?.timezone);
         const enProgresoDesde = estado === 'in_progress' ? formatMySqlDateTime(nowActionDate) : null;
+        const useNowOnStart = estado === 'in_progress' && (
+            req.body.useNowOnStart === true ||
+            req.body.useNowOnStart === 'true' ||
+            req.body.simulatedNow !== undefined ||
+            req.body.nowIso !== undefined
+        );
+        const localNowIns = useNowOnStart
+            ? getLocalNowParts(settingsForLang?.timezone, nowActionDate)
+            : null;
+        const occ0Fecha = localNowIns ? localNowIns.dateStr : null;
+        const occ0Hora = localNowIns ? localNowIns.hhmm : horaNormalizada;
+        const occ0Bloque = localNowIns ? computePostponedAgendaBlock(occ0Hora, categoria) : bloque;
 
         const repeatMode = String(req.body.repeatMode || req.body.modo_repeticion || '').trim().toLowerCase();
         const repetirCadaDias = Math.max(0, Math.min(90, Number.parseInt(req.body.repetir_cada_dias, 10) || 0));
@@ -6815,6 +7187,9 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         }
 
         const serieId = targetDates.length >= 2 ? crypto.randomUUID() : null;
+        if (occ0Fecha) {
+            targetDates[0] = occ0Fecha;
+        }
         const sortedDates = [...targetDates].sort();
         const minTargetDate = sortedDates[0] || fecha;
         const maxTargetDate = sortedDates[sortedDates.length - 1] || fecha;
@@ -6833,10 +7208,24 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
 
             for (let occ = 0; occ < targetDates.length; occ += 1) {
                 const occFecha = targetDates[occ];
+                const occHora = occ === 0 ? occ0Hora : horaNormalizada;
                 const occEstado = occ === 0 ? estado : 'todo';
+                if (occ === 0 && occEstado === 'in_progress') {
+                    simulatedRows.push({
+                        id: `pending-${occ}`,
+                        fecha: occFecha,
+                        hora: occHora,
+                        duracion_min: duracionMin,
+                        actividad,
+                        categoria,
+                        estado: occEstado,
+                        completada: 0
+                    });
+                    continue;
+                }
                 const check = findAgendaTimeConflict({
                     fecha: occFecha,
-                    hora: horaNormalizada,
+                    hora: occHora,
                     duracion_min: duracionMin,
                     estado: occEstado
                 }, simulatedRows);
@@ -6846,7 +7235,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 if (!isAgendaNonBlockingStatus(occEstado)) {
                     const workoutCheck = findWorkoutAndAgendaConflicts({
                         fecha: occFecha,
-                        startMin: hhmmToMinutes(horaNormalizada),
+                        startMin: hhmmToMinutes(occHora),
                         durationMin: duracionMin,
                         agendaItems: [],
                         workoutItems: effectiveWorkouts,
@@ -6862,7 +7251,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 simulatedRows.push({
                     id: `pending-${occ}`,
                     fecha: occFecha,
-                    hora: horaNormalizada,
+                    hora: occHora,
                     duracion_min: duracionMin,
                     actividad,
                     categoria,
@@ -6880,13 +7269,15 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
             const createdIds = [];
             for (let occ = 0; occ < targetDates.length; occ += 1) {
                 const occFecha = targetDates[occ];
+                const occHora = occ === 0 ? occ0Hora : horaNormalizada;
+                const occBloque = occ === 0 ? occ0Bloque : bloque;
                 const occEstado = occ === 0 ? estado : 'todo';
                 const occCompletada = occ === 0 ? completada : 0;
                 const occEnProgreso = occ === 0 ? enProgresoDesde : null;
                 const result = await queryTx(sql, [
                     occFecha,
-                    bloque,
-                    horaNormalizada,
+                    occBloque,
+                    occHora,
                     actividad,
                     tipo,
                     categoria,
@@ -6904,7 +7295,24 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                     if (firstInsertId === null || occFecha === fecha) firstInsertId = result.insertId;
                 }
             }
-            return { conflictItem: null, firstInsertId, createdIds };
+            let startShiftResult = { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
+            if (estado === 'in_progress' && firstInsertId) {
+                const startedFecha = targetDates[0] || fecha;
+                startShiftResult = await applyAgendaInProgressShiftInTx(queryTx, {
+                    userId: req.user.id,
+                    settings: settingsForLang,
+                    startedItem: {
+                        id: firstInsertId,
+                        fecha: startedFecha,
+                        hora: occ0Hora,
+                        duracion_min: duracionMin
+                    },
+                    startMinutesOfDay: hhmmToMinutes(occ0Hora),
+                    durationMin: duracionMin,
+                    fechaStr: startedFecha
+                });
+            }
+            return { conflictItem: null, firstInsertId, createdIds, startShiftResult };
         });
 
         if (insertOutcome.activeSessionConflict) {
@@ -6915,12 +7323,19 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         }
 
         const { firstInsertId, createdIds } = insertOutcome;
-        const mHoraResp = /^([01]\d|2[0-3]):([0-5]\d)/.exec(horaNormalizada);
+        const startShiftRes = insertOutcome.startShiftResult || { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
+        const finalItemFecha = targetDates[0] || fecha;
+        const finalItemHora = occ0Hora;
+        const finalItemBloque = occ0Bloque;
+        const mHoraResp = /^([01]\d|2[0-3]):([0-5]\d)/.exec(finalItemHora);
         const endHoraResp = duracionMin && mHoraResp
             ? formatClockMinutesModServer(Number(mHoraResp[1]) * 60 + Number(mHoraResp[2]) + duracionMin)
             : null;
 
         bumpSyncRevision('agenda');
+        for (const s of (startShiftRes.affectedScopes || [])) {
+            if (s !== 'agenda') bumpSyncRevision(s);
+        }
         res.status(201).json({
             ok: true,
             message: targetDates.length > 1
@@ -6932,11 +7347,17 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
             repeatedCount: targetDates.length,
             createdDates: targetDates,
             createdIds,
+            shiftedCount: startShiftRes.shiftedCount,
+            shiftedItems: startShiftRes.shiftedItems,
+            roundedNextHora: startShiftRes.roundedNextHora,
+            fecha: finalItemFecha,
+            hora: finalItemHora,
+            bloque: finalItemBloque,
             item: {
                 id: firstInsertId,
-                fecha: targetDates[0] || fecha,
-                bloque,
-                hora: horaNormalizada,
+                fecha: finalItemFecha,
+                bloque: finalItemBloque,
+                hora: finalItemHora,
                 endHora: endHoraResp,
                 actividad,
                 titulo,
@@ -7070,6 +7491,15 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const prevEstado = String(existingRow.estado || (Number(existingRow.completada) === 1 ? 'done' : 'todo')).toLowerCase();
         const nowActionDate = resolveActionNowDate(req.body, cachedSettings?.timezone);
         const existingInProgressSince = serializeAgendaDateTime(existingRow.en_progreso_desde);
+        const isTransitioningToInProgress = estado === 'in_progress' && prevEstado !== 'in_progress';
+        const localNowUpd = isTransitioningToInProgress
+            ? getLocalNowParts(cachedSettings?.timezone, nowActionDate)
+            : null;
+        const effectiveFecha = localNowUpd ? localNowUpd.dateStr : fecha;
+        const effectiveHora = localNowUpd ? localNowUpd.hhmm : horaNormalizada;
+        const effectiveBloque = localNowUpd
+            ? computePostponedAgendaBlock(effectiveHora, categoria)
+            : bloque;
         const nextEnProgresoDesde = estado === 'in_progress'
             ? (prevEstado === 'in_progress' && existingInProgressSince
                 ? existingInProgressSince
@@ -7078,14 +7508,14 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const finishClock = estado === 'done'
             ? resolveFinishClockForOverrun({
                 body: req.body,
-                itemFecha: fecha,
+                itemFecha: effectiveFecha,
                 settings: cachedSettings,
                 prevEstado,
                 nowDate: nowActionDate
             })
             : { shouldApply: false };
 
-        const mHoraUpd = /^([01]\d|2[0-3]):([0-5]\d)/.exec(horaNormalizada);
+        const mHoraUpd = /^([01]\d|2[0-3]):([0-5]\d)/.exec(effectiveHora);
         const endHoraUpd = duracionMin && mHoraUpd
             ? formatClockMinutesModServer(Number(mHoraUpd[1]) * 60 + Number(mHoraUpd[2]) + duracionMin)
             : null;
@@ -7102,33 +7532,35 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                         return { activeSessionConflict: activeSession };
                     }
                 }
-                const windowRows = await queryAgendaWindowRows(queryTx, fecha, fecha);
-                const conflictRes = findAgendaTimeConflict({
-                    id,
-                    fecha,
-                    hora: horaNormalizada,
-                    duracion_min: duracionMin,
-                    estado
-                }, windowRows);
-                if (conflictRes.conflict) {
-                    return { conflictItem: conflictRes.conflictingItem };
-                }
-                if (!isAgendaNonBlockingStatus(estado)) {
-                    const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
-                    const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, fecha, fecha, cachedSettings);
-                    const workoutCheck = findWorkoutAndAgendaConflicts({
-                        fecha,
-                        startMin: hhmmToMinutes(horaNormalizada),
-                        durationMin: duracionMin,
-                        agendaItems: [],
-                        workoutItems: effectiveWorkouts,
-                        mealBreakItems: effectiveMealBreaks
-                    });
-                    if (workoutCheck.workoutConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                if (!isTransitioningToInProgress) {
+                    const windowRows = await queryAgendaWindowRows(queryTx, effectiveFecha, effectiveFecha);
+                    const conflictRes = findAgendaTimeConflict({
+                        id,
+                        fecha: effectiveFecha,
+                        hora: effectiveHora,
+                        duracion_min: duracionMin,
+                        estado
+                    }, windowRows);
+                    if (conflictRes.conflict) {
+                        return { conflictItem: conflictRes.conflictingItem };
                     }
-                    if (workoutCheck.mealBreakConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
+                    if (!isAgendaNonBlockingStatus(estado)) {
+                        const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, effectiveFecha, effectiveFecha, cachedSettings);
+                        const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, effectiveFecha, effectiveFecha, cachedSettings);
+                        const workoutCheck = findWorkoutAndAgendaConflicts({
+                            fecha: effectiveFecha,
+                            startMin: hhmmToMinutes(effectiveHora),
+                            durationMin: duracionMin,
+                            agendaItems: [],
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks
+                        });
+                        if (workoutCheck.workoutConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        }
+                        if (workoutCheck.mealBreakConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.mealBreakConflicts[0] };
+                        }
                     }
                 }
 
@@ -7138,9 +7570,9 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     WHERE id = ?
                 `;
                 const result = await queryTx(sql, [
-                    fecha,
-                    bloque,
-                    horaNormalizada,
+                    effectiveFecha,
+                    effectiveBloque,
+                    effectiveHora,
                     actividad,
                     tipo,
                     categoria,
@@ -7158,18 +7590,32 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 }
                 if (estado === 'done' || estado === 'skipped') {
                     await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-                } else if (
-                    estado === 'in_progress' && prevEstado !== 'in_progress'
-                ) {
-                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                } else if (isTransitioningToInProgress) {
+                    await clearAgendaReminders(queryTx, id, { userId: req.user.id });
                 } else if (
                     prevEstado !== estado ||
-                    sourceFecha !== fecha ||
-                    existingHora !== horaNormalizada ||
+                    sourceFecha !== effectiveFecha ||
+                    existingHora !== effectiveHora ||
                     Number(existingRow.recordatorio_min ?? -999) !== Number(recordatorioMin ?? -999) ||
                     Number(existingRow.duracion_min ?? -1) !== Number(duracionMin ?? -1)
                 ) {
-                    await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                    await clearAgendaReminders(queryTx, id, { userId: req.user.id });
+                }
+                let startShiftResult = { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
+                if (isTransitioningToInProgress) {
+                    startShiftResult = await applyAgendaInProgressShiftInTx(queryTx, {
+                        userId: req.user.id,
+                        settings: cachedSettings,
+                        startedItem: {
+                            id,
+                            fecha: effectiveFecha,
+                            hora: effectiveHora,
+                            duracion_min: duracionMin
+                        },
+                        startMinutesOfDay: localNowUpd.minutesOfDay,
+                        durationMin: duracionMin,
+                        fechaStr: effectiveFecha
+                    });
                 }
                 let overrunResult = { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
                 if (estado === 'done' && finishClock.shouldApply) {
@@ -7179,16 +7625,16 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                         finishedDomain: 'agenda',
                         finishedItem: {
                             id,
-                            fecha,
-                            hora: horaNormalizada,
+                            fecha: effectiveFecha,
+                            hora: effectiveHora,
                             duracion_min: duracionMin,
                             en_progreso_desde: existingInProgressSince
                         },
                         finishMinutesOfDay: finishClock.finishMinutesOfDay,
-                        fechaStr: fecha
+                        fechaStr: effectiveFecha
                     });
                 }
-                return { ok: true, overrunResult };
+                return { ok: true, overrunResult, startShiftResult };
             });
 
             if (singleOutcome.activeSessionConflict) {
@@ -7202,8 +7648,9 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             }
 
             const overrunRes = singleOutcome.overrunResult || { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+            const startShiftRes = singleOutcome.startShiftResult || { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
             bumpSyncRevision('agenda');
-            for (const s of (overrunRes.affectedScopes || [])) {
+            for (const s of new Set([...(overrunRes.affectedScopes || []), ...(startShiftRes.affectedScopes || [])])) {
                 if (s !== 'agenda') bumpSyncRevision(s);
             }
             return res.json({
@@ -7211,6 +7658,13 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 scope,
                 updatedCount: 1,
                 updatedIds: [id],
+                fecha: effectiveFecha,
+                hora: effectiveHora,
+                bloque: effectiveBloque,
+                en_progreso_desde: nextEnProgresoDesde,
+                shiftedCount: startShiftRes.shiftedCount,
+                shiftedItems: startShiftRes.shiftedItems,
+                roundedNextHora: startShiftRes.roundedNextHora,
                 overrunShiftedCount: overrunRes.shiftedCount,
                 overrunShiftedItems: overrunRes.shiftedItems,
                 roundedFinishHora: overrunRes.roundedFinishHora,
@@ -7218,9 +7672,9 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 message: 'Activity updated successfully.',
                 item: {
                     id,
-                    fecha,
-                    bloque,
-                    hora: horaNormalizada,
+                    fecha: effectiveFecha,
+                    bloque: effectiveBloque,
+                    hora: effectiveHora,
                     endHora: endHoraUpd,
                     actividad,
                     titulo,
@@ -7545,10 +7999,19 @@ const handleAgendaToggleOrEstado = async (req, res) => {
             ? prevRow.fecha.toISOString().slice(0, 10)
             : String(prevRow.fecha || '').trim().slice(0, 10);
         const itemHora = String(prevRow.hora || '').trim().slice(0, 5);
+        const isTransitioningToInProgress = nextEstado === 'in_progress' && prevEstado !== 'in_progress';
+        const localNowToggle = isTransitioningToInProgress
+            ? getLocalNowParts(cachedSettings?.timezone, nowActionDate)
+            : null;
+        const effectiveFecha = localNowToggle ? localNowToggle.dateStr : itemFecha;
+        const effectiveHora = localNowToggle ? localNowToggle.hhmm : itemHora;
+        const effectiveBloque = localNowToggle
+            ? computePostponedAgendaBlock(effectiveHora, prevRow.categoria || 'personal')
+            : prevRow.bloque;
         const finishClock = nextEstado === 'done'
             ? resolveFinishClockForOverrun({
                 body,
-                itemFecha,
+                itemFecha: effectiveFecha,
                 settings: cachedSettings,
                 prevEstado,
                 nowDate: nowActionDate
@@ -7567,12 +8030,12 @@ const handleAgendaToggleOrEstado = async (req, res) => {
                 }
             }
 
-            if (isReactivating && /^\d{4}-\d{2}-\d{2}$/.test(itemFecha) && HHMM_REGEX.test(itemHora)) {
-                const windowRows = await queryAgendaWindowRows(queryTx, itemFecha, itemFecha);
+            if (isReactivating && !isTransitioningToInProgress && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFecha) && HHMM_REGEX.test(effectiveHora)) {
+                const windowRows = await queryAgendaWindowRows(queryTx, effectiveFecha, effectiveFecha);
                 const conflictCheck = findAgendaTimeConflict({
                     id,
-                    fecha: itemFecha,
-                    hora: itemHora,
+                    fecha: effectiveFecha,
+                    hora: effectiveHora,
                     duracion_min: prevRow.duracion_min,
                     estado: nextEstado,
                     completada: nextCompletada
@@ -7581,11 +8044,11 @@ const handleAgendaToggleOrEstado = async (req, res) => {
                     return { conflictItem: conflictCheck.conflictingItem };
                 }
 
-                const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
-                const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, itemFecha, itemFecha, cachedSettings);
+                const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, effectiveFecha, effectiveFecha, cachedSettings);
+                const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, effectiveFecha, effectiveFecha, cachedSettings);
                 const crossCheck = findWorkoutAndAgendaConflicts({
-                    fecha: itemFecha,
-                    startMin: hhmmToMinutes(itemHora),
+                    fecha: effectiveFecha,
+                    startMin: hhmmToMinutes(effectiveHora),
                     durationMin: prevRow.duracion_min,
                     agendaItems: [],
                     workoutItems: effectiveWorkouts,
@@ -7599,15 +8062,40 @@ const handleAgendaToggleOrEstado = async (req, res) => {
                 }
             }
 
-            await queryTx(
-                'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
-                [nextEstado, nextCompletada, nextEnProgresoDesde, id]
-            );
+            if (isTransitioningToInProgress) {
+                await queryTx(
+                    'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                    [effectiveFecha, effectiveBloque, effectiveHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                );
+                await clearAgendaReminders(queryTx, id, { userId: req.user.id });
+            } else {
+                await queryTx(
+                    'UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                    [nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                );
 
-            if (nextEstado === 'done' || nextEstado === 'skipped') {
-                await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
-            } else if (isReactivating || (nextEstado === 'in_progress' && (prevEstado !== 'in_progress' || !prevSince)) || (nextEstado === 'todo' && prevEstado !== 'todo')) {
-                await queryTx("DELETE FROM RecordatoriosEstado WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                if (nextEstado === 'done' || nextEstado === 'skipped') {
+                    await queryTx("UPDATE RecordatoriosEstado SET estado = 'dismissed' WHERE ref_id = ? AND tipo = 'agenda'", [id]);
+                } else if (isReactivating || (nextEstado === 'in_progress' && (prevEstado !== 'in_progress' || !prevSince)) || (nextEstado === 'todo' && prevEstado !== 'todo')) {
+                    await clearAgendaReminders(queryTx, id, { userId: req.user.id });
+                }
+            }
+
+            let startShiftResult = { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
+            if (isTransitioningToInProgress) {
+                startShiftResult = await applyAgendaInProgressShiftInTx(queryTx, {
+                    userId: req.user.id,
+                    settings: cachedSettings,
+                    startedItem: {
+                        id,
+                        fecha: effectiveFecha,
+                        hora: effectiveHora,
+                        duracion_min: prevRow.duracion_min
+                    },
+                    startMinutesOfDay: localNowToggle.minutesOfDay,
+                    durationMin: prevRow.duracion_min,
+                    fechaStr: effectiveFecha
+                });
             }
 
             let overrunResult = { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
@@ -7618,17 +8106,17 @@ const handleAgendaToggleOrEstado = async (req, res) => {
                     finishedDomain: 'agenda',
                     finishedItem: {
                         id,
-                        fecha: itemFecha,
-                        hora: itemHora,
+                        fecha: effectiveFecha,
+                        hora: effectiveHora,
                         duracion_min: prevRow.duracion_min,
                         en_progreso_desde: prevSince
                     },
                     finishMinutesOfDay: finishClock.finishMinutesOfDay,
-                    fechaStr: itemFecha
+                    fechaStr: effectiveFecha
                 });
             }
 
-            return { conflictItem: null, overrunResult };
+            return { conflictItem: null, overrunResult, startShiftResult };
         });
 
         if (toggleOutcome.activeSessionConflict) {
@@ -7639,16 +8127,30 @@ const handleAgendaToggleOrEstado = async (req, res) => {
         }
 
         const overrunRes = toggleOutcome.overrunResult || { shiftedCount: 0, shiftedItems: [], roundedFinishHora: null, affectedScopes: [] };
+        const startShiftRes = toggleOutcome.startShiftResult || { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
         bumpSyncRevision('agenda');
-        for (const s of (overrunRes.affectedScopes || [])) {
+        for (const s of new Set([...(overrunRes.affectedScopes || []), ...(startShiftRes.affectedScopes || [])])) {
             if (s !== 'agenda') bumpSyncRevision(s);
         }
+        const parsedToggleDur = parseAgendaDurationMin(prevRow.duracion_min);
+        const toggleDurVal = parsedToggleDur.valid ? parsedToggleDur.value : null;
+        const toggleEndHora = (toggleDurVal && HHMM_REGEX.test(effectiveHora))
+            ? formatClockMinutesModServer(hhmmToMinutes(effectiveHora) + toggleDurVal)
+            : null;
         return res.json({
             message: 'Status updated.',
             id,
             completada: nextCompletada,
             estado: nextEstado,
+            fecha: effectiveFecha,
+            hora: effectiveHora,
+            bloque: effectiveBloque,
+            duracion_min: toggleDurVal,
+            endHora: toggleEndHora,
             en_progreso_desde: nextEnProgresoDesde,
+            shiftedCount: startShiftRes.shiftedCount,
+            shiftedItems: startShiftRes.shiftedItems,
+            roundedNextHora: startShiftRes.roundedNextHora,
             overrunShiftedCount: overrunRes.shiftedCount,
             overrunShiftedItems: overrunRes.shiftedItems,
             roundedFinishHora: overrunRes.roundedFinishHora,
@@ -12849,6 +13351,7 @@ function getDefaultUserSettings() {
         agendaNotifyTasks: true,
         agendaNotifyPendingTasks: true,
         agendaLeadMinutes: 10,
+        agendaEndingLeadMinutes: 5,
         agendaRepeatIntervalMinutes: 5,
         preReminderEnabled: true,
         preReminderDurationMinutes: 15,
@@ -12948,6 +13451,7 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
         agendaRepeatIntervalMinutes: Number.isInteger(Number(rest.agendaRepeatIntervalMinutes))
             ? Math.max(0, Math.min(60, Number(rest.agendaRepeatIntervalMinutes)))
             : 5,
+        agendaEndingLeadMinutes: normalizeAgendaEndingLeadMinutes(rest.agendaEndingLeadMinutes, 5),
         preReminderEnabled: rest.preReminderEnabled !== false,
         preReminderDurationMinutes: Number.isInteger(Number(rest.preReminderDurationMinutes))
             ? Math.max(1, Math.min(240, Number(rest.preReminderDurationMinutes)))
@@ -13042,6 +13546,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     next.mealRemindersEnabled = Boolean(base.mealRemindersEnabled);
     next.mealRemindersPaused = Boolean(base.mealRemindersPaused);
     next.mealBreakEndingLeadMinutes = normalizeMealBreakEndingLeadMinutes(base.mealBreakEndingLeadMinutes, 5);
+    next.agendaEndingLeadMinutes = normalizeAgendaEndingLeadMinutes(base.agendaEndingLeadMinutes, 5);
     next.mandatoryMealsConfigured = Boolean(base.mandatoryMealsConfigured);
 
     if (input.uiLanguage !== undefined) {
@@ -13237,6 +13742,20 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
             return { error: 'In-progress reminder interval must be an integer between 5 and 240 minutes.' };
         }
         next.inProgressReminderIntervalMinutes = inProgMins;
+    }
+
+    if (input.agendaEndingLeadMinutes !== undefined) {
+        const rawAgLead = input.agendaEndingLeadMinutes;
+        const parsedAgLead = (typeof rawAgLead === 'boolean' || rawAgLead === null || String(rawAgLead).trim() === '')
+            ? NaN
+            : Number(rawAgLead);
+        if (!Number.isInteger(parsedAgLead) || parsedAgLead < 0 || parsedAgLead > 60) {
+            if (!options?.fromStoredConfig) {
+                return { error: tServer(next.uiLanguage, 'agenda.error_invalid_ending_lead') };
+            }
+        } else {
+            next.agendaEndingLeadMinutes = parsedAgLead;
+        }
     }
 
     if (input.commuteExtraBufferMinutes !== undefined) {
@@ -14229,9 +14748,7 @@ function computeCandidateReminders({
         }
         actions.push({
             id: 'dismiss',
-            label: String(item.key || '').startsWith('task-inprog:')
-                ? tServer(uiLang, 'action.ok_dismiss')
-                : tServer(uiLang, 'action.dismiss')
+            label: tServer(uiLang, 'action.dismiss')
         });
         return {
             ...item,
@@ -14495,8 +15012,7 @@ function computeCandidateReminders({
             }));
         });
 
-        // 3a. End-of-duration automatic notification («¿Ya terminaste?» / «Time's up») for todo & in_progress items
-        const durationEndActiveIds = new Set();
+        // 3a. Pre-ending («X min left») & End-of-duration («¿Ya terminaste?» / «Time's up») for todo & in_progress items with duracion_min > 0
         const durationCandidatesById = new Map();
         [...agendaItemsToday, ...(Array.isArray(inProgressItems) ? inProgressItems : [])].forEach(it => {
             if (!it || !it.id) return;
@@ -14504,6 +15020,9 @@ function computeCandidateReminders({
                 durationCandidatesById.set(Number(it.id), it);
             }
         });
+        const agendaEndingLeadMin = settings.agendaEndingLeadMinutes !== undefined && settings.agendaEndingLeadMinutes !== null
+            ? normalizeAgendaEndingLeadMinutes(settings.agendaEndingLeadMinutes, 5)
+            : 5;
         const END_DURATION_WINDOW_MS = 60 * 60 * 1000 + STEP_FINAL_GRACE_MS;
         for (const item of durationCandidatesById.values()) {
             const parsedDur = parseAgendaDurationMin(item.duracion_min);
@@ -14524,48 +15043,85 @@ function computeCandidateReminders({
             let eventStartMs = schedStartMs;
             if (estado === 'in_progress' && item.en_progreso_desde) {
                 const realStartMs = parseServerDateTimeMs(serializeAgendaDateTime(item.en_progreso_desde));
-                if (Number.isFinite(realStartMs) && Math.abs(realStartMs - schedStartMs) <= 18 * 3600 * 1000) {
+                if (Number.isFinite(realStartMs)) {
                     eventStartMs = realStartMs;
                 }
             }
             const endMs = eventStartMs + durMin * 60 * 1000;
+            if (!Number.isFinite(endMs)) continue;
 
-            if (evalNowMs < endMs || evalNowMs > (endMs + END_DURATION_WINDOW_MS)) {
-                continue;
-            }
-
-            durationEndActiveIds.add(Number(item.id));
-            if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
+            const endUtcMin = Math.floor(endMs / 60000);
             const startHoraDisplay = eventStartMs === schedStartMs
                 ? itemTime
                 : getLocalNowParts(evalTz, new Date(eventStartMs)).hhmm;
             const endHora = getLocalNowParts(evalTz, new Date(endMs)).hhmm;
             const splitParts = splitAgendaTitleAndDescription(item.actividad, item.titulo, item.descripcion);
             const actDisplay = String(splitParts.titulo || item.actividad || tServer(uiLang, 'agenda.default_task_name')).trim();
-            const endKey = `agenda-end:${item.id}:${itemDate}:${itemTime}:${durMin}`;
 
-            candidates.push(attachMeta({
-                key: endKey,
-                seriesKey: endKey,
-                ackKey: endKey,
-                isDurationEndAlert: true,
-                durationMin: durMin,
-                endHora,
-                type: 'agenda',
-                refId: item.id,
-                title: tServer(uiLang, 'agenda.duration_end_title', { activity: actDisplay.slice(0, 95) }),
-                message: tServer(uiLang, 'agenda.duration_end_message', {
-                    startHora: startHoraDisplay,
+            const isEndedWindow = evalNowMs >= endMs && evalNowMs <= (endMs + END_DURATION_WINDOW_MS);
+            const isEndingWindow = agendaEndingLeadMin > 0 &&
+                durMin > agendaEndingLeadMin &&
+                evalNowMs >= (endMs - agendaEndingLeadMin * 60 * 1000) &&
+                evalNowMs < endMs;
+
+            if (isEndedWindow) {
+                if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
+                const endKey = `agenda-end:${item.id}:${itemDate}:${itemTime}:${durMin}`;
+
+                candidates.push(attachMeta({
+                    key: endKey,
+                    seriesKey: endKey,
+                    ackKey: endKey,
+                    isDurationEndAlert: true,
+                    durationMin: durMin,
                     endHora,
-                    durationMin: durMin
-                }),
-                targetView: 'agenda',
-                targetDate: itemDate,
-                targetTime: itemTime,
-                targetBlock: item.bloque || '',
-                canSnooze: true,
-                canComplete: true
-            }));
+                    type: 'agenda',
+                    refId: item.id,
+                    title: tServer(uiLang, 'agenda.duration_end_title', { activity: actDisplay.slice(0, 95) }),
+                    message: tServer(uiLang, 'agenda.duration_end_message', {
+                        startHora: startHoraDisplay,
+                        endHora,
+                        durationMin: durMin
+                    }),
+                    targetView: 'agenda',
+                    targetDate: itemDate,
+                    targetTime: itemTime,
+                    targetBlock: item.bloque || '',
+                    canSnooze: true,
+                    canComplete: true
+                }));
+            } else if (isEndingWindow) {
+                if (tipo === 'tarea') notifiedTaskIds.add(Number(item.id));
+                const endingAckKey = `agenda-ending:${item.id}:${itemDate}:${endUtcMin}`;
+                const endingKey = `${endingAckKey}:m${agendaEndingLeadMin}`;
+
+                candidates.push(attachMeta({
+                    key: endingKey,
+                    seriesKey: endingAckKey,
+                    ackKey: endingAckKey,
+                    isDurationEndingAlert: true,
+                    leadMin: agendaEndingLeadMin,
+                    durationMin: durMin,
+                    endHora,
+                    type: 'agenda',
+                    refId: item.id,
+                    title: tServer(uiLang, 'agenda.duration_ending_title', {
+                        leadMin: agendaEndingLeadMin,
+                        activity: actDisplay.slice(0, 95)
+                    }),
+                    message: tServer(uiLang, 'agenda.duration_ending_message', {
+                        endHora,
+                        leadMin: agendaEndingLeadMin,
+                        activity: actDisplay
+                    }),
+                    targetView: 'agenda',
+                    targetDate: itemDate,
+                    targetTime: itemTime,
+                    targetBlock: item.bloque || '',
+                    canSnooze: true,
+                    canComplete: true
+                }));
+            }
         }
 
         if (settings.agendaNotifyTasks && settings.agendaNotifyPendingTasks !== false && Array.isArray(pendingTasksWeek)) {
@@ -14599,50 +15155,6 @@ function computeCandidateReminders({
                     canComplete: true
                 }));
             });
-        }
-
-        // 3b. In-progress (En progreso) follow-up: silent for first interval (default 60 min), follow-up at >= interval
-        if (settings.inProgressReminderEnabled !== false) {
-            const inProgIntervalMin = Math.max(5, Math.min(240, Number(settings.inProgressReminderIntervalMinutes || 60)));
-            const inProgressMap = new Map();
-            [...(Array.isArray(inProgressItems) ? inProgressItems : []), ...agendaItemsToday, ...(Array.isArray(pendingTasksWeek) ? pendingTasksWeek : [])].forEach(it => {
-                if (!it || !it.id) return;
-                const st = normalizeAgendaStatusInput(it.estado) || (Number(it.completada) === 1 ? 'done' : 'todo');
-                if (st !== 'in_progress' || Number(it.completada) === 1) return;
-                if (!inProgressMap.has(Number(it.id))) {
-                    inProgressMap.set(Number(it.id), it);
-                }
-            });
-            const nowCheckMs = Number.isFinite(localNow?.nowMs) ? localNow.nowMs : evalNowMs;
-            for (const item of inProgressMap.values()) {
-                if (durationEndActiveIds.has(Number(item.id))) continue;
-                const tipo = item.tipo === 'tarea' ? 'tarea' : 'evento';
-                if (tipo === 'evento' && !settings.agendaNotifyEvents) continue;
-                if (tipo === 'tarea' && !settings.agendaNotifyTasks) continue;
-                if (item.recordatorio_min !== null && item.recordatorio_min !== undefined && Number(item.recordatorio_min) < 0) continue;
-
-                const enProgresoDesdeMs = parseServerDateTimeMs(item.en_progreso_desde);
-                if (!Number.isFinite(enProgresoDesdeMs)) continue;
-                if ((nowCheckMs - enProgresoDesdeMs) < inProgIntervalMin * 60 * 1000) continue;
-
-                const cycleSec = Math.floor(enProgresoDesdeMs / 1000);
-                const followUpKey = `task-inprog:${item.id}:${cycleSec}`;
-                const actText = String(item.actividad || tServer(uiLang, 'agenda.default_task_name')).trim();
-                candidates.push(attachMeta({
-                    key: followUpKey,
-                    type: 'agenda',
-                    isInProgressFollowUp: true,
-                    refId: item.id,
-                    title: tServer(uiLang, 'agenda.in_progress_title', { activity: actText.slice(0, 95) }),
-                    message: tServer(uiLang, 'agenda.in_progress_message', { activity: actText }),
-                    targetView: 'agenda',
-                    targetDate: item.fecha || dateStr,
-                    targetTime: item.hora || '',
-                    targetBlock: item.bloque || '',
-                    canSnooze: true,
-                    canComplete: true
-                }));
-            }
         }
     }
     } catch (agendaErr) {
@@ -17496,10 +18008,11 @@ app.get('/api/reminders/active', apiReadLimiter.middleware, requireAdmin, handle
 app.get('/api/reminders/pending', apiReadLimiter.middleware, requireAdmin, handleGetActiveOrPendingReminders);
 
 async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins, snoozeSql, title, message, nowDate = null }) {
-    if (String(key || '').trim().startsWith('task-inprog:')) {
+    const cleanKeyStr = String(key || '').trim();
+    if (cleanKeyStr.startsWith('task-inprog:') || cleanKeyStr.startsWith('agenda-ending:')) {
         return null;
     }
-    const keyMatch = /^(?:agenda|agenda-end|task-pending):(\d+):/.exec(String(key || '').trim());
+    const keyMatch = /^(?:agenda|agenda-end|task-pending):(\d+):/.exec(cleanKeyStr);
     const resolvedAgendaId = (type === 'agenda' && refId)
         ? parseAgendaId(refId)
         : (keyMatch ? parseAgendaId(keyMatch[1]) : null);
@@ -17525,6 +18038,9 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
     }
 
     const currentRow = rows[0];
+    if (String(currentRow.estado || '').trim().toLowerCase() === 'in_progress') {
+        return null;
+    }
     const origFecha = currentRow.fecha instanceof Date
         ? currentRow.fecha.toISOString().slice(0, 10)
         : String(currentRow.fecha || '').slice(0, 10);
@@ -23497,6 +24013,8 @@ module.exports = {
     findCurrentlyActiveSession,
     roundUpMinutesToNext5,
     computeOverrunRoundedShiftPlan,
+    computeAgendaInProgressShiftPlan,
+    normalizeAgendaEndingLeadMinutes,
     zonedDateTimeToUtcMs,
     getLocalNowParts,
     evaluateWorkoutReminders,

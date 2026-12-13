@@ -2337,7 +2337,25 @@
         ['Choose a target end time.', 'Elige una hora de término.'],
         ['Could not extend block.', 'No se pudo extender el bloque.'],
         ['Extend +5 minutes', 'Extender +5 minutos'],
-        ['Extend +10 minutes', 'Extender +10 minutos']
+        ['Extend +10 minutes', 'Extender +10 minutos'],
+        ['☕ Break / Recharge (Rest / YouTube)', '☕ Break / Despeje (Descanso / YouTube)'],
+        ['💤 Scheduled Nap (Counts as Break)', '💤 Siesta programada (Cuenta como Break)'],
+        ['Chilling / Rest', 'Descanso / Chilling'],
+        ['Watch YouTube', 'Ver YouTube'],
+        ['Snack', 'Snack'],
+        ['Power Nap', 'Siesta rápida'],
+        ['Save Break', 'Guardar Break'],
+        ['Save Nap', 'Guardar Siesta'],
+        ['Break added to your day!', '¡Break agregado a tu día!'],
+        ['Scheduled nap added to your day!', '¡Siesta programada agregada a tu día!'],
+        ['Please fill in title, date, and start time.', 'Por favor completa título, fecha y hora de inicio.'],
+        ["🕒 Today's Chronological Timeline (Meals, Breaks & Naps)", '🕒 Línea de Tiempo Cronológica de Hoy (Comidas, Breaks y Siestas)'],
+        ["Loading today's meals, breaks, and naps...", 'Cargando comidas, breaks y siestas de hoy...'],
+        ['No meals, breaks, or naps loaded for today.', 'No se cargaron comidas, breaks ni siestas para hoy.'],
+        ['Alert before activity with duration ends:', 'Aviso antes de terminar actividad con duración:'],
+        ['Activity ending alert margin (0–60 min):', 'Margen de aviso al terminar actividad (0–60 min):'],
+        ['Minutes before agenda activity ends', 'Minutos antes de terminar actividad de Agenda'],
+        ['Agenda ending alert margin (agendaEndingLeadMinutes) must be an integer between 0 and 60 minutes.', 'El margen de aviso antes de terminar en Agenda (agendaEndingLeadMinutes) debe ser un entero entre 0 y 60 minutos.']
     ];
 
     var EN_FROM_KEY = new Map();
@@ -2947,6 +2965,27 @@
         }
         if ((m = trim.match(/^⏱️\s*(?:Time's up|Tiempo terminado):\s*(.+)$/i))) {
             return pick("⏱️ Time's up: ", '⏱️ Tiempo terminado: ') + m[1];
+        }
+        if ((m = trim.match(/^⏱️\s*(?:(\d+)\s*min left|Quedan\s*(\d+)\s*min):\s*(.+)$/i))) {
+            var leadM = m[1] || m[2];
+            var actM = m[3];
+            return pick('⏱️ ' + leadM + ' min left: ', '⏱️ Quedan ' + leadM + ' min: ') + actM;
+        }
+        if ((m = trim.match(/^Your activity ends at\s+(\d{2}:\d{2})\.$/i))
+            || (m = trim.match(/^Tu actividad termina a las\s+(\d{2}:\d{2})\.$/i))) {
+            return pick('Your activity ends at ' + m[1] + '.', 'Tu actividad termina a las ' + m[1] + '.');
+        }
+        if ((m = trim.match(/^Started at\s+(\d{2}:\d{2})\s*·\s*(\d+)\s*(?:item|items)\s*shifted\.$/i))
+            || (m = trim.match(/^Iniciada a las\s+(\d{2}:\d{2})\s*·\s*(\d+)\s*(?:elemento recorrido|elementos recorridos)\.$/i))) {
+            var sCount = Number(m[2]);
+            return pick(
+                'Started at ' + m[1] + ' · ' + m[2] + ' ' + (sCount === 1 ? 'item' : 'items') + ' shifted.',
+                'Iniciada a las ' + m[1] + ' · ' + m[2] + ' ' + (sCount === 1 ? 'elemento recorrido' : 'elementos recorridos') + '.'
+            );
+        }
+        if ((m = trim.match(/^Started at\s+(\d{2}:\d{2})\.$/i))
+            || (m = trim.match(/^Iniciada a las\s+(\d{2}:\d{2})\.$/i))) {
+            return pick('Started at ' + m[1] + '.', 'Iniciada a las ' + m[1] + '.');
         }
         if ((m = trim.match(/^Your\s+(\d{2}:\d{2})–(\d{2}:\d{2})\s*\((\d+)\s*min\)\s*block has ended\.\s*Did you finish this activity\?$/i))
             || (m = trim.match(/^Terminó el bloque de\s+(\d{2}:\d{2})–(\d{2}:\d{2})\s*\((\d+)\s*min\)\.\s*¿Ya terminaste esta actividad\?$/i))) {
