@@ -1319,17 +1319,10 @@
 
                             <div class="meals-carryover-box" id="mealsCarryOverTodayBox" hidden></div>
 
-                            <div class="meals-subsection">
-                                <h4 class="meals-subsection-title">🍽️ 3 Daily Mandatory Meals</h4>
-                                <div id="mealsMandatoryTodayList" class="meals-today-list">
-                                    <p class="muted-text">Loading today's mandatory meals...</p>
-                                </div>
-                            </div>
-
-                            <div class="meals-subsection">
-                                <h4 class="meals-subsection-title">☕ Breaks &amp; Scheduled Naps (Count as Break)</h4>
-                                <div id="mealsBreaksTodayList" class="meals-today-list">
-                                    <p class="muted-text">Loading today's breaks and naps...</p>
+                            <div class="meals-subsection" id="mealsUnifiedTodaySection">
+                                <h4 class="meals-subsection-title">🕒 Today's Chronological Timeline (Meals, Breaks &amp; Naps)</h4>
+                                <div id="mealsUnifiedTodayList" class="meals-today-list">
+                                    <p class="muted-text">Loading today's meals, breaks, and naps...</p>
                                 </div>
                             </div>
 
@@ -3421,6 +3414,22 @@
                                         </select>
                                     </label>
                                 </div>
+                                <div class="form-row-2 meals-settings-lead-row" id="settingsAgendaEndingLeadRow">
+                                    <div class="form-group">
+                                        <label for="setAgendaEndingLeadPreset">Alert before activity with duration ends:</label>
+                                        <select id="setAgendaEndingLeadPreset">
+                                            <option value="5" selected>5 min before ending</option>
+                                            <option value="10">10 min before ending</option>
+                                            <option value="15">15 min before ending</option>
+                                            <option value="0">Disabled (0 min)</option>
+                                            <option value="custom">Custom (1–60 min)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="setAgendaEndingLeadMin">Activity ending alert margin (0–60 min):</label>
+                                        <input type="number" id="setAgendaEndingLeadMin" min="0" max="60" step="1" value="5" aria-label="Minutes before agenda activity ends">
+                                    </div>
+                                </div>
                             </div>
 
                             <div class="reminder-rule-block" id="settingsJournalRulesBlock">
@@ -3760,16 +3769,20 @@
                     <input type="text" id="agendaActividad" lang="en" spellcheck="true" maxlength="120"
                         placeholder="e.g. SCG1009 Project Management, Finish Lab Report..." required>
                     <div class="agenda-suggestions" id="agendaSuggestions">
-                        <button type="button" class="suggestion-chip" data-text="University Class">University Class</button>
-                        <button type="button" class="suggestion-chip" data-text="Complete Assignment">Complete Assignment</button>
-                        <button type="button" class="suggestion-chip" data-text="Study for Exam">Study for Exam</button>
-                        <button type="button" class="suggestion-chip" data-text="Residencias">Residencias</button>
-                        <button type="button" class="suggestion-chip" data-text="Work Shift">Work Shift</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="agenda" data-text="University Class">University Class</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="agenda" data-text="Complete Assignment">Complete Assignment</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="agenda" data-text="Study for Exam">Study for Exam</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="agenda" data-text="Residencias">Residencias</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="agenda" data-text="Work Shift">Work Shift</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Chilling / Rest" hidden>Chilling / Rest</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Watch YouTube" hidden>Watch YouTube</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Snack" hidden>Snack</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Power Nap" hidden>Power Nap</button>
                     </div>
                 </div>
 
                 <div class="form-group">
-                    <label for="agendaDescripcion">Description / Classroom / Details (optional):</label>
+                    <label for="agendaDescripcion" id="agendaDescripcionLabel">Description / Classroom / Details (optional):</label>
                     <textarea id="agendaDescripcion" class="english-textarea" lang="en" spellcheck="true" rows="3" maxlength="180"
                         placeholder="e.g. Room R11 (Campus Blvd / Glorieta) · Bring sprint backlog and architecture diagram..."></textarea>
                 </div>
@@ -3788,9 +3801,11 @@
                         <select id="agendaTipo" required title="Elige entre evento de calendario o tarea con seguimiento">
                             <option value="evento">📌 Event (Class / Appointment / Meeting)</option>
                             <option value="tarea">☑ Task (To Do / In Progress / Done)</option>
+                            <option value="break">☕ Break / Recharge (Rest / YouTube)</option>
+                            <option value="nap">💤 Scheduled Nap (Counts as Break)</option>
                         </select>
                     </div>
-                    <div class="form-group">
+                    <div class="form-group" id="agendaCategoriaGroup">
                         <label for="agendaCategoria">Category:</label>
                         <select id="agendaCategoria" required>
                             <option value="universidad">🎓 University</option>
@@ -3816,9 +3831,18 @@
                         <input type="date" id="agendaFecha" required>
                     </div>
                     <div class="form-group">
-                        <label for="agendaHora">Time:</label>
-                        <input type="time" id="agendaHora" required>
+                        <label for="agendaHora" id="agendaHoraLabel">Time:</label>
+                        <div class="meal-time-input-with-now">
+                            <input type="time" id="agendaHora" required>
+                            <button type="button" class="btn-meal-now" id="btnAgendaUseNow" title="Set start time to current time">🕒 Now</button>
+                        </div>
                     </div>
+                </div>
+
+                <div class="form-group" id="agendaBreakEndRow" hidden>
+                    <label for="agendaBreakEndTime">End Time:</label>
+                    <input type="time" id="agendaBreakEndTime" class="hour-picker">
+                    <div class="meal-time-range-preview is-compact" id="agendaBreakDurationPreview" data-no-i18n="true" aria-live="polite"></div>
                 </div>
 
                 <div class="form-row-2 agenda-form-row" id="agendaDurationRow">

@@ -14993,3 +14993,47 @@ body.agenda-dragging-active {
         min-width: 132px;
     }
 }
+
+/* --- Agenda Modal Break/Nap Mode & Unified Meals Timeline --- */
+#agendaModal .meal-time-input-with-now {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+}
+
+#agendaModal .meal-time-input-with-now input[type="time"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+}
+
+#agendaBreakEndRow {
+    margin-bottom: 12px;
+}
+
+#agendaBreakEndRow input[type="time"] {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+#agendaModal .form-row-2.is-single-col,
+#agendaModal .agenda-form-row.is-single-col {
+    grid-template-columns: 1fr;
+}
+
+#mealsUnifiedTodaySection {
+    margin-top: 12px;
+}
+
+@media (max-width: 640px) {
+    #agendaModal .meal-time-input-with-now {
+        flex-wrap: nowrap;
+    }
+
+    #agendaModal .btn-meal-now {
+        min-height: 38px;
+        padding: 7px 10px;
+    }
+}

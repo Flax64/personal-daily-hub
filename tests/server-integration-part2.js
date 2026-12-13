@@ -3038,13 +3038,13 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.strictEqual(reactivateAPut.status, 409);
             assert.strictEqual(JSON.parse(reactivateAPut.body).code, 'AGENDA_TIME_CONFLICT');
 
-            // Reactivar C (skipped -> in_progress) mientras D (15:00) ocupa ese horario -> HTTP 409 AGENDA_TIME_CONFLICT
+            // Reactivar C (skipped -> todo) mientras D (15:00) ocupa ese horario -> HTTP 409 AGENDA_TIME_CONFLICT
             const reactivateCToggle = await request({
                 port,
                 method: 'PATCH',
                 reqPath: `/api/toggle-agenda/${idC}`,
                 headers: { Cookie: adminCookie },
-                body: { estado: 'in_progress' }
+                body: { estado: 'todo' }
             });
             assert.strictEqual(reactivateCToggle.status, 409);
             assert.strictEqual(JSON.parse(reactivateCToggle.body).code, 'AGENDA_TIME_CONFLICT');
