@@ -996,7 +996,7 @@
 
                                     <label class="sleep-desvelo-toggle" for="sleepStillAwake" id="sleepStillAwakeRow">
                                         <input type="checkbox" id="sleepStillAwake">
-                                        <span>⏳ Going to sleep now (e.g. 10:30 PM or 2:00 AM) — log bedtime now and get a morning reminder to add your wake-up time</span>
+                                        <span>⏳ Going to sleep now (e.g. 10:30 PM or 2:00 AM) — log bedtime now, check every 5 min if you are asleep yet, and get a morning wake-up reminder</span>
                                     </label>
                                 </div>
 
@@ -3628,6 +3628,14 @@
                                     <label class="sleep-rule-field" for="setSleepMinNormalHours">
                                         <span>Min. hours for Normal Sleep:</span>
                                         <input type="number" id="setSleepMinNormalHours" min="3" max="12" step="0.5" value="7" aria-label="Minimum hours for normal sleep">
+                                    </label>
+                                    <label class="sleep-rule-field" for="setSleepCheckinIntervalMin">
+                                        <span>Check-in every (min, "Going to sleep now"):</span>
+                                        <input type="number" id="setSleepCheckinIntervalMin" min="1" max="30" step="1" value="5" aria-label="Bedtime check-in interval minutes">
+                                    </label>
+                                    <label class="sleep-rule-field" for="setSleepCheckinMaxUnanswered">
+                                        <span>Auto-stop check-ins after N unanswered (0 = until wake-up):</span>
+                                        <input type="number" id="setSleepCheckinMaxUnanswered" min="0" max="24" step="1" value="3" aria-label="Max unanswered bedtime check-ins">
                                     </label>
                                 </div>
                                 <p class="form-hint" data-i18n-html="sleep_rules_settings_hint">Going to bed at/after this cutoff or sleeping fewer than these hours marks Desvelo automatically (Naps / Siestas are never marked as Desvelo).</p>

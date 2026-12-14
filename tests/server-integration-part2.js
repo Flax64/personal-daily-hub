@@ -7,6 +7,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         getState,
         activeAdvisoryLocks,
         agendaInserts,
+        sleepInserts,
         workoutInserts,
         mealBreakInserts,
         habitConfigInserts,
@@ -5178,6 +5179,278 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.strictEqual(Boolean(saved), true);
         } finally {
             globalThis.fetch = origFetch;
+            reminderStatesMap.clear();
+            for (const [k, v] of backupReminders.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
+
+    it('check-in automático de sueño cada 5 min («Me voy durmiendo»): activación selectiva, acción No (+5 min), medianoche/desvelo y auto-detención', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        const origFetch = globalThis.fetch;
+        const ntfyCalls = [];
+        globalThis.fetch = async (url, options = {}) => {
+            if (String(url).startsWith('https://ntfy.sh')) {
+                ntfyCalls.push({ url: String(url), options });
+                return { ok: true, status: 200, text: async () => 'ok', json: async () => ({ id: 'ntfy-sleep-checkin' }) };
+            }
+            return origFetch(url, options);
+        };
+
+        const backupSleep = sleepInserts.map((r) => ({ ...r }));
+        const backupReminders = new Map(reminderStatesMap);
+        const backupSettings = userSettingsMap.has(1) ? { ...userSettingsMap.get(1) } : undefined;
+
+        try {
+            sleepInserts.length = 0;
+            reminderStatesMap.clear();
+
+            const tz = 'America/Monterrey';
+            const dSleep = '2027-08-10';
+            const dNext = '2027-08-11';
+
+            const cfgRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: tz,
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'pdh_sleep_checkin_2027',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://dailyhub.example.test',
+                    sleepReminderEnabled: true,
+                    sleepReminderTime: '08:30',
+                    sleepDesveloBedtimeTime: '01:00',
+                    sleepCheckinIntervalMinutes: 5,
+                    sleepCheckinMaxUnanswered: 3,
+                    moodRemindersEnabled: false,
+                    agendaRemindersEnabled: false,
+                    workoutRemindersEnabled: false,
+                    mealRemindersEnabled: false,
+                    habitRemindersEnabled: false,
+                    wordEodReminderEnabled: false,
+                    englishReminderEnabled: false
+                }
+            });
+            assert.strictEqual(cfgRes.status, 200);
+            const savedCfg = JSON.parse(cfgRes.body).settings;
+            assert.strictEqual(savedCfg.sleepCheckinIntervalMinutes, 5);
+            assert.strictEqual(savedCfg.sleepCheckinMaxUnanswered, 3);
+
+            // 1. Verificar que siesta, desvelo_total y sueño normal completo NO activan sleep_checkin_active
+            await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-sleep',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dSleep, horaDormir: '15:00', horaDespertar: '15:30', horas: 0.5, calidad: 'Good', tipoRegistro: 'siesta' }
+            });
+            await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-sleep',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dSleep, horas: 0, calidad: 'Bad', tipoRegistro: 'desvelo_total' }
+            });
+            await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-sleep',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dSleep, horaDormir: '22:00', horaDespertar: '06:00', horas: 8, calidad: 'Good', tipoRegistro: 'normal' }
+            });
+            assert.strictEqual(sleepInserts.every((r) => Number(r.sleep_checkin_active) === 0), true);
+
+            // 2. Registrar sueño normal pendiente («Me voy durmiendo» 23:30 sin horaDespertar) -> activa check-in +5 min
+            const pendRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-sleep',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: dSleep,
+                    horaDormir: '23:30',
+                    horaDespertar: '',
+                    horas: 0,
+                    calidad: 'Good',
+                    tipoRegistro: 'normal',
+                    now: `${dSleep}T23:30:00`
+                }
+            });
+            assert.strictEqual(pendRes.status, 200);
+            assert.match(pendRes.body, /every 5 min/i);
+            const sRow = sleepInserts.find((r) => r.fecha === dSleep && r.hora_dormir === '23:30' && !r.hora_despertar);
+            assert.ok(sRow);
+            assert.strictEqual(Number(sRow.sleep_checkin_active), 1);
+            assert.strictEqual(Number(sRow.sleep_checkin_unanswered), 0);
+            assert.ok(sRow.sleep_checkin_next_at);
+
+            // RBAC: psiquiatra recibe 403 en endpoints sleep check-in
+            for (const ep of [`/api/sleep/${sRow.id}/not-asleep`, `/api/sleep/${sRow.id}/checkin-stop`]) {
+                const rbacRes = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: ep,
+                    headers: { Cookie: medicoCookie },
+                    body: {}
+                });
+                assert.strictEqual(rbacRes.status, 403);
+            }
+
+            // 3. Evaluar scheduler a +4 min (23:34) -> NO dispara sleep-checkin; a +5 min (23:35) -> sí dispara s0 y envía botón No + Detener avisos en ntfy
+            const adminUser = { id: 1, usuario: 'admin', rol: 'admin' };
+            ntfyCalls.length = 0;
+            const at4Res = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dSleep, '23:34', tz, 0))
+            });
+            assert.strictEqual(at4Res.active.some((r) => r.sleepCheckin), false);
+            assert.strictEqual(ntfyCalls.length, 0);
+
+            const at5Res = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dSleep, '23:35', tz, 0))
+            });
+            const s0Cand = at5Res.active.find((r) => r.key === `sleep-checkin:${sRow.id}:s0`);
+            assert.ok(s0Cand, 'A +5 min (23:35) debe disparar sleep-checkin s0');
+            assert.strictEqual(s0Cand.sleepCheckin, true);
+            assert.strictEqual(ntfyCalls.length, 1);
+            const s0Push = JSON.parse(ntfyCalls[0].options.body);
+            assert.match(s0Push.sequence_id, /^[a-z0-9-]{1,64}$/);
+            assert.strictEqual(s0Push.actions[0].label, 'No (Sigo despierto)');
+            assert.strictEqual(s0Push.actions[1].label, 'Detener avisos');
+
+            // 4. Invocar botón No vía /api/reminders/action (URL firmada ntfy) a las 23:42 -> hora_dormir pasa a 23:47, unanswered vuelve a 0
+            const noBtn = s0Push.actions[0];
+            const noUrl = new URL(noBtn.url);
+            const noBodyPayload = { ...JSON.parse(noBtn.body), now: `${dSleep}T23:42:00` };
+            const noRemoteRes = await request({
+                port,
+                method: 'POST',
+                reqPath: noUrl.pathname + noUrl.search,
+                body: noBodyPayload
+            });
+            assert.strictEqual(noRemoteRes.status, 200);
+            const noRemoteData = JSON.parse(noRemoteRes.body);
+            assert.strictEqual(noRemoteData.hora_dormir, '23:47');
+            assert.strictEqual(sRow.hora_dormir, '23:47');
+            assert.strictEqual(Number(sRow.sleep_checkin_active), 1);
+            assert.strictEqual(Number(sRow.sleep_checkin_unanswered), 0);
+
+            // 5. Cruce de medianoche (23:57 -> 00:02) y cruce a umbral de desvelo (01:02 -> 01:07 con es_desvelo = 1 manteniendo check-in activo)
+            const midnightRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/sleep/${sRow.id}/not-asleep`,
+                headers: { Cookie: adminCookie },
+                body: { now: `${dSleep}T23:57:00` }
+            });
+            assert.strictEqual(midnightRes.status, 200);
+            assert.strictEqual(JSON.parse(midnightRes.body).hora_dormir, '00:02');
+            assert.strictEqual(sRow.hora_dormir, '00:02');
+
+            const desveloNoRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/sleep/${sRow.id}/not-asleep`,
+                headers: { Cookie: adminCookie },
+                body: { now: `${dNext}T01:02:00` }
+            });
+            assert.strictEqual(desveloNoRes.status, 200);
+            const desveloNoData = JSON.parse(desveloNoRes.body);
+            assert.strictEqual(desveloNoData.hora_dormir, '01:07');
+            assert.strictEqual(desveloNoData.es_desvelo, 1);
+            assert.strictEqual(desveloNoData.tipo_registro, 'desvelo_tarde');
+            assert.strictEqual(desveloNoData.sleep_checkin_active, 1);
+            assert.strictEqual(sRow.hora_dormir, '01:07');
+            assert.strictEqual(Number(sRow.es_desvelo), 1);
+            assert.strictEqual(sRow.tipo_registro, 'desvelo_tarde');
+
+            // 6. Auto-detención después de sleepCheckinMaxUnanswered = 3 sin respuesta (next_at es 01:07; stepIdx 3 ocurre a 01:22)
+            ntfyCalls.length = 0;
+            const at0122Res = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dNext, '01:22', tz, 0))
+            });
+            assert.strictEqual(at0122Res.active.some((r) => r.sleepCheckin), false);
+            assert.strictEqual(ntfyCalls.length, 0);
+            assert.strictEqual(Number(sRow.sleep_checkin_active), 0);
+            assert.strictEqual(sRow.hora_dormir, '01:07');
+
+            // 7. Nuevo sueño pendiente -> Detener manualmente (/checkin-stop) conserva hora_dormir; otro pendiente -> PATCH despertar apaga check-in
+            const pend2Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-sleep',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: '2027-08-12',
+                    horaDormir: '23:15',
+                    horaDespertar: '',
+                    horas: 0,
+                    calidad: 'Good',
+                    tipoRegistro: 'normal',
+                    now: '2027-08-12T23:15:00'
+                }
+            });
+            assert.strictEqual(pend2Res.status, 200);
+            const sRow2 = sleepInserts.find((r) => r.fecha === '2027-08-12' && r.hora_dormir === '23:15');
+            assert.strictEqual(Number(sRow2.sleep_checkin_active), 1);
+
+            const stopRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/sleep/${sRow2.id}/checkin-stop`,
+                headers: { Cookie: adminCookie },
+                body: {}
+            });
+            assert.strictEqual(stopRes.status, 200);
+            assert.strictEqual(Number(sRow2.sleep_checkin_active), 0);
+            assert.strictEqual(sRow2.hora_dormir, '23:15');
+
+            const pend3Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-sleep',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: '2027-08-13',
+                    horaDormir: '23:10',
+                    horaDespertar: '',
+                    horas: 0,
+                    calidad: 'Good',
+                    tipoRegistro: 'normal',
+                    now: '2027-08-13T23:10:00'
+                }
+            });
+            assert.strictEqual(pend3Res.status, 200);
+            const sRow3 = sleepInserts.find((r) => r.fecha === '2027-08-13' && r.hora_dormir === '23:10');
+            assert.strictEqual(Number(sRow3.sleep_checkin_active), 1);
+
+            const wakePatchRes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/update-sleep/${sRow3.id}`,
+                headers: { Cookie: adminCookie },
+                body: { horaDespertar: '07:10', horas: 8, calidad: 'Good', tipoRegistro: 'normal' }
+            });
+            assert.strictEqual(wakePatchRes.status, 200);
+            assert.strictEqual(Number(sRow3.sleep_checkin_active), 0);
+            assert.strictEqual(sRow3.sleep_checkin_next_at, null);
+        } finally {
+            globalThis.fetch = origFetch;
+            sleepInserts.length = 0;
+            sleepInserts.push(...backupSleep);
             reminderStatesMap.clear();
             for (const [k, v] of backupReminders.entries()) {
                 reminderStatesMap.set(k, v);

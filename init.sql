@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS RegistrosSleep (
     es_desvelo TINYINT(1) NOT NULL DEFAULT 0,
     tipo_registro VARCHAR(30) NOT NULL DEFAULT 'normal',
     motivo_desvelo VARCHAR(500) NULL DEFAULT NULL,
+    sleep_checkin_active TINYINT(1) NOT NULL DEFAULT 0,
+    sleep_checkin_next_at DATETIME NULL DEFAULT NULL,
+    sleep_checkin_unanswered TINYINT UNSIGNED NOT NULL DEFAULT 0,
     fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_sleep_fecha (fecha)
 );

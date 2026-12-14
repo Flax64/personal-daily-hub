@@ -508,6 +508,9 @@ function inicializarTablasSeguridad() {
             es_desvelo TINYINT(1) NOT NULL DEFAULT 0,
             tipo_registro VARCHAR(30) NOT NULL DEFAULT 'normal',
             motivo_desvelo VARCHAR(500) NULL DEFAULT NULL,
+            sleep_checkin_active TINYINT(1) NOT NULL DEFAULT 0,
+            sleep_checkin_next_at DATETIME NULL DEFAULT NULL,
+            sleep_checkin_unanswered TINYINT UNSIGNED NOT NULL DEFAULT 0,
             fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             INDEX idx_sleep_fecha (fecha)
         )`,
@@ -826,6 +829,18 @@ function inicializarTablasSeguridad() {
         {
             name: 'motivo_desvelo',
             sql: 'ALTER TABLE RegistrosSleep ADD COLUMN motivo_desvelo VARCHAR(500) NULL DEFAULT NULL AFTER tipo_registro'
+        },
+        {
+            name: 'sleep_checkin_active',
+            sql: 'ALTER TABLE RegistrosSleep ADD COLUMN sleep_checkin_active TINYINT(1) NOT NULL DEFAULT 0 AFTER motivo_desvelo'
+        },
+        {
+            name: 'sleep_checkin_next_at',
+            sql: 'ALTER TABLE RegistrosSleep ADD COLUMN sleep_checkin_next_at DATETIME NULL DEFAULT NULL AFTER sleep_checkin_active'
+        },
+        {
+            name: 'sleep_checkin_unanswered',
+            sql: 'ALTER TABLE RegistrosSleep ADD COLUMN sleep_checkin_unanswered TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER sleep_checkin_next_at'
         }
     ];
     const ejecutarMigracionSleepSecuencial = (idx = 0) => {
@@ -2220,6 +2235,170 @@ function evaluateSleepClassification({
     };
 }
 
+function normalizeSleepCheckinIntervalMinutes(val, fallback = 5) {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < 1 || n > 30) return fallback;
+    return n;
+}
+
+function normalizeSleepCheckinMaxUnanswered(val, fallback = 3) {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < 0 || n > 24) return fallback;
+    return n;
+}
+
+async function clearSleepCheckinReminders(queryFn, sleepId, { userId = null } = {}) {
+    const cleanId = parsePositiveInt(sleepId, null);
+    if (!cleanId || typeof queryFn !== 'function') return;
+    if (userId) {
+        await queryFn(
+            "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'sleep' AND (clave_unica = ? OR clave_unica LIKE ? OR ref_id = ?)",
+            [Number(userId), `sleep-checkin:${cleanId}`, `sleep-checkin:${cleanId}:%`, cleanId]
+        ).catch(() => {});
+    } else {
+        await queryFn(
+            "DELETE FROM RecordatoriosEstado WHERE tipo = 'sleep' AND (clave_unica = ? OR clave_unica LIKE ? OR ref_id = ?)",
+            [`sleep-checkin:${cleanId}`, `sleep-checkin:${cleanId}:%`, cleanId]
+        ).catch(() => {});
+    }
+}
+
+function computeSleepNotAsleepUpdate({
+    nowDate = new Date(),
+    timeZone = 'America/Monterrey',
+    intervalMin = 5,
+    row = {},
+    settings = {}
+} = {}) {
+    const cleanTz = validateTimeZoneName(timeZone || settings?.timezone, 'America/Monterrey') || 'America/Monterrey';
+    const cleanNow = (nowDate instanceof Date && !Number.isNaN(nowDate.getTime()))
+        ? nowDate
+        : (parseActionTimestampInTz(nowDate, cleanTz) || new Date());
+    const safeInterval = normalizeSleepCheckinIntervalMinutes(
+        intervalMin ?? settings?.sleepCheckinIntervalMinutes,
+        5
+    );
+    const newBedtimeDate = new Date(cleanNow.getTime() + 5 * 60_000);
+    const newHoraDormir = getLocalNowParts(cleanTz, newBedtimeDate).hhmm;
+    const nextCheckDate = new Date(cleanNow.getTime() + safeInterval * 60_000);
+    const nextCheckAtSql = formatMySqlDateTime(nextCheckDate);
+    const classified = evaluateSleepClassification({
+        tipoRegistro: row?.tipo_registro || 'normal',
+        horaDormir: newHoraDormir,
+        horas: 0,
+        isPendingWakeup: true,
+        explicitEsDesvelo: false,
+        hasExplicitDesvelo: false,
+        settings
+    });
+    return {
+        hora_dormir: newHoraDormir,
+        newHoraDormir,
+        es_desvelo: classified.esDesvelo ? 1 : 0,
+        esDesvelo: Boolean(classified.esDesvelo),
+        tipo_registro: classified.tipoRegistro,
+        tipoRegistro: classified.tipoRegistro,
+        sleep_checkin_active: 1,
+        sleep_checkin_next_at: nextCheckAtSql,
+        nextCheckAt: nextCheckAtSql,
+        nextCheckAtSql,
+        sleep_checkin_unanswered: 0,
+        intervalMin: safeInterval
+    };
+}
+
+function evaluateSleepCheckinReminders({
+    settings = {},
+    sleepRows = [],
+    localNow = null,
+    nowMs = null,
+    uiLang = 'en'
+} = {}) {
+    const tz = validateTimeZoneName(localNow?.timeZone || settings?.timezone, 'America/Monterrey') || 'America/Monterrey';
+    const effectiveNowMs = Number.isFinite(Number(nowMs))
+        ? Number(nowMs)
+        : resolveLocalNowEpochMs(localNow, tz);
+    const intervalMin = normalizeSleepCheckinIntervalMinutes(settings?.sleepCheckinIntervalMinutes, 5);
+    const maxUnanswered = normalizeSleepCheckinMaxUnanswered(settings?.sleepCheckinMaxUnanswered, 3);
+    const sleepReminderHhMm = HHMM_REGEX.test(String(settings?.sleepReminderTime || '').trim())
+        ? String(settings.sleepReminderTime).trim()
+        : '08:30';
+    const sleepStartMin = hhmmToMinutes(sleepReminderHhMm);
+    const candidates = [];
+    const expired = [];
+
+    for (const row of (Array.isArray(sleepRows) ? sleepRows : [])) {
+        if (!row || Number(row.sleep_checkin_active) !== 1) continue;
+        const tipo = String(row.tipo_registro || 'normal').trim().toLowerCase();
+        if (tipo === 'siesta' || tipo === 'desvelo_total') continue;
+        if (row.hora_despertar || (Number(row.horas) || 0) > 0) continue;
+
+        const nextAtStr = serializeAgendaDateTime(row.sleep_checkin_next_at) || row.sleep_checkin_next_at;
+        const nextCheckMs = parseServerDateTimeMs(nextAtStr);
+        if (!Number.isFinite(nextCheckMs)) continue;
+
+        const sessionBaseMs = nextCheckMs - intervalMin * 60_000;
+        const baseParts = getLocalNowParts(tz, new Date(sessionBaseMs));
+        const wakeDateStr = baseParts.minutesOfDay < sleepStartMin
+            ? baseParts.dateStr
+            : shiftAgendaYmdDaysServer(baseParts.dateStr, 1);
+        const wakeBoundaryMs = zonedDateTimeToUtcMs(wakeDateStr, sleepReminderHhMm, tz, 0);
+        if (settings?.sleepReminderEnabled !== false && Number.isFinite(wakeBoundaryMs) && effectiveNowMs >= wakeBoundaryMs) {
+            if (row.id) {
+                expired.push({
+                    id: Number(row.id),
+                    reason: 'morning_wakeup_time',
+                    unanswered: maxUnanswered > 0 ? maxUnanswered : (Number(row.sleep_checkin_unanswered) || 0)
+                });
+            }
+            continue;
+        }
+
+        if (effectiveNowMs < nextCheckMs) {
+            continue;
+        }
+
+        const stepIdx = Math.floor((effectiveNowMs - nextCheckMs) / (intervalMin * 60_000));
+        if (maxUnanswered > 0 && stepIdx >= maxUnanswered) {
+            if (row.id) {
+                expired.push({
+                    id: Number(row.id),
+                    reason: 'max_unanswered',
+                    unanswered: maxUnanswered
+                });
+            }
+            continue;
+        }
+
+        const bedtime = HORA_24H_REGEX.test(String(row.hora_dormir || '').slice(0, 5))
+            ? String(row.hora_dormir).slice(0, 5)
+            : '--:--';
+        const rowId = parsePositiveInt(row.id, null);
+        if (!rowId) continue;
+
+        candidates.push({
+            key: `sleep-checkin:${rowId}:s${stepIdx}`,
+            ackKey: `sleep-checkin:${rowId}`,
+            seriesKey: `sleep-checkin:${rowId}`,
+            type: 'sleep',
+            sleepCheckin: true,
+            stepIdx,
+            refId: rowId,
+            bedtime,
+            title: tServer(uiLang, 'sleep.checkin_title'),
+            message: tServer(uiLang, 'sleep.checkin_message', { bedtime }),
+            targetView: 'sueno',
+            targetDate: row.fecha ? String(row.fecha).slice(0, 10) : (localNow?.dateStr || ''),
+            canSnooze: false,
+            canComplete: false
+        });
+    }
+
+    return { candidates, expired };
+}
+
 function sanitizeMoodReasonInput(rawMotivo) {
     if (rawMotivo === undefined || rawMotivo === null) {
         return { valid: true, value: null };
@@ -2356,10 +2535,46 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
         settings
     });
 
+    const tz = settings?.timezone || 'America/Monterrey';
+    const intervalMin = normalizeSleepCheckinIntervalMinutes(settings?.sleepCheckinIntervalMinutes, 5);
+    const shouldActivateSleepCheckin = rawTipo === 'normal'
+        && isPendingWakeup
+        && req.body.enableSleepCheckin !== false;
+
+    let checkinNextAtSql = null;
+    if (shouldActivateSleepCheckin) {
+        const hasExplicitNow = req.body.now !== undefined || req.body.simulatedNow !== undefined;
+        const bedtimeMs = zonedDateTimeToUtcMs(fecha, rawHoraDormir, tz, 0);
+        let baseMs;
+        if (hasExplicitNow) {
+            const explicitNowMs = resolveActionNowDate(req.body, tz).getTime();
+            baseMs = (Number.isFinite(bedtimeMs) && bedtimeMs > explicitNowMs && (bedtimeMs - explicitNowMs) <= 6 * 3600_000)
+                ? bedtimeMs
+                : explicitNowMs;
+        } else {
+            const realNowMs = Date.now();
+            const realNowParts = getLocalNowParts(tz, new Date(realNowMs));
+            const realTodayStr = realNowParts.dateStr;
+            if (fecha === realTodayStr && Number.isFinite(bedtimeMs) && realNowMs > bedtimeMs && (realNowMs - bedtimeMs) <= 6 * 3600_000) {
+                baseMs = realNowMs;
+            } else if (fecha === getDateStrDaysAgo(realTodayStr, 1) && hhmmToMinutes(rawHoraDormir) < 360 && realNowParts.minutesOfDay < 360) {
+                const shiftedMs = zonedDateTimeToUtcMs(realTodayStr, rawHoraDormir, tz, 0);
+                baseMs = Number.isFinite(shiftedMs) ? Math.max(shiftedMs, realNowMs) : realNowMs;
+            } else {
+                baseMs = Number.isFinite(bedtimeMs) ? bedtimeMs : realNowMs;
+            }
+        }
+        checkinNextAtSql = formatMySqlDateTime(new Date(baseMs + intervalMin * 60_000));
+        await dbQueryAsync(
+            'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL WHERE sleep_checkin_active = 1',
+            []
+        ).catch(() => {});
+    }
+
     const sql = `
         INSERT INTO RegistrosSleep
-            (fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo, sleep_checkin_active, sleep_checkin_next_at, sleep_checkin_unanswered)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
     const params = [
         fecha,
@@ -2369,13 +2584,22 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
         rawHoraDespertar || null,
         classified.esDesvelo ? 1 : 0,
         classified.tipoRegistro,
-        rawMotivo || null
+        rawMotivo || null,
+        shouldActivateSleepCheckin ? 1 : 0,
+        checkinNextAtSql,
+        0
     ];
 
-    db.query(sql, params, (err) => {
+    db.query(sql, params, (err, insRes) => {
         if (err) {
             console.error(err);
             return res.status(500).send('Error saving sleep record.');
+        }
+        if (shouldActivateSleepCheckin && insRes && insRes.insertId) {
+            dbQueryAsync(
+                'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL WHERE sleep_checkin_active = 1 AND id <> ?',
+                [Number(insRes.insertId)]
+            ).catch(() => {});
         }
         bumpSyncRevision('sleep');
         if (isAllNighter) {
@@ -2386,6 +2610,12 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
         }
         if (isPendingWakeup) {
             const reminderTime = settings.sleepReminderTime || '08:30';
+            if (shouldActivateSleepCheckin) {
+                if (classified.esDesvelo) {
+                    return res.send(`Late bedtime (${rawHoraDormir}) saved! We will remind you at ${reminderTime} to log your wake-up time, and check every ${intervalMin} min if you are asleep yet.`);
+                }
+                return res.send(`Bedtime (${rawHoraDormir}) saved! We will remind you at ${reminderTime} to log your wake-up time, and check every ${intervalMin} min if you are asleep yet.`);
+            }
             if (classified.esDesvelo) {
                 return res.send(`Late bedtime (${rawHoraDormir}) saved! We will remind you at ${reminderTime} to log your wake-up time.`);
             }
@@ -2459,11 +2689,14 @@ app.patch('/api/update-sleep/:id', apiWriteLimiter.middleware, requireAdmin, req
             settings
         });
 
-        const sqlUpdate = `
-            UPDATE RegistrosSleep
-            SET hora_dormir = ?, hora_despertar = ?, horas = ?, calidad = ?, es_desvelo = ?, tipo_registro = ?, motivo_desvelo = ?
-            WHERE id = ?
-        `;
+        const stopCheckin = Boolean(horaDespertar) || classified.horas > 0;
+        const sqlUpdate = stopCheckin
+            ? `UPDATE RegistrosSleep
+               SET hora_dormir = ?, hora_despertar = ?, horas = ?, calidad = ?, es_desvelo = ?, tipo_registro = ?, motivo_desvelo = ?, sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = 0
+               WHERE id = ?`
+            : `UPDATE RegistrosSleep
+               SET hora_dormir = ?, hora_despertar = ?, horas = ?, calidad = ?, es_desvelo = ?, tipo_registro = ?, motivo_desvelo = ?
+               WHERE id = ?`;
         await dbQueryAsync(sqlUpdate, [
             horaDormir || null,
             horaDespertar || null,
@@ -2474,6 +2707,9 @@ app.patch('/api/update-sleep/:id', apiWriteLimiter.middleware, requireAdmin, req
             motivoRaw || null,
             id
         ]);
+        if (stopCheckin) {
+            await clearSleepCheckinReminders(dbQueryAsync, id, { userId: req.user.id });
+        }
 
         bumpSyncRevision('sleep');
         res.json({
@@ -2495,7 +2731,7 @@ app.delete('/api/delete-sleep/:id', apiWriteLimiter.middleware, requireAdmin, pr
     if (!id) {
         return res.status(400).send('Invalid sleep record ID.');
     }
-    db.query('DELETE FROM RegistrosSleep WHERE id = ?', [id], (err, result) => {
+    db.query('DELETE FROM RegistrosSleep WHERE id = ?', [id], async (err, result) => {
         if (err) {
             console.error(err);
             return res.status(500).send('Error deleting sleep record.');
@@ -2503,9 +2739,152 @@ app.delete('/api/delete-sleep/:id', apiWriteLimiter.middleware, requireAdmin, pr
         if (!result || Number(result.affectedRows) === 0) {
             return res.status(404).send('Sleep record not found.');
         }
+        await clearSleepCheckinReminders(dbQueryAsync, id, { userId: req.user?.id || 1 });
         bumpSyncRevision('sleep');
         res.json({ ok: true, id, message: 'Sleep record removed.' });
     });
+});
+
+async function performSleepNotAsleepTx({
+    userId,
+    sleepId,
+    body = {},
+    settings = null,
+    uiLang = null
+} = {}) {
+    const cleanId = parsePositiveInt(sleepId, null);
+    if (!cleanId) {
+        return { status: 400, payload: { error: 'Invalid sleep record ID.', message: 'Invalid sleep record ID.' } };
+    }
+    const effSettings = settings || await loadUserSettings(userId).catch(() => getDefaultUserSettings());
+    const lang = resolveRequestUiLang({ settings: effSettings, explicitLang: uiLang });
+    const tz = effSettings?.timezone || 'America/Monterrey';
+
+    const rows = await dbQueryAsync(
+        'SELECT id, fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo, sleep_checkin_active, sleep_checkin_next_at, sleep_checkin_unanswered FROM RegistrosSleep WHERE id = ? LIMIT 1',
+        [cleanId]
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+        return { status: 404, payload: { error: 'Sleep record not found.', message: 'Sleep record not found.' } };
+    }
+    const row = rows[0];
+    const tipo = String(row.tipo_registro || 'normal').trim().toLowerCase();
+    if (Boolean(row.hora_despertar) || (Number(row.horas) || 0) > 0 || tipo === 'siesta' || tipo === 'desvelo_total') {
+        return { status: 400, payload: { error: 'Only a pending bedtime session can update check-in.', message: 'Only a pending bedtime session can update check-in.' } };
+    }
+
+    const nowDate = resolveActionNowDate(body, tz);
+    const upd = computeSleepNotAsleepUpdate({
+        nowDate,
+        timeZone: tz,
+        intervalMin: effSettings?.sleepCheckinIntervalMinutes,
+        row,
+        settings: effSettings
+    });
+
+    await dbQueryAsync(
+        'UPDATE RegistrosSleep SET hora_dormir = ?, es_desvelo = ?, tipo_registro = ?, sleep_checkin_active = 1, sleep_checkin_next_at = ?, sleep_checkin_unanswered = 0 WHERE id = ?',
+        [upd.newHoraDormir, upd.es_desvelo, upd.tipo_registro, upd.nextCheckAtSql, cleanId]
+    );
+    await clearSleepCheckinReminders(dbQueryAsync, cleanId, { userId });
+    bumpSyncRevision('sleep');
+
+    return {
+        status: 200,
+        payload: {
+            ok: true,
+            id: cleanId,
+            action: 'sleep_not_asleep',
+            hora_dormir: upd.newHoraDormir,
+            nextCheckAt: upd.nextCheckAtSql,
+            es_desvelo: upd.es_desvelo,
+            tipo_registro: upd.tipo_registro,
+            sleep_checkin_active: 1,
+            sleep_checkin_unanswered: 0,
+            message: tServer(lang, 'sleep.not_asleep_updated', {
+                bedtime: upd.newHoraDormir,
+                minutes: upd.intervalMin
+            })
+        }
+    };
+}
+
+async function performSleepCheckinStopTx({
+    userId,
+    sleepId,
+    settings = null,
+    uiLang = null
+} = {}) {
+    const cleanId = parsePositiveInt(sleepId, null);
+    if (!cleanId) {
+        return { status: 400, payload: { error: 'Invalid sleep record ID.', message: 'Invalid sleep record ID.' } };
+    }
+    const effSettings = settings || await loadUserSettings(userId).catch(() => getDefaultUserSettings());
+    const lang = resolveRequestUiLang({ settings: effSettings, explicitLang: uiLang });
+
+    const rows = await dbQueryAsync(
+        'SELECT id, fecha, horas, hora_dormir, hora_despertar, es_desvelo, tipo_registro, sleep_checkin_active FROM RegistrosSleep WHERE id = ? LIMIT 1',
+        [cleanId]
+    );
+    if (!Array.isArray(rows) || rows.length === 0) {
+        return { status: 404, payload: { error: 'Sleep record not found.', message: 'Sleep record not found.' } };
+    }
+    const row = rows[0];
+    await dbQueryAsync(
+        'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL WHERE id = ?',
+        [cleanId]
+    );
+    await clearSleepCheckinReminders(dbQueryAsync, cleanId, { userId });
+    bumpSyncRevision('sleep');
+
+    return {
+        status: 200,
+        payload: {
+            ok: true,
+            id: cleanId,
+            action: 'sleep_checkin_stop',
+            hora_dormir: row.hora_dormir || null,
+            sleep_checkin_active: 0,
+            message: tServer(lang, 'sleep.checkin_stopped', {
+                bedtime: row.hora_dormir ? String(row.hora_dormir).slice(0, 5) : '--:--'
+            })
+        }
+    };
+}
+
+app.post('/api/sleep/:id/not-asleep', apiWriteLimiter.middleware, requireAdmin, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const outcome = await performSleepNotAsleepTx({
+            userId: req.user.id,
+            sleepId: req.params.id,
+            body: req.body || {},
+            settings,
+            uiLang
+        });
+        return res.status(outcome.status).json(outcome.payload);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error updating sleep check-in.');
+    }
+});
+
+app.post('/api/sleep/:id/checkin-stop', apiWriteLimiter.middleware, requireAdmin, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const outcome = await performSleepCheckinStopTx({
+            userId: req.user.id,
+            sleepId: req.params.id,
+            settings,
+            uiLang
+        });
+        return res.status(outcome.status).json(outcome.payload);
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error stopping sleep check-in.');
+    }
 });
 
 // =========================================================================
@@ -2680,7 +3059,7 @@ app.get('/api/get-sleep', apiReadLimiter.middleware, requireAuth, (req, res) => 
     }
 
     const sql = `
-        SELECT id, fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo, fecha_registro
+        SELECT id, fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo, sleep_checkin_active, sleep_checkin_next_at, sleep_checkin_unanswered, fecha_registro
         FROM RegistrosSleep
         WHERE fecha BETWEEN ? AND ?
         ORDER BY fecha ASC, id ASC
@@ -3456,7 +3835,7 @@ app.get('/api/archive/drive-range', apiReadLimiter.middleware, requireAuth, asyn
 
         const [localMoods, localSleeps, localCrises] = await Promise.all([
             dbQueryAsync('SELECT fecha, momento_dia, estado_animo, color_hex, motivo FROM RegistrosMood WHERE fecha BETWEEN ? AND ?', [begin, end]),
-            dbQueryAsync('SELECT id, fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo FROM RegistrosSleep WHERE fecha BETWEEN ? AND ? ORDER BY fecha DESC', [begin, end]),
+            dbQueryAsync('SELECT id, fecha, horas, calidad, hora_dormir, hora_despertar, es_desvelo, tipo_registro, motivo_desvelo, sleep_checkin_active, sleep_checkin_next_at, sleep_checkin_unanswered FROM RegistrosSleep WHERE fecha BETWEEN ? AND ? ORDER BY fecha DESC', [begin, end]),
             dbQueryAsync('SELECT id, fecha, hora, tipo_crisis, intensidad, motivo FROM RegistrosCrisis WHERE fecha BETWEEN ? AND ? ORDER BY fecha DESC, hora DESC', [begin, end])
         ]);
 
@@ -6309,7 +6688,7 @@ function parseActionTimestampInTz(raw, timeZone = 'America/Monterrey') {
 
 function resolveActionNowDate(body = null, timeZone = 'America/Monterrey') {
     if (body && typeof body === 'object') {
-        const raw = body.simulatedNow ?? body.finishedAt ?? body.nowIso ?? body.playAt;
+        const raw = body.now ?? body.simulatedNow ?? body.finishedAt ?? body.nowIso ?? body.playAt;
         if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
             const parsed = parseActionTimestampInTz(raw, timeZone);
             if (parsed) return parsed;
@@ -16488,6 +16867,8 @@ function getDefaultUserSettings() {
         sleepReminderTime: '08:30',
         sleepDesveloBedtimeTime: '01:00',
         sleepMinNormalHours: 7,
+        sleepCheckinIntervalMinutes: 5,
+        sleepCheckinMaxUnanswered: 3,
         agendaRemindersEnabled: true,
         agendaNotifyEvents: true,
         agendaNotifyTasks: true,
@@ -16632,6 +17013,8 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
         habitEndingLeadMinutes: Number.isInteger(Number(rest.habitEndingLeadMinutes))
             ? Math.max(0, Math.min(60, Number(rest.habitEndingLeadMinutes)))
             : 5,
+        sleepCheckinIntervalMinutes: normalizeSleepCheckinIntervalMinutes(rest.sleepCheckinIntervalMinutes, 5),
+        sleepCheckinMaxUnanswered: normalizeSleepCheckinMaxUnanswered(rest.sleepCheckinMaxUnanswered, 3),
         uiLanguage: normalizeUiLang(rest.uiLanguage, 'en'),
         geminiApiKeyConfigured: hasUserKey || hasEnvKey,
         geminiKeySource: hasUserKey ? 'user' : (hasEnvKey ? 'server_env' : 'none'),
@@ -16838,6 +17221,38 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
             return { error: 'Minimum normal sleep hours must be between 3 and 12.' };
         }
         next.sleepMinNormalHours = Math.round(minHrs * 2) / 2;
+    }
+
+    if (input.sleepCheckinIntervalMinutes !== undefined) {
+        const rawInt = input.sleepCheckinIntervalMinutes;
+        const parsedInt = typeof rawInt === 'boolean' || rawInt === null || String(rawInt).trim() === ''
+            ? NaN
+            : Number(rawInt);
+        if (!Number.isInteger(parsedInt) || parsedInt < 1 || parsedInt > 30) {
+            if (!options?.fromStoredConfig) {
+                return { error: 'Sleep check-in interval must be an integer between 1 and 30 minutes.' };
+            }
+        } else {
+            next.sleepCheckinIntervalMinutes = parsedInt;
+        }
+    } else {
+        next.sleepCheckinIntervalMinutes = normalizeSleepCheckinIntervalMinutes(base.sleepCheckinIntervalMinutes, 5);
+    }
+
+    if (input.sleepCheckinMaxUnanswered !== undefined) {
+        const rawMaxUn = input.sleepCheckinMaxUnanswered;
+        const parsedMaxUn = typeof rawMaxUn === 'boolean' || rawMaxUn === null || String(rawMaxUn).trim() === ''
+            ? NaN
+            : Number(rawMaxUn);
+        if (!Number.isInteger(parsedMaxUn) || parsedMaxUn < 0 || parsedMaxUn > 24) {
+            if (!options?.fromStoredConfig) {
+                return { error: 'Sleep check-in max unanswered alerts must be an integer between 0 and 24.' };
+            }
+        } else {
+            next.sleepCheckinMaxUnanswered = parsedMaxUn;
+        }
+    } else {
+        next.sleepCheckinMaxUnanswered = normalizeSleepCheckinMaxUnanswered(base.sleepCheckinMaxUnanswered, 3);
     }
 
     if (input.agendaLeadMinutes !== undefined) {
@@ -19218,6 +19633,19 @@ function computeCandidateReminders({
             };
         }
 
+        if (item.type === 'sleep' && item.sleepCheckin) {
+            actions.push(
+                { id: 'sleep_not_asleep', action: 'sleep_not_asleep', label: tServer(uiLang, 'action.sleep_not_asleep') },
+                { id: 'sleep_checkin_stop', action: 'sleep_checkin_stop', label: tServer(uiLang, 'action.sleep_checkin_stop') }
+            );
+            return {
+                ...item,
+                lang: uiLang,
+                categoryLabel: getReminderCategoryLabel(uiLang, 'sleep'),
+                actions
+            };
+        }
+
         if (item.type === 'workout' || item.type === 'meals' || item.type === 'agenda' || item.type === 'habit') {
             const st = String(item.itemStatus || '').trim().toLowerCase();
             const isInProgress = st === 'in_progress' || st === 'en_progreso' || st === 'pausado';
@@ -19419,6 +19847,22 @@ function computeCandidateReminders({
     }
     } catch (sleepErr) {
         console.error('[REMINDER_RULE_SLEEP_ERROR]', sleepErr.message);
+    }
+
+    // 2b. Sleep Bedtime 5-min Check-in ("Going to sleep now")
+    try {
+        const sleepCheckinEval = evaluateSleepCheckinReminders({
+            settings,
+            sleepRows: Array.isArray(sleepLogsToday) ? sleepLogsToday : [],
+            localNow,
+            nowMs: localNow?.nowMs,
+            uiLang
+        });
+        for (const sc of (sleepCheckinEval.candidates || [])) {
+            candidates.push(attachMeta(sc));
+        }
+    } catch (sleepCheckinErr) {
+        console.error('[REMINDER_RULE_SLEEP_CHECKIN_ERROR]', sleepCheckinErr.message);
     }
 
     // 3. Weekly Agenda Events & Tasks reminders (University / Personal) + Pre/Post Step Timeline + Pending Tasks
@@ -20200,7 +20644,12 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
         commuteAckKey && ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
     );
 
-    if (reminder.type === 'workout' || reminder.type === 'meals' || reminder.type === 'habit' || reminder.type === 'word' || reminder.type === 'english') {
+    if (reminder.type === 'sleep' && (reminder.sleepCheckin || String(reminder.key || '').startsWith('sleep-checkin:'))) {
+        const seqId = buildNtfySequenceId(`sleep-checkin-${reminder.refId || reminder.ackKey || reminder.key}`);
+        if (seqId) {
+            jsonPayload.sequence_id = seqId;
+        }
+    } else if (reminder.type === 'workout' || reminder.type === 'meals' || reminder.type === 'habit' || reminder.type === 'word' || reminder.type === 'english') {
         const seqId = buildNtfySequenceId(reminder.ackKey || reminder.key);
         if (seqId) {
             jsonPayload.sequence_id = seqId;
@@ -20313,7 +20762,24 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
             };
         };
 
-        if ((reminder.type === 'word' || reminder.type === 'english') && userId && reminder.key) {
+        if (reminder.type === 'sleep' && (reminder.sleepCheckin || String(reminder.key || '').startsWith('sleep-checkin:')) && userId && reminder.key) {
+            actions.push(
+                buildDomainNtfyHttpAction({
+                    label: tServer(uiLang, 'action.sleep_not_asleep'),
+                    actionName: 'sleep_not_asleep',
+                    minutes: 0,
+                    clear: true
+                }),
+                buildDomainNtfyHttpAction({
+                    label: tServer(uiLang, 'action.sleep_checkin_stop'),
+                    actionName: 'sleep_checkin_stop',
+                    minutes: 0,
+                    clear: true,
+                    keyOverride: reminder.ackKey || reminder.key
+                }),
+                openAppAction
+            );
+        } else if ((reminder.type === 'word' || reminder.type === 'english') && userId && reminder.key) {
             actions.push(
                 buildDomainNtfyHttpAction({
                     label: tServer(uiLang, 'action.ok'),
@@ -20666,9 +21132,9 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
     const [moodRows, sleepRows, agendaRows, weekAgendaRows, inProgressRows, workoutRows, activeWorkoutRows, mealBreakRows, activeMealBreakRows, habitConfigRows, habitLogRows, activeHabitRows, stateRows] = await Promise.all([
         dbQueryAsync('SELECT momento_dia FROM RegistrosMood WHERE fecha = ?', [localNow.dateStr]),
         dbQueryAsync(
-            `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, horas, hora_dormir, hora_despertar, es_desvelo, tipo_registro
+            `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, horas, hora_dormir, hora_despertar, es_desvelo, tipo_registro, sleep_checkin_active, sleep_checkin_next_at, sleep_checkin_unanswered
              FROM RegistrosSleep
-             WHERE fecha IN (?, ?)`,
+             WHERE fecha IN (?, ?) OR sleep_checkin_active = 1`,
             [yesterdayStr, localNow.dateStr]
         ),
         dbQueryAsync(
@@ -20763,6 +21229,28 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
         ...(Array.isArray(habitLogRows) ? habitLogRows : []),
         ...(Array.isArray(activeHabitRows) ? activeHabitRows : [])
     ]);
+
+    const sleepCheckinEval = evaluateSleepCheckinReminders({
+        settings,
+        sleepRows: Array.isArray(sleepRows) ? sleepRows : [],
+        localNow,
+        nowMs: localNow?.nowMs,
+        uiLang
+    });
+    for (const exp of (sleepCheckinEval.expired || [])) {
+        await dbQueryAsync(
+            'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?',
+            [Number(exp.unanswered) || 0, Number(exp.id)]
+        ).catch(() => {});
+        await clearSleepCheckinReminders(dbQueryAsync, Number(exp.id), { userId: user.id });
+        const targetSleepRow = (Array.isArray(sleepRows) ? sleepRows : []).find((r) => Number(r?.id) === Number(exp.id));
+        if (targetSleepRow) {
+            targetSleepRow.sleep_checkin_active = 0;
+            targetSleepRow.sleep_checkin_next_at = null;
+            targetSleepRow.sleep_checkin_unanswered = Number(exp.unanswered) || 0;
+        }
+        bumpSyncRevision('sleep');
+    }
 
     const candidates = computeCandidateReminders({
         settings,
@@ -20895,6 +21383,18 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
                     pushSentAtSql
                 ]
             );
+        }
+
+        if (candidate.sleepCheckin && candidate.refId && Number.isInteger(Number(candidate.stepIdx))) {
+            const nextUnanswered = Number(candidate.stepIdx) + 1;
+            const targetSleepRow = (Array.isArray(sleepRows) ? sleepRows : []).find((r) => Number(r?.id) === Number(candidate.refId));
+            if (targetSleepRow && Number(targetSleepRow.sleep_checkin_unanswered || 0) !== nextUnanswered) {
+                targetSleepRow.sleep_checkin_unanswered = nextUnanswered;
+                await dbQueryAsync(
+                    'UPDATE RegistrosSleep SET sleep_checkin_unanswered = ? WHERE id = ?',
+                    [nextUnanswered, Number(candidate.refId)]
+                ).catch(() => {});
+            }
         }
 
         active.push(candidate);
@@ -24254,12 +24754,47 @@ async function executeHabitReminderAction({
     return null;
 }
 
+async function executeSleepCheckinReminderAction({
+    userId,
+    settings,
+    uiLang,
+    key = '',
+    refId = null,
+    action,
+    body = {}
+}) {
+    const keyMatch = /^sleep-checkin:(\d+)/.exec(String(key || '').trim());
+    const sleepId = parsePositiveInt(refId, null) || (keyMatch ? parsePositiveInt(keyMatch[1], null) : null);
+    if (!sleepId) {
+        return { status: 400, payload: { error: 'Invalid sleep check-in target.', message: 'Invalid sleep check-in target.' } };
+    }
+    if (action === 'sleep_not_asleep') {
+        return await performSleepNotAsleepTx({
+            userId,
+            sleepId,
+            body,
+            settings,
+            uiLang
+        });
+    }
+    if (action === 'sleep_checkin_stop' || action === 'ack' || action === 'dismiss') {
+        return await performSleepCheckinStopTx({
+            userId,
+            sleepId,
+            settings,
+            uiLang
+        });
+    }
+    return null;
+}
+
 const UNIFIED_REMINDER_ACTIONS_ALLOWED = new Set([
     'ack', 'dismiss', 'skip', 'snooze', 'complete',
     'start_agenda', 'extend_agenda', 'complete_agenda', 'skip_agenda',
     'start_workout', 'extend_workout', 'finish_workout', 'skip_workout',
     'start_meal', 'extend_meal', 'complete_meal', 'skip_meal',
-    'start_habit', 'extend_habit', 'complete_habit', 'skip_habit'
+    'start_habit', 'extend_habit', 'complete_habit', 'skip_habit',
+    'sleep_not_asleep', 'sleep_checkin_stop'
 ]);
 
 const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => {
@@ -24297,6 +24832,23 @@ const handleInAppReminderSnoozeOrAck = async (req, res, forcedAction = null) => 
     }
 
     try {
+        if (
+            ['sleep_not_asleep', 'sleep_checkin_stop'].includes(action) ||
+            (key.startsWith('sleep-checkin:') && ['ack', 'dismiss'].includes(action))
+        ) {
+            const sleepOutcome = await executeSleepCheckinReminderAction({
+                userId: req.user.id,
+                settings,
+                uiLang,
+                key,
+                refId,
+                action,
+                body: req.body || {}
+            });
+            if (sleepOutcome) {
+                return res.status(sleepOutcome.status).json(sleepOutcome.payload);
+            }
+        }
         if (type === 'workout' && ['start_workout', 'extend_workout', 'finish_workout', 'skip_workout', 'skip', 'snooze'].includes(action)) {
             const workoutOutcome = await executeWorkoutReminderAction({
                 userId: req.user.id,
@@ -24583,6 +25135,24 @@ const handleReminderExternalAction = async (req, res) => {
                     ? tServer(uiLang, 'reminder.test_skipped')
                     : tServer(uiLang, 'reminder.test_snoozed', { minutes })
             });
+        }
+
+        if (
+            ['sleep_not_asleep', 'sleep_checkin_stop'].includes(action) ||
+            (key.startsWith('sleep-checkin:') && ['ack', 'dismiss'].includes(action))
+        ) {
+            const sleepOutcome = await executeSleepCheckinReminderAction({
+                userId: effectiveUserId,
+                settings,
+                uiLang,
+                key,
+                refId,
+                action,
+                body: src
+            });
+            if (sleepOutcome) {
+                return res.status(sleepOutcome.status).json(sleepOutcome.payload);
+            }
         }
 
         if (type === 'workout' && ['start_workout', 'extend_workout', 'finish_workout', 'skip_workout', 'skip', 'snooze'].includes(action)) {
@@ -29484,6 +30054,8 @@ module.exports = {
     evaluateWorkoutReminders,
     evaluateMealBreakReminders,
     evaluateHabitReminders,
+    evaluateSleepCheckinReminders,
+    computeSleepNotAsleepUpdate,
     buildEffectiveHabitsForRange,
     computeHabitStats,
     computeCandidateReminders,

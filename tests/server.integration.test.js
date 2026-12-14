@@ -222,6 +222,19 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, [{ Field: 'motivo' }]);
                 }
 
+                if (normalized.startsWith('SHOW COLUMNS FROM RegistrosSleep')) {
+                    return finish(null, [
+                        { Field: 'hora_dormir' },
+                        { Field: 'hora_despertar' },
+                        { Field: 'es_desvelo' },
+                        { Field: 'tipo_registro' },
+                        { Field: 'motivo_desvelo' },
+                        { Field: 'sleep_checkin_active' },
+                        { Field: 'sleep_checkin_next_at' },
+                        { Field: 'sleep_checkin_unanswered' }
+                    ]);
+                }
+
                 if (normalized.startsWith('SELECT id, rol, estado FROM Usuarios WHERE id = ?')) {
                     const targetId = Number(params[0]);
                     const u = users.find((x) => x.id === targetId);
@@ -310,6 +323,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         es_desvelo: params[5] ?? 0,
                         tipo_registro: params[6] || 'normal',
                         motivo_desvelo: params[7] || null,
+                        sleep_checkin_active: params[8] ?? 0,
+                        sleep_checkin_next_at: params[9] ?? null,
+                        sleep_checkin_unanswered: params[10] ?? 0,
                         fecha_registro: '2026-11-15 09:00:00'
                     };
                     sleepInserts.push(row);
@@ -322,6 +338,57 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 }
 
                 if (normalized.startsWith('UPDATE RegistrosSleep SET')) {
+                    if (normalized.includes('WHERE sleep_checkin_active = 1 AND id <> ?')) {
+                        const keepId = Number(params[0]);
+                        for (const s of sleepInserts) {
+                            if (Number(s.sleep_checkin_active) === 1 && Number(s.id) !== keepId) {
+                                s.sleep_checkin_active = 0;
+                                s.sleep_checkin_next_at = null;
+                            }
+                        }
+                        return finish(null, { affectedRows: 1 });
+                    }
+                    if (normalized.includes('WHERE sleep_checkin_active = 1')) {
+                        for (const s of sleepInserts) {
+                            if (Number(s.sleep_checkin_active) === 1) {
+                                s.sleep_checkin_active = 0;
+                                s.sleep_checkin_next_at = null;
+                            }
+                        }
+                        return finish(null, { affectedRows: 1 });
+                    }
+                    if (normalized.startsWith('UPDATE RegistrosSleep SET sleep_checkin_unanswered = ? WHERE id = ?')) {
+                        const row = sleepInserts.find((s) => Number(s.id) === Number(params[1]));
+                        if (!row) return finish(null, { affectedRows: 0 });
+                        row.sleep_checkin_unanswered = Number(params[0]) || 0;
+                        return finish(null, { affectedRows: 1 });
+                    }
+                    if (normalized.startsWith('UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?')) {
+                        const row = sleepInserts.find((s) => Number(s.id) === Number(params[1]));
+                        if (!row) return finish(null, { affectedRows: 0 });
+                        row.sleep_checkin_active = 0;
+                        row.sleep_checkin_next_at = null;
+                        row.sleep_checkin_unanswered = Number(params[0]) || 0;
+                        return finish(null, { affectedRows: 1 });
+                    }
+                    if (normalized.startsWith('UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL WHERE id = ?')) {
+                        const row = sleepInserts.find((s) => Number(s.id) === Number(params[0]));
+                        if (!row) return finish(null, { affectedRows: 0 });
+                        row.sleep_checkin_active = 0;
+                        row.sleep_checkin_next_at = null;
+                        return finish(null, { affectedRows: 1 });
+                    }
+                    if (normalized.startsWith('UPDATE RegistrosSleep SET hora_dormir = ?, es_desvelo = ?, tipo_registro = ?, sleep_checkin_active = 1, sleep_checkin_next_at = ?, sleep_checkin_unanswered = 0 WHERE id = ?')) {
+                        const row = sleepInserts.find((s) => Number(s.id) === Number(params[4]));
+                        if (!row) return finish(null, { affectedRows: 0 });
+                        row.hora_dormir = params[0];
+                        row.es_desvelo = params[1];
+                        row.tipo_registro = params[2];
+                        row.sleep_checkin_active = 1;
+                        row.sleep_checkin_next_at = params[3];
+                        row.sleep_checkin_unanswered = 0;
+                        return finish(null, { affectedRows: 1 });
+                    }
                     const targetId = Number(params[7]);
                     const row = sleepInserts.find((s) => s.id === targetId);
                     if (!row) return finish(null, { affectedRows: 0 });
@@ -332,6 +399,11 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     row.es_desvelo = params[4];
                     row.tipo_registro = params[5];
                     row.motivo_desvelo = params[6];
+                    if (normalized.includes('sleep_checkin_active = 0')) {
+                        row.sleep_checkin_active = 0;
+                        row.sleep_checkin_next_at = null;
+                        row.sleep_checkin_unanswered = 0;
+                    }
                     return finish(null, { affectedRows: 1 });
                 }
 
@@ -343,7 +415,12 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 }
 
                 if (normalized.includes('FROM RegistrosSleep') && normalized.includes('WHERE fecha IN (?, ?)')) {
-                    const existing = sleepInserts.filter((s) => s.fecha === params[0] || s.fecha === params[1]);
+                    const includeActive = normalized.includes('OR sleep_checkin_active = 1');
+                    const existing = sleepInserts.filter((s) =>
+                        s.fecha === params[0] ||
+                        s.fecha === params[1] ||
+                        (includeActive && Number(s.sleep_checkin_active) === 1)
+                    );
                     return finish(null, existing);
                 }
 
@@ -580,6 +657,40 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     for (const val of reminderStatesMap.values()) {
                         if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             val.estado = 'dismissed';
+                        }
+                    }
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'sleep' AND (clave_unica = ? OR clave_unica LIKE ? OR ref_id = ?)")) {
+                    const targetUid = Number(params[0]);
+                    const exactKey = String(params[1] || '');
+                    const rawPattern = String(params[2] || '');
+                    const prefix = rawPattern.endsWith('%') ? rawPattern.slice(0, -1) : rawPattern;
+                    const targetRefId = Number(params[3]);
+                    for (const [k, val] of Array.from(reminderStatesMap.entries())) {
+                        if (
+                            Number(val.usuario_id) === targetUid &&
+                            val.tipo === 'sleep' &&
+                            (String(val.clave_unica || '') === exactKey || String(val.clave_unica || '').startsWith(prefix) || Number(val.ref_id) === targetRefId)
+                        ) {
+                            reminderStatesMap.delete(k);
+                        }
+                    }
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE tipo = 'sleep' AND (clave_unica = ? OR clave_unica LIKE ? OR ref_id = ?)")) {
+                    const exactKey = String(params[0] || '');
+                    const rawPattern = String(params[1] || '');
+                    const prefix = rawPattern.endsWith('%') ? rawPattern.slice(0, -1) : rawPattern;
+                    const targetRefId = Number(params[2]);
+                    for (const [k, val] of Array.from(reminderStatesMap.entries())) {
+                        if (
+                            val.tipo === 'sleep' &&
+                            (String(val.clave_unica || '') === exactKey || String(val.clave_unica || '').startsWith(prefix) || Number(val.ref_id) === targetRefId)
+                        ) {
+                            reminderStatesMap.delete(k);
                         }
                     }
                     return finish(null, { affectedRows: 1 });
@@ -9778,6 +9889,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         getState: () => ({ port, adminCookie, medicoCookie }),
         activeAdvisoryLocks,
         agendaInserts,
+        sleepInserts,
         workoutInserts,
         mealBreakInserts,
         habitConfigInserts,
