@@ -4233,4 +4233,44 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(styleCss.includes('.mood-cell-trigger'));
         assert.ok(styleCss.includes('.mood-reason-actions'));
     });
+
+    it('scheduler exact completion, smart reopen y zero-collision extend wiring (init.sql, server.js, frontend, i18n)', () => {
+        const initSql = fs.readFileSync(path.join(ROOT, 'init.sql'), 'utf8');
+        const serverJs = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+        const indexHtml = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+        const frontendJs = fs.readFileSync(path.join(ROOT, 'public', 'frontend.js'), 'utf8');
+        const i18nJs = fs.readFileSync(path.join(ROOT, 'public', 'i18n.js'), 'utf8');
+        const serverI18n = require('../lib/server-i18n');
+
+        assert.ok(initSql.includes('hora_fin_real DATETIME NULL DEFAULT NULL'));
+        assert.ok(initSql.includes('duracion_original_min INT NULL DEFAULT NULL'));
+
+        assert.ok(serverJs.includes('applyCrossDomainDominoShiftInTx'));
+        assert.ok(serverJs.includes('computeCompletedExactTiming'));
+        assert.ok(serverJs.includes('computeReopenedCompletedTiming'));
+        assert.ok(serverJs.includes("'/api/workout/:id/reopen'"));
+        assert.ok(serverJs.includes("'/api/meals-breaks/:id/reopen'"));
+
+        assert.ok(indexHtml.includes('id="btnWorkoutReopenInProgress"'));
+        assert.ok(indexHtml.includes('id="btnWorkoutReopenTodo"'));
+
+        assert.ok(frontendJs.includes('async function submitRoutineBlockReopen('));
+        assert.ok(frontendJs.includes('function buildReopenBlockToast('));
+        assert.ok(frontendJs.includes('const cargarMealsHoy = cargarMealsVista;'));
+
+        assert.ok(i18nJs.includes("['↩️ To Do', '↩️ Por hacer']"));
+        assert.ok(i18nJs.includes("['Could not reopen block.', 'No se pudo reabrir el bloque.']"));
+
+        const sessionKeys = [
+            'session.extended_shifted',
+            'session.reopened_original',
+            'session.reopened_original_shifted',
+            'session.reopened_extended',
+            'session.reopened_extended_shifted'
+        ];
+        for (const key of sessionKeys) {
+            assert.ok(serverI18n.DICTIONARIES.en[key], `Falta EN ${key}`);
+            assert.ok(serverI18n.DICTIONARIES.es[key], `Falta ES ${key}`);
+        }
+    });
 });

@@ -13218,9 +13218,10 @@ async function submitLiveBlockExtension({ domain, itemId, extraMinutes = null, t
                 buildBody: () => bodyPayload,
                 parseJson: true
             });
-            if (cleanDomain === 'workout' && typeof cargarWorkoutVista === 'function') {
+            if (typeof cargarWorkoutVista === 'function') {
                 await cargarWorkoutVista({ silent: true });
-            } else if (cleanDomain === 'meals' && typeof cargarMealsVista === 'function') {
+            }
+            if (typeof cargarMealsVista === 'function') {
                 await cargarMealsVista({ silent: true });
             }
             if (typeof cargarAgendaSemana === 'function') {
@@ -13234,10 +13235,18 @@ async function submitLiveBlockExtension({ domain, itemId, extraMinutes = null, t
             }
             const added = Number(resData?.extraMinutes || extraMinutes || 0);
             const endHh = resData?.endHora || resData?.hora_fin || '';
-            showToast('ok', tUi(
-                `Extended +${added} min${endHh ? ` · Ends at ${endHh}` : ''}`,
-                `Extendido +${added} min${endHh ? ` · Termina a las ${endHh}` : ''}`
-            ));
+            const shiftedCount = Number(resData?.shiftedCount) || 0;
+            if (shiftedCount > 0) {
+                showToast('ok', tUi(
+                    `Extended +${added} min${endHh ? ` (ends at ${endHh})` : ''} · ${shiftedCount} ${shiftedCount === 1 ? 'item' : 'items'} shifted to avoid overlap`,
+                    `Extendida +${added} min${endHh ? ` (termina a las ${endHh})` : ''} · ${shiftedCount} ${shiftedCount === 1 ? 'elemento recorrido' : 'elementos recorridos'} para evitar choques`
+                ));
+            } else {
+                showToast('ok', tUi(
+                    `Extended +${added} min${endHh ? ` · Ends at ${endHh}` : ''}`,
+                    `Extendido +${added} min${endHh ? ` · Termina a las ${endHh}` : ''}`
+                ));
+            }
             return resData;
         } catch (err) {
             showToast('err', tServer(err?.message || 'Could not extend block.'));
@@ -13248,6 +13257,83 @@ async function submitLiveBlockExtension({ domain, itemId, extraMinutes = null, t
     return btnEl && typeof runWithButtonLock === 'function'
         ? await runWithButtonLock(btnEl, runExtend)
         : await runExtend();
+}
+
+function buildReopenBlockToast(resData, targetEstado = 'in_progress') {
+    const mode = String(resData?.reopenMode || resData?.mode || '').toLowerCase();
+    const endHh = String(resData?.endHora || resData?.hora_fin || resData?.item?.endHora || resData?.item?.hora_fin || '').slice(0, 5);
+    const startHh = String(resData?.hora || resData?.item?.hora || '').slice(0, 5);
+    const shiftedCount = Number(resData?.shiftedCount) || 0;
+    const isTodo = targetEstado === 'todo' || targetEstado === 'programado';
+    const shiftSuffixEn = shiftedCount > 0
+        ? ` · ${shiftedCount} ${shiftedCount === 1 ? 'item' : 'items'} shifted`
+        : '';
+    const shiftSuffixEs = shiftedCount > 0
+        ? ` · ${shiftedCount} ${shiftedCount === 1 ? 'elemento recorrido' : 'elementos recorridos'}`
+        : '';
+    if (mode === 'extend_5m' && endHh) {
+        return isTodo
+            ? tUi(`Restored to To Do until ${endHh}${shiftSuffixEn}`, `Devuelta a Por hacer hasta las ${endHh}${shiftSuffixEs}`)
+            : tUi(`Resumed until ${endHh}${shiftSuffixEn}`, `Reanudada hasta las ${endHh}${shiftSuffixEs}`);
+    }
+    if (mode === 'resume_original' && endHh) {
+        const rangeLabel = startHh ? `${startHh} – ${endHh}` : endHh;
+        return isTodo
+            ? tUi(`Restored to original schedule (${rangeLabel})${shiftSuffixEn}`, `Restaurada a su horario original (${rangeLabel})${shiftSuffixEs}`)
+            : tUi(`Resumed in original schedule (${rangeLabel})${shiftSuffixEn}`, `Reanudada en su horario original (${rangeLabel})${shiftSuffixEs}`);
+    }
+    return isTodo
+        ? tUi(`Returned to To Do${shiftSuffixEn}`, `Movida a Por hacer${shiftSuffixEs}`)
+        : tUi(`Resumed${shiftSuffixEn}`, `Reanudada${shiftSuffixEs}`);
+}
+
+async function submitRoutineBlockReopen({ domain, itemId, targetEstado = 'en_progreso', btnEl = null }) {
+    if (!itemId) return null;
+    const cleanDomain = String(domain || 'meals').toLowerCase();
+    const url = cleanDomain === 'workout'
+        ? `/api/workout/${encodeURIComponent(itemId)}/reopen`
+        : `/api/meals-breaks/${encodeURIComponent(itemId)}/reopen`;
+    const bodyPayload = { targetEstado };
+
+    const runReopen = async () => {
+        try {
+            const resData = await submitMutationRequest({
+                url,
+                method: 'POST',
+                scopeKey: `reopen-${cleanDomain}:${itemId}`,
+                signature: `${itemId}:${targetEstado}:${Date.now()}`,
+                buildBody: () => bodyPayload,
+                parseJson: true
+            });
+            if (typeof cargarWorkoutVista === 'function') {
+                await cargarWorkoutVista({ silent: true });
+            }
+            if (typeof cargarMealsVista === 'function') {
+                await cargarMealsVista({ silent: true });
+            }
+            if (typeof cargarAgendaSemana === 'function') {
+                cargarAgendaSemana({ preserveScroll: true });
+            }
+            if (typeof cargarRecordatoriosActivos === 'function') {
+                cargarRecordatoriosActivos();
+            }
+            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                cargarInicioResumen();
+            }
+            showToast('ok', buildReopenBlockToast(resData, targetEstado));
+            return resData;
+        } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return null;
+            }
+            showToast('err', tServer(err?.payload?.error || err?.payload?.message || err?.message || 'Could not reopen block.'));
+            return null;
+        }
+    };
+
+    return btnEl && typeof runWithButtonLock === 'function'
+        ? await runWithButtonLock(btnEl, runReopen)
+        : await runReopen();
 }
 
 function createLiveExtendControls({
@@ -13883,6 +13969,39 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
                     });
                     actions.appendChild(btnPost);
                 }
+            }
+            if (estado === 'completado' && /^\d+$/.test(String(entry.raw?.id || ''))) {
+                const reopenDomain = entry.routineKind === 'workout' ? 'workout' : 'meals';
+                const btnResume = document.createElement('button');
+                btnResume.type = 'button';
+                btnResume.className = 'btn-submit btn-small';
+                btnResume.textContent = tUi('▶ Resume', '▶ Reanudar');
+                btnResume.title = tUi('Resume in progress', 'Reanudar en progreso');
+                btnResume.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    submitRoutineBlockReopen({
+                        domain: reopenDomain,
+                        itemId: entry.raw.id,
+                        targetEstado: 'en_progreso',
+                        btnEl: btnResume
+                    });
+                });
+
+                const btnTodo = document.createElement('button');
+                btnTodo.type = 'button';
+                btnTodo.className = 'btn-secondary btn-small';
+                btnTodo.textContent = tUi('↩️ To Do', '↩️ Por hacer');
+                btnTodo.title = tUi('Return to To Do', 'Volver a Por hacer');
+                btnTodo.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    submitRoutineBlockReopen({
+                        domain: reopenDomain,
+                        itemId: entry.raw.id,
+                        targetEstado: 'programado',
+                        btnEl: btnTodo
+                    });
+                });
+                actions.append(btnResume, btnTodo);
             }
         }
 
@@ -15263,13 +15382,29 @@ function toggleAgendaItem(item, ui = {}, targetEstado = null) {
             if (respData?.fecha) item.fecha = respData.fecha;
             if (respData?.hora) item.hora = String(respData.hora).slice(0, 5);
             if (respData?.bloque) item.bloque = respData.bloque;
+            if (respData?.duracion_min !== undefined) item.duracion_min = respData.duracion_min;
+            if (respData?.duracion_original_min !== undefined) item.duracion_original_min = respData.duracion_original_min;
             if (respData?.endHora !== undefined) item.endHora = respData.endHora;
             if (respData?.en_progreso_desde !== undefined) item.en_progreso_desde = respData.en_progreso_desde;
+            if (respData?.hora_fin_real !== undefined) item.hora_fin_real = respData.hora_fin_real;
             syncDetectedActiveSession();
             renderAgendaBoard();
+            if ((Number(respData?.shiftedCount) || 0) > 0 || prevEstado === 'done') {
+                if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+                if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
+                if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+            }
             if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
             cargarRecordatoriosActivos();
-            if (!notifyOverrunDominoIfAny(respData) && !notifyAgendaStartedIfAny(respData, prevEstado === 'in_progress')) {
+            const isSmartReopenToast = prevEstado === 'done' &&
+                (nextEstado === 'in_progress' || nextEstado === 'todo') &&
+                (respData?.reopenMode === 'resume_original' || respData?.reopenMode === 'extend_5m');
+            if (isSmartReopenToast) {
+                if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                    cargarInicioResumen();
+                }
+                showToast('ok', buildReopenBlockToast(respData, nextEstado));
+            } else if (!notifyOverrunDominoIfAny(respData) && !notifyAgendaStartedIfAny(respData, prevEstado === 'in_progress')) {
                 const movedLabel = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaStatusLabel === 'function')
                     ? window.DailyHubI18n.agendaStatusLabel(nextEstado)
                     : (nextEstado === 'done'
@@ -16996,10 +17131,11 @@ if (agendaForm) {
         let durVal = null;
         if (durRaw !== '') {
             const parsedDur = Number(durRaw);
-            if (!Number.isInteger(parsedDur) || parsedDur < 5 || parsedDur > 720) {
+            const minAllowedDur = estadoVal === 'done' ? 1 : 5;
+            if (!Number.isInteger(parsedDur) || parsedDur < minAllowedDur || parsedDur > 720) {
                 showToast('err', tUi(
-                    'Duration must be empty or an integer between 5 and 720 minutes.',
-                    'La duración debe estar vacía o ser un entero entre 5 y 720 minutos.'
+                    `Duration must be empty or an integer between ${minAllowedDur} and 720 minutes.`,
+                    `La duración debe estar vacía o ser un entero entre ${minAllowedDur} y 720 minutos.`
                 ));
                 document.getElementById('agendaDurationInput')?.focus();
                 return;
@@ -27400,7 +27536,14 @@ function renderWorkoutTodayCard() {
     if (grpScheduled) grpScheduled.hidden = estado !== 'programado';
     if (grpInProg) grpInProg.hidden = estado !== 'en_progreso';
     if (grpPaused) grpPaused.hidden = estado !== 'pausado';
-    if (grpDone) grpDone.hidden = estado !== 'completado';
+    if (grpDone) {
+        grpDone.hidden = estado !== 'completado';
+        const canReopen = Boolean(session && estado === 'completado' && /^\d+$/.test(String(session.id || '')) && currentUser?.rol === 'admin');
+        const btnReopenProg = document.getElementById('btnWorkoutReopenInProgress');
+        const btnReopenTodo = document.getElementById('btnWorkoutReopenTodo');
+        if (btnReopenProg) btnReopenProg.hidden = !canReopen;
+        if (btnReopenTodo) btnReopenTodo.hidden = !canReopen;
+    }
     if (grpSkipped) grpSkipped.hidden = estado !== 'omitido';
     if (grpEmpty) grpEmpty.hidden = estado !== 'empty';
     if (postponeBox && estado !== 'programado') {
@@ -28022,6 +28165,33 @@ function initWorkoutHandlers() {
     const btnFinishPaused = document.getElementById('btnWorkoutFinishPaused');
     if (btnFinish) btnFinish.addEventListener('click', () => handleFinishClick(btnFinish));
     if (btnFinishPaused) btnFinishPaused.addEventListener('click', () => handleFinishClick(btnFinishPaused));
+
+    const btnWorkoutReopenProg = document.getElementById('btnWorkoutReopenInProgress');
+    const btnWorkoutReopenTodo = document.getElementById('btnWorkoutReopenTodo');
+    if (btnWorkoutReopenProg) {
+        btnWorkoutReopenProg.addEventListener('click', () => {
+            const session = getSelectedTodayWorkout();
+            if (!session || !/^\d+$/.test(String(session.id || ''))) return;
+            submitRoutineBlockReopen({
+                domain: 'workout',
+                itemId: session.id,
+                targetEstado: 'en_progreso',
+                btnEl: btnWorkoutReopenProg
+            });
+        });
+    }
+    if (btnWorkoutReopenTodo) {
+        btnWorkoutReopenTodo.addEventListener('click', () => {
+            const session = getSelectedTodayWorkout();
+            if (!session || !/^\d+$/.test(String(session.id || ''))) return;
+            submitRoutineBlockReopen({
+                domain: 'workout',
+                itemId: session.id,
+                targetEstado: 'programado',
+                btnEl: btnWorkoutReopenTodo
+            });
+        });
+    }
 
     const handleSkipClick = (btnEl) => {
         const session = getSelectedTodayWorkout();
@@ -28730,6 +28900,33 @@ function renderMealsTodayCard() {
             }
         }
 
+        if (estado === 'completado' && /^\d+$/.test(String(item.id || '')) && currentUser?.rol === 'admin') {
+            const btnResume = document.createElement('button');
+            btnResume.type = 'button';
+            btnResume.className = 'btn-submit btn-small meal-action-btn';
+            btnResume.textContent = tUi('▶ Resume', '▶ Reanudar');
+            btnResume.title = tUi('Resume in progress', 'Reanudar en progreso');
+            btnResume.addEventListener('click', () => submitRoutineBlockReopen({
+                domain: 'meals',
+                itemId: item.id,
+                targetEstado: 'en_progreso',
+                btnEl: btnResume
+            }));
+
+            const btnTodo = document.createElement('button');
+            btnTodo.type = 'button';
+            btnTodo.className = 'btn-secondary btn-small meal-action-btn';
+            btnTodo.textContent = tUi('↩️ To Do', '↩️ Por hacer');
+            btnTodo.title = tUi('Return to To Do', 'Volver a Por hacer');
+            btnTodo.addEventListener('click', () => submitRoutineBlockReopen({
+                domain: 'meals',
+                itemId: item.id,
+                targetEstado: 'programado',
+                btnEl: btnTodo
+            }));
+            actions.append(btnResume, btnTodo);
+        }
+
         // Obligatorio: las 3 comidas diarias NUNCA tienen botón de omitir ni eliminar
         if (item.tipo !== 'meal' && !isCarryOver && !item.isCarryOverFromPreviousDay) {
             if (estado !== 'completado' && estado !== 'omitido') {
@@ -28991,6 +29188,7 @@ async function cargarMealsVista({ silent = false } = {}) {
         mealsState.loading = false;
     }
 }
+const cargarMealsHoy = cargarMealsVista;
 
 function closeMealBreakConflictModal() {
     const modal = document.getElementById('mealBreakConflictModal');
