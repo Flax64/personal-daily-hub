@@ -363,6 +363,17 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         row.sleep_checkin_unanswered = Number(params[0]) || 0;
                         return finish(null, { affectedRows: 1 });
                     }
+                    if (normalized.startsWith('UPDATE RegistrosSleep SET hora_dormir = ?, es_desvelo = ?, tipo_registro = ?, sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?')) {
+                        const row = sleepInserts.find((s) => Number(s.id) === Number(params[4]));
+                        if (!row) return finish(null, { affectedRows: 0 });
+                        row.hora_dormir = params[0];
+                        row.es_desvelo = params[1];
+                        row.tipo_registro = params[2];
+                        row.sleep_checkin_active = 0;
+                        row.sleep_checkin_next_at = null;
+                        row.sleep_checkin_unanswered = Number(params[3]) || 0;
+                        return finish(null, { affectedRows: 1 });
+                    }
                     if (normalized.startsWith('UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?')) {
                         const row = sleepInserts.find((s) => Number(s.id) === Number(params[1]));
                         if (!row) return finish(null, { affectedRows: 0 });
@@ -657,6 +668,18 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     for (const val of reminderStatesMap.values()) {
                         if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             val.estado = 'dismissed';
+                        }
+                    }
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'sleep' AND clave_unica LIKE ?")) {
+                    const targetUid = Number(params[0]);
+                    const rawPattern = String(params[1] || '');
+                    const prefix = rawPattern.endsWith('%') ? rawPattern.slice(0, -1) : rawPattern;
+                    for (const [k, val] of Array.from(reminderStatesMap.entries())) {
+                        if (Number(val.usuario_id) === targetUid && val.tipo === 'sleep' && String(val.clave_unica || '').startsWith(prefix)) {
+                            reminderStatesMap.delete(k);
                         }
                     }
                     return finish(null, { affectedRows: 1 });

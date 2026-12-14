@@ -4430,6 +4430,8 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
 
         assert.ok(indexHtml.includes('id="setSleepCheckinIntervalMin"'));
         assert.ok(indexHtml.includes('id="setSleepCheckinMaxUnanswered"'));
+        assert.match(indexHtml, /id="setSleepCheckinMaxUnanswered"[^>]*value="2"/);
+        assert.strictEqual(serverI18n.DICTIONARIES.es['sleep.checkin_title'], '🌙 ¿Ya te dormiste?');
 
         // VM check de buildDesktopNotificationOptions para sleepCheckin
         const optStart = frontendJs.indexOf('function buildDesktopNotificationOptions(');

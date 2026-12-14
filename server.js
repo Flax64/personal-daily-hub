@@ -2242,7 +2242,7 @@ function normalizeSleepCheckinIntervalMinutes(val, fallback = 5) {
     return n;
 }
 
-function normalizeSleepCheckinMaxUnanswered(val, fallback = 3) {
+function normalizeSleepCheckinMaxUnanswered(val, fallback = 2) {
     if (val === undefined || val === null || val === '') return fallback;
     const n = Number(val);
     if (!Number.isInteger(n) || n < 0 || n > 24) return fallback;
@@ -2321,11 +2321,7 @@ function evaluateSleepCheckinReminders({
         ? Number(nowMs)
         : resolveLocalNowEpochMs(localNow, tz);
     const intervalMin = normalizeSleepCheckinIntervalMinutes(settings?.sleepCheckinIntervalMinutes, 5);
-    const maxUnanswered = normalizeSleepCheckinMaxUnanswered(settings?.sleepCheckinMaxUnanswered, 3);
-    const sleepReminderHhMm = HHMM_REGEX.test(String(settings?.sleepReminderTime || '').trim())
-        ? String(settings.sleepReminderTime).trim()
-        : '08:30';
-    const sleepStartMin = hhmmToMinutes(sleepReminderHhMm);
+    const maxUnanswered = normalizeSleepCheckinMaxUnanswered(settings?.sleepCheckinMaxUnanswered, 2);
     const candidates = [];
     const expired = [];
 
@@ -2339,34 +2335,41 @@ function evaluateSleepCheckinReminders({
         const nextCheckMs = parseServerDateTimeMs(nextAtStr);
         if (!Number.isFinite(nextCheckMs)) continue;
 
-        const sessionBaseMs = nextCheckMs - intervalMin * 60_000;
-        const baseParts = getLocalNowParts(tz, new Date(sessionBaseMs));
-        const wakeDateStr = baseParts.minutesOfDay < sleepStartMin
-            ? baseParts.dateStr
-            : shiftAgendaYmdDaysServer(baseParts.dateStr, 1);
-        const wakeBoundaryMs = zonedDateTimeToUtcMs(wakeDateStr, sleepReminderHhMm, tz, 0);
-        if (settings?.sleepReminderEnabled !== false && Number.isFinite(wakeBoundaryMs) && effectiveNowMs >= wakeBoundaryMs) {
-            if (row.id) {
-                expired.push({
-                    id: Number(row.id),
-                    reason: 'morning_wakeup_time',
-                    unanswered: maxUnanswered > 0 ? maxUnanswered : (Number(row.sleep_checkin_unanswered) || 0)
-                });
-            }
+        if (effectiveNowMs < nextCheckMs) {
             continue;
         }
 
-        if (effectiveNowMs < nextCheckMs) {
+        if ((effectiveNowMs - nextCheckMs) > 12 * 3600_000) {
+            if (row.id) {
+                expired.push({
+                    id: Number(row.id),
+                    reason: 'stale_12h',
+                    unanswered: Number(row.sleep_checkin_unanswered) || 0
+                });
+            }
             continue;
         }
 
         const stepIdx = Math.floor((effectiveNowMs - nextCheckMs) / (intervalMin * 60_000));
         if (maxUnanswered > 0 && stepIdx >= maxUnanswered) {
             if (row.id) {
+                const firstReminderHhMm = getLocalNowParts(tz, new Date(nextCheckMs)).hhmm;
+                const finalClassified = evaluateSleepClassification({
+                    tipoRegistro: row.tipo_registro || 'normal',
+                    horaDormir: firstReminderHhMm,
+                    horas: 0,
+                    isPendingWakeup: true,
+                    explicitEsDesvelo: false,
+                    hasExplicitDesvelo: false,
+                    settings
+                });
                 expired.push({
                     id: Number(row.id),
                     reason: 'max_unanswered',
-                    unanswered: maxUnanswered
+                    unanswered: maxUnanswered,
+                    firstReminderHhMm,
+                    esDesvelo: finalClassified.esDesvelo ? 1 : 0,
+                    tipoRegistro: finalClassified.tipoRegistro
                 });
             }
             continue;
@@ -2484,8 +2487,13 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
     const rawMotivo = String(req.body.motivoDesvelo ?? req.body.motivo_desvelo ?? '').trim();
     const hasExplicitDesvelo = req.body.esDesvelo !== undefined || req.body.es_desvelo !== undefined;
     const rawEsDesvelo = Boolean(req.body.esDesvelo ?? req.body.es_desvelo ?? false);
-    const rawCalidad = String(req.body.calidad || (rawTipo === 'desvelo_total' ? 'Bad' : '')).trim();
     const rawHoras = req.body.horas;
+    const isAllNighter = rawTipo === 'desvelo_total';
+    const isPendingWakeup = (rawTipo === 'normal' || rawTipo === 'desvelo_tarde')
+        && Boolean(rawHoraDormir)
+        && !rawHoraDespertar
+        && (rawHoras === undefined || rawHoras === '' || Number(rawHoras) === 0);
+    const rawCalidad = String(req.body.calidad || (isAllNighter ? 'Bad' : (isPendingWakeup ? 'Regular' : ''))).trim();
 
     if (!fecha || !FECHA_ISO_REGEX.test(fecha)) {
         return res.status(400).send('Invalid date (expected YYYY-MM-DD).');
@@ -2505,12 +2513,6 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
     if (!rawCalidad || !CALIDADES_SUENO_VALIDAS.has(rawCalidad)) {
         return res.status(400).send('Invalid sleep quality.');
     }
-
-    const isAllNighter = rawTipo === 'desvelo_total';
-    const isPendingWakeup = (rawTipo === 'normal' || rawTipo === 'desvelo_tarde')
-        && Boolean(rawHoraDormir)
-        && !rawHoraDespertar
-        && (rawHoras === undefined || rawHoras === '' || Number(rawHoras) === 0);
 
     let horasNum = rawHoras === undefined || rawHoras === '' ? 0 : Number(rawHoras);
     if (isAllNighter) {
@@ -2537,7 +2539,7 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
 
     const tz = settings?.timezone || 'America/Monterrey';
     const intervalMin = normalizeSleepCheckinIntervalMinutes(settings?.sleepCheckinIntervalMinutes, 5);
-    const shouldActivateSleepCheckin = rawTipo === 'normal'
+    const shouldActivateSleepCheckin = (rawTipo === 'normal' || rawTipo === 'desvelo_tarde')
         && isPendingWakeup
         && req.body.enableSleepCheckin !== false;
 
@@ -2547,27 +2549,23 @@ app.post('/api/insert-sleep', apiWriteLimiter.middleware, requireAdmin, requireN
         const bedtimeMs = zonedDateTimeToUtcMs(fecha, rawHoraDormir, tz, 0);
         let baseMs;
         if (hasExplicitNow) {
-            const explicitNowMs = resolveActionNowDate(req.body, tz).getTime();
-            baseMs = (Number.isFinite(bedtimeMs) && bedtimeMs > explicitNowMs && (bedtimeMs - explicitNowMs) <= 6 * 3600_000)
-                ? bedtimeMs
-                : explicitNowMs;
+            baseMs = resolveActionNowDate(req.body, tz).getTime();
+        } else if (req.body.enableSleepCheckin === true) {
+            baseMs = Date.now();
         } else {
             const realNowMs = Date.now();
-            const realNowParts = getLocalNowParts(tz, new Date(realNowMs));
-            const realTodayStr = realNowParts.dateStr;
-            if (fecha === realTodayStr && Number.isFinite(bedtimeMs) && realNowMs > bedtimeMs && (realNowMs - bedtimeMs) <= 6 * 3600_000) {
-                baseMs = realNowMs;
-            } else if (fecha === getDateStrDaysAgo(realTodayStr, 1) && hhmmToMinutes(rawHoraDormir) < 360 && realNowParts.minutesOfDay < 360) {
-                const shiftedMs = zonedDateTimeToUtcMs(realTodayStr, rawHoraDormir, tz, 0);
-                baseMs = Number.isFinite(shiftedMs) ? Math.max(shiftedMs, realNowMs) : realNowMs;
-            } else {
-                baseMs = Number.isFinite(bedtimeMs) ? bedtimeMs : realNowMs;
-            }
+            baseMs = (!Number.isFinite(bedtimeMs) || Math.abs(bedtimeMs - realNowMs) <= 36 * 3600_000)
+                ? realNowMs
+                : bedtimeMs;
         }
         checkinNextAtSql = formatMySqlDateTime(new Date(baseMs + intervalMin * 60_000));
         await dbQueryAsync(
             'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL WHERE sleep_checkin_active = 1',
             []
+        ).catch(() => {});
+        await dbQueryAsync(
+            "DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'sleep' AND clave_unica LIKE ?",
+            [req.user.id, 'sleep-checkin:%']
         ).catch(() => {});
     }
 
@@ -16868,7 +16866,7 @@ function getDefaultUserSettings() {
         sleepDesveloBedtimeTime: '01:00',
         sleepMinNormalHours: 7,
         sleepCheckinIntervalMinutes: 5,
-        sleepCheckinMaxUnanswered: 3,
+        sleepCheckinMaxUnanswered: 2,
         agendaRemindersEnabled: true,
         agendaNotifyEvents: true,
         agendaNotifyTasks: true,
@@ -17014,7 +17012,7 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
             ? Math.max(0, Math.min(60, Number(rest.habitEndingLeadMinutes)))
             : 5,
         sleepCheckinIntervalMinutes: normalizeSleepCheckinIntervalMinutes(rest.sleepCheckinIntervalMinutes, 5),
-        sleepCheckinMaxUnanswered: normalizeSleepCheckinMaxUnanswered(rest.sleepCheckinMaxUnanswered, 3),
+        sleepCheckinMaxUnanswered: normalizeSleepCheckinMaxUnanswered(rest.sleepCheckinMaxUnanswered, 2),
         uiLanguage: normalizeUiLang(rest.uiLanguage, 'en'),
         geminiApiKeyConfigured: hasUserKey || hasEnvKey,
         geminiKeySource: hasUserKey ? 'user' : (hasEnvKey ? 'server_env' : 'none'),
@@ -17252,7 +17250,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
             next.sleepCheckinMaxUnanswered = parsedMaxUn;
         }
     } else {
-        next.sleepCheckinMaxUnanswered = normalizeSleepCheckinMaxUnanswered(base.sleepCheckinMaxUnanswered, 3);
+        next.sleepCheckinMaxUnanswered = normalizeSleepCheckinMaxUnanswered(base.sleepCheckinMaxUnanswered, 2);
     }
 
     if (input.agendaLeadMinutes !== undefined) {
@@ -20645,7 +20643,11 @@ async function sendPhonePushViaNtfy({ settings, reminder, baseUrl = '', userId, 
     );
 
     if (reminder.type === 'sleep' && (reminder.sleepCheckin || String(reminder.key || '').startsWith('sleep-checkin:'))) {
-        const seqId = buildNtfySequenceId(`sleep-checkin-${reminder.refId || reminder.ackKey || reminder.key}`);
+        const stepSuffix = Number.isInteger(Number(reminder.stepIdx)) ? `-s${Number(reminder.stepIdx)}` : '';
+        const seqSource = reminder.refId
+            ? `sleep-checkin-${reminder.refId}${stepSuffix}`
+            : String(reminder.key || reminder.ackKey || '');
+        const seqId = buildNtfySequenceId(seqSource);
         if (seqId) {
             jsonPayload.sequence_id = seqId;
         }
@@ -21238,13 +21240,25 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
         uiLang
     });
     for (const exp of (sleepCheckinEval.expired || [])) {
-        await dbQueryAsync(
-            'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?',
-            [Number(exp.unanswered) || 0, Number(exp.id)]
-        ).catch(() => {});
+        if (exp.reason === 'max_unanswered' && exp.firstReminderHhMm) {
+            await dbQueryAsync(
+                'UPDATE RegistrosSleep SET hora_dormir = ?, es_desvelo = ?, tipo_registro = ?, sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?',
+                [exp.firstReminderHhMm, Number(exp.esDesvelo) ? 1 : 0, exp.tipoRegistro || 'normal', Number(exp.unanswered) || 0, Number(exp.id)]
+            ).catch(() => {});
+        } else {
+            await dbQueryAsync(
+                'UPDATE RegistrosSleep SET sleep_checkin_active = 0, sleep_checkin_next_at = NULL, sleep_checkin_unanswered = ? WHERE id = ?',
+                [Number(exp.unanswered) || 0, Number(exp.id)]
+            ).catch(() => {});
+        }
         await clearSleepCheckinReminders(dbQueryAsync, Number(exp.id), { userId: user.id });
         const targetSleepRow = (Array.isArray(sleepRows) ? sleepRows : []).find((r) => Number(r?.id) === Number(exp.id));
         if (targetSleepRow) {
+            if (exp.reason === 'max_unanswered' && exp.firstReminderHhMm) {
+                targetSleepRow.hora_dormir = exp.firstReminderHhMm;
+                targetSleepRow.es_desvelo = Number(exp.esDesvelo) ? 1 : 0;
+                targetSleepRow.tipo_registro = exp.tipoRegistro || 'normal';
+            }
             targetSleepRow.sleep_checkin_active = 0;
             targetSleepRow.sleep_checkin_next_at = null;
             targetSleepRow.sleep_checkin_unanswered = Number(exp.unanswered) || 0;
@@ -21344,11 +21358,21 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             : null;
 
         const allowNtfyForCandidate = effNtfy.enabled && Boolean(effNtfy.topic) &&
-            (candidate.type !== 'agenda' || settings.ntfyRemindersEnabled !== false);
+            (candidate.sleepCheckin || candidate.type !== 'agenda' || settings.ntfyRemindersEnabled !== false);
+
+        if (candidate.sleepCheckin && shouldMarkPush && dispatchPush && !allowNtfyForCandidate) {
+            console.warn('[SLEEP_CHECKIN_NTFY] Push omitido: ntfy desactivado o topic vacío', {
+                userId: user.id,
+                refId: candidate.refId,
+                key: candidate.key,
+                ntfyEnabled: effNtfy.enabled,
+                hasTopic: Boolean(effNtfy.topic)
+            });
+        }
 
         if (shouldMarkPush && dispatchPush && allowNtfyForCandidate) {
             try {
-                await sendPhonePushViaNtfy({
+                const pushRes = await sendPhonePushViaNtfy({
                     settings,
                     reminder: candidate,
                     baseUrl,
@@ -21356,8 +21380,17 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
                     lang: uiLang
                 });
                 pushSentAtSql = formatMySqlDateTime(new Date(nowMs));
+                if (candidate.sleepCheckin) {
+                    console.info('[SLEEP_CHECKIN_NTFY] Push enviado', {
+                        userId: user.id,
+                        refId: candidate.refId,
+                        key: candidate.key,
+                        stepIdx: candidate.stepIdx,
+                        skipped: Boolean(pushRes?.skipped)
+                    });
+                }
             } catch (pushErr) {
-                console.error('[PHONE_PUSH_ERROR]', pushErr.message);
+                console.error(candidate.sleepCheckin ? '[SLEEP_CHECKIN_NTFY]' : '[PHONE_PUSH_ERROR]', pushErr.message);
             }
         }
 
