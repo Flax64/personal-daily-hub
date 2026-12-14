@@ -5535,4 +5535,108 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             }
         }
     });
+
+    it('agendaHideCompleted inicia en false y persiste entre logout y re-login por usuario', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        const backupSettings = userSettingsMap.has(1) ? { ...userSettingsMap.get(1) } : undefined;
+
+        try {
+            userSettingsMap.delete(1);
+            assert.strictEqual(srv.getDefaultUserSettings().agendaHideCompleted, false);
+
+            // 1. Verificar default false en GET /api/settings
+            const defGetRes = await request({
+                port,
+                method: 'GET',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(defGetRes.status, 200);
+            assert.strictEqual(JSON.parse(defGetRes.body).settings.agendaHideCompleted, false);
+
+            // 2. Iniciar sesión dedicada para no invalidar adminCookie compartida
+            const login1Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/auth/login',
+                body: { email: 'admin@example.com', password: 'ClavePrueba2026!' }
+            });
+            assert.strictEqual(login1Res.status, 200);
+            const tok1Match = (login1Res.headers['set-cookie'] || []).join('; ').match(/mt_session=([^;]+)/);
+            assert.ok(tok1Match, 'Debe entregar cookie mt_session al iniciar sesión 1');
+            const sess1Cookie = `mt_session=${tok1Match[1]}`;
+
+            // 3. Guardar agendaHideCompleted: true y verificar respuesta
+            const putTrueRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: sess1Cookie },
+                body: { agendaHideCompleted: true }
+            });
+            assert.strictEqual(putTrueRes.status, 200);
+            assert.strictEqual(JSON.parse(putTrueRes.body).settings.agendaHideCompleted, true);
+
+            // 4. Cerrar sesión y confirmar que la cookie cerrada queda rechazada (401)
+            const logoutRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/auth/logout',
+                headers: { Cookie: sess1Cookie }
+            });
+            assert.strictEqual(logoutRes.status, 200);
+            const afterLogoutGet = await request({
+                port,
+                method: 'GET',
+                reqPath: '/api/settings',
+                headers: { Cookie: sess1Cookie }
+            });
+            assert.strictEqual(afterLogoutGet.status, 401);
+
+            // 5. Volver a iniciar sesión y comprobar que persiste agendaHideCompleted: true
+            const login2Res = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/auth/login',
+                body: { email: 'admin@example.com', password: 'ClavePrueba2026!' }
+            });
+            assert.strictEqual(login2Res.status, 200);
+            const tok2Match = (login2Res.headers['set-cookie'] || []).join('; ').match(/mt_session=([^;]+)/);
+            assert.ok(tok2Match, 'Debe entregar cookie mt_session al iniciar sesión 2');
+            const sess2Cookie = `mt_session=${tok2Match[1]}`;
+
+            const persistedGetRes = await request({
+                port,
+                method: 'GET',
+                reqPath: '/api/settings',
+                headers: { Cookie: sess2Cookie }
+            });
+            assert.strictEqual(persistedGetRes.status, 200);
+            assert.strictEqual(JSON.parse(persistedGetRes.body).settings.agendaHideCompleted, true);
+
+            // 6. Restaurar agendaHideCompleted: false
+            const putFalseRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: sess2Cookie },
+                body: { agendaHideCompleted: false }
+            });
+            assert.strictEqual(putFalseRes.status, 200);
+            assert.strictEqual(JSON.parse(putFalseRes.body).settings.agendaHideCompleted, false);
+
+            await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/auth/logout',
+                headers: { Cookie: sess2Cookie }
+            });
+        } finally {
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
 };

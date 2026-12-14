@@ -2451,7 +2451,14 @@
         ['Could not update bedtime.', 'No se pudo actualizar la hora de dormir.'],
         ['Bedtime updated +5 min.', 'Hora de dormir actualizada +5 min.'],
         ['Could not stop check-in alerts.', 'No se pudieron detener los avisos.'],
-        ['Sleep check-ins stopped.', 'Avisos de sueño detenidos.']
+        ['Sleep check-ins stopped.', 'Avisos de sueño detenidos.'],
+        ['👁️‍🗨️ Hide Completed', '👁️‍🗨️ Ocultar completadas'],
+        ['Hide Completed', 'Ocultar completadas'],
+        ['👁️ Show Completed', '👁️ Mostrar completadas'],
+        ['Show Completed', 'Mostrar completadas'],
+        ['Hide or show completed activities in Weekly Agenda', 'Ocultar o mostrar actividades completadas en Agenda Semanal'],
+        ['Hide completed activities in Agenda by default', 'Ocultar actividades completadas en Agenda por defecto'],
+        ['Could not save Agenda completed filter preference.', 'No se pudo guardar la preferencia de filtro de completadas en Agenda.']
     ];
 
     var EN_FROM_KEY = new Map();

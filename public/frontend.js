@@ -13111,6 +13111,66 @@ const AGENDA_DIAS = [
     { key: 'dom', nombre: 'Sunday', corto: 'Sun', offset: 6 }
 ];
 
+function getAgendaHideCompletedStorageKey() {
+    const uid = currentUser && currentUser.id ? `_u${currentUser.id}` : '';
+    return `pdh_agenda_hide_completed${uid}`;
+}
+
+function readCachedAgendaHideCompleted() {
+    try {
+        if (typeof localStorage === 'undefined') return false;
+        const userKey = getAgendaHideCompletedStorageKey();
+        const userVal = localStorage.getItem(userKey);
+        if (userVal === '1' || userVal === 'true') return true;
+        if (userVal === '0' || userVal === 'false') return false;
+        if (userKey !== 'pdh_agenda_hide_completed') {
+            const fallbackVal = localStorage.getItem('pdh_agenda_hide_completed');
+            if (fallbackVal === '1' || fallbackVal === 'true') return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+function writeCachedAgendaHideCompleted(hidden) {
+    try {
+        if (typeof localStorage === 'undefined') return;
+        const str = hidden ? '1' : '0';
+        localStorage.setItem(getAgendaHideCompletedStorageKey(), str);
+        localStorage.setItem('pdh_agenda_hide_completed', str);
+    } catch (_) {}
+}
+
+function isAgendaCompletedHiddenItem(item) {
+    return Boolean(item && getAgendaItemStatus(item) === 'done');
+}
+
+function isRoutineCompletedHiddenEntry(entry) {
+    return Boolean(entry && String(entry.estado || '').trim().toLowerCase() === 'completado');
+}
+
+let agendaHideCompletedLastHiddenCount = 0;
+let agendaHideCompletedSaveSeq = 0;
+
+function updateAgendaCompletedToggleBtnUI(hiddenCount = agendaHideCompletedLastHiddenCount) {
+    agendaHideCompletedLastHiddenCount = Math.max(0, Number(hiddenCount) || 0);
+    const btn = document.getElementById('btnToggleAgendaCompleted');
+    if (!btn) return;
+    const hideDone = Boolean(agendaState.hideCompleted);
+    btn.classList.toggle('active', hideDone);
+    btn.setAttribute('aria-pressed', hideDone ? 'true' : 'false');
+    btn.title = tUi(
+        'Hide or show completed activities in Weekly Agenda',
+        'Ocultar o mostrar actividades completadas en Agenda Semanal'
+    );
+    if (hideDone) {
+        btn.textContent = agendaHideCompletedLastHiddenCount > 0
+            ? `${tUi('👁️ Show Completed', '👁️ Mostrar completadas')} (${agendaHideCompletedLastHiddenCount})`
+            : tUi('👁️ Show Completed', '👁️ Mostrar completadas');
+    } else {
+        btn.textContent = tUi('👁️‍🗨️ Hide Completed', '👁️‍🗨️ Ocultar completadas');
+    }
+}
+
 const agendaState = {
     weekOffset: 0,
     showWeekend: true,
@@ -13121,6 +13181,7 @@ const agendaState = {
     filterType: 'all',
     filterCourse: '',
     showFixedRoutine: true,
+    hideCompleted: readCachedAgendaHideCompleted(),
     items: [],
     workoutItems: [],
     mealBreakItems: [],
@@ -14576,6 +14637,39 @@ function renderAgendaBoard() {
     const isUnifiedLayout = agendaState.layoutMode === 'unified';
     const isDayLayout = agendaState.layoutMode === 'day';
     const isSingleDayLayout = isDayLayout || isUnifiedLayout;
+    const hideDone = Boolean(agendaState.hideCompleted);
+    const renderableItems = hideDone ? filteredItems.filter(i => !isAgendaCompletedHiddenItem(i)) : filteredItems;
+    const filterRenderableRoutine = (entries) => (
+        hideDone ? entries.filter(e => !isRoutineCompletedHiddenEntry(e)) : entries
+    );
+    const activeDayForCount = diasVisibles.find(d => d.fecha === agendaState.selectedDate) || diasVisibles[0];
+    let hiddenCompletedCount = 0;
+    if (isSingleDayLayout && activeDayForCount) {
+        const activeDayRoutine = normalizeAgendaFixedRoutineEntriesForDate(activeDayForCount.fecha, hoyStr);
+        const hiddenAgendaCount = filteredItems.filter((i) => {
+            if (i.fecha !== activeDayForCount.fecha) return false;
+            const isUni = (i.categoria || 'personal') === 'universidad';
+            return (isUni ? showSchoolSection : showPersonalSection) && isAgendaCompletedHiddenItem(i);
+        }).length;
+        const hiddenRoutineCount = (isUnifiedLayout || showPersonalSection)
+            ? [...activeDayRoutine.carryOverEntries, ...activeDayRoutine.dayRoutineEntries].filter(isRoutineCompletedHiddenEntry).length
+            : 0;
+        hiddenCompletedCount = hiddenAgendaCount + hiddenRoutineCount;
+    } else {
+        const hiddenAgendaCount = visibleItems.filter((i) => {
+            const isUni = (i.categoria || 'personal') === 'universidad';
+            return (isUni ? showSchoolSection : showPersonalSection) && isAgendaCompletedHiddenItem(i);
+        }).length;
+        const hiddenRoutineCount = showPersonalSection
+            ? diasVisibles.reduce((acc, d) => {
+                const r = normalizeAgendaFixedRoutineEntriesForDate(d.fecha, hoyStr);
+                return acc + r.dayRoutineEntries.filter(isRoutineCompletedHiddenEntry).length;
+            }, 0)
+            : 0;
+        hiddenCompletedCount = hiddenAgendaCount + hiddenRoutineCount;
+    }
+    updateAgendaCompletedToggleBtnUI(hiddenCompletedCount);
+
     dayTabs.hidden = !isSingleDayLayout;
     dayBoard.hidden = !isSingleDayLayout;
     if (gridSections) {
@@ -14615,13 +14709,13 @@ function renderAgendaBoard() {
         dayTabs.style.setProperty('--agenda-cols', String(diasVisibles.length));
         dayTabs.classList.toggle('cols-5', diasVisibles.length === 5);
         diasVisibles.forEach(dia => {
-            const agendaCount = filteredItems.filter(i => {
+            const agendaCount = renderableItems.filter(i => {
                 if (i.fecha !== dia.fecha) return false;
                 const isUni = (i.categoria || 'personal') === 'universidad';
                 return isUni ? showSchoolSection : showPersonalSection;
             }).length;
             const { dayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(dia.fecha, hoyStr);
-            const count = agendaCount + dayRoutineEntries.length;
+            const count = agendaCount + filterRenderableRoutine(dayRoutineEntries).length;
             const dayShortLoc = (window.DailyHubI18n && typeof window.DailyHubI18n.agendaDayName === 'function')
                 ? window.DailyHubI18n.agendaDayName(dia.nombre, true)
                 : dia.corto;
@@ -14647,7 +14741,9 @@ function renderAgendaBoard() {
 
         dayBoard.innerHTML = '';
         const activeDay = diasVisibles.find(d => d.fecha === agendaState.selectedDate) || diasVisibles[0];
-        const { carryOverEntries, dayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(activeDay.fecha, hoyStr);
+        const { carryOverEntries: rawCarryOverEntries, dayRoutineEntries: rawDayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(activeDay.fecha, hoyStr);
+        const carryOverEntries = filterRenderableRoutine(rawCarryOverEntries);
+        const dayRoutineEntries = filterRenderableRoutine(rawDayRoutineEntries);
 
         if (carryOverEntries.length > 0) {
             const carryWrap = document.createElement('div');
@@ -14670,7 +14766,7 @@ function renderAgendaBoard() {
             const unifiedSection = document.createElement('div');
             unifiedSection.className = 'agenda-unified-section';
 
-            const dayAgendaEntries = filteredItems.filter((i) => {
+            const dayAgendaEntries = renderableItems.filter((i) => {
                 if (i.fecha !== activeDay.fecha) return false;
                 const isUni = (i.categoria || 'personal') === 'universidad';
                 return isUni ? showSchoolSection : showPersonalSection;
@@ -14734,7 +14830,7 @@ function renderAgendaBoard() {
 
         // 1B. DAY VIEW (Split: Personal Morning/Afternoon/Night + Fixed Routine inside slots + School/University below)
         if (showPersonalSection) {
-            const dayPersonalItems = filteredItems.filter(
+            const dayPersonalItems = renderableItems.filter(
                 i => i.fecha === activeDay.fecha && (i.categoria || 'personal') !== 'universidad'
             );
             const personalWrap = document.createElement('div');
@@ -14818,7 +14914,7 @@ function renderAgendaBoard() {
 
         if (showSchoolSection) {
             const daySchoolItems = sortAgendaItemsByTime(
-                filteredItems.filter(
+                renderableItems.filter(
                     i => i.fecha === activeDay.fecha && (i.categoria || 'personal') === 'universidad'
                 )
             );
@@ -14936,7 +15032,7 @@ function renderAgendaBoard() {
                 const list = document.createElement('div');
                 list.className = 'agenda-items-list';
 
-                const cellAgenda = filteredItems
+                const cellAgenda = renderableItems
                     .filter(
                         i => i.fecha === dia.fecha
                             && (i.categoria || 'personal') !== 'universidad'
@@ -14944,9 +15040,9 @@ function renderAgendaBoard() {
                     )
                     .map(i => ({ entryType: 'agenda', hora: i.hora, id: i.id, raw: i }));
 
-                const { carryOverEntries, dayRoutineEntries } = normalizeAgendaFixedRoutineEntriesForDate(dia.fecha, hoyStr);
-                const cellRoutine = dayRoutineEntries.filter(r => resolveAgendaRoutinePersonalBlock(r.hora) === bloque.id);
-                const extraCarry = bloque.id === 'manana' ? carryOverEntries : [];
+                const { carryOverEntries: rawCellCarry, dayRoutineEntries: rawCellRoutine } = normalizeAgendaFixedRoutineEntriesForDate(dia.fecha, hoyStr);
+                const cellRoutine = filterRenderableRoutine(rawCellRoutine).filter(r => resolveAgendaRoutinePersonalBlock(r.hora) === bloque.id);
+                const extraCarry = bloque.id === 'manana' ? filterRenderableRoutine(rawCellCarry) : [];
                 const cellMixed = sortMixedEntriesByTime([...extraCarry, ...cellAgenda, ...cellRoutine]);
 
                 cellMixed.forEach(entry => {
@@ -15002,7 +15098,7 @@ function renderAgendaBoard() {
                 list.className = 'agenda-items-list';
 
                 const schoolDayItems = sortAgendaItemsByTime(
-                    filteredItems.filter(
+                    renderableItems.filter(
                         i => i.fecha === dia.fecha && (i.categoria || 'personal') === 'universidad'
                     )
                 );
@@ -17338,6 +17434,61 @@ if (agendaForm) {
         btnToggleFixedRoutine.addEventListener('click', () => {
             agendaState.showFixedRoutine = agendaState.showFixedRoutine === false;
             renderAgendaBoard();
+        });
+    }
+
+    const btnToggleCompleted = document.getElementById('btnToggleAgendaCompleted');
+    if (btnToggleCompleted) {
+        btnToggleCompleted.addEventListener('click', async () => {
+            const prevVal = Boolean(agendaState.hideCompleted);
+            const nextVal = !prevVal;
+            agendaState.hideCompleted = nextVal;
+            writeCachedAgendaHideCompleted(nextVal);
+            if (currentSettings && typeof currentSettings === 'object') {
+                currentSettings.agendaHideCompleted = nextVal;
+            }
+            const setHideEl = document.getElementById('setAgendaHideCompleted');
+            if (setHideEl) {
+                setHideEl.checked = nextVal;
+            }
+            renderAgendaBoard();
+
+            if (currentUser && currentUser.rol === 'psiquiatra') {
+                return;
+            }
+            const reqSeq = ++agendaHideCompletedSaveSeq;
+            try {
+                const res = await fetch('/api/settings', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ agendaHideCompleted: nextVal })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    throw new Error(data.error || `HTTP ${res.status}`);
+                }
+                if (reqSeq === agendaHideCompletedSaveSeq && data.settings) {
+                    currentSettings = data.settings;
+                }
+            } catch (_) {
+                if (reqSeq === agendaHideCompletedSaveSeq) {
+                    agendaState.hideCompleted = prevVal;
+                    writeCachedAgendaHideCompleted(prevVal);
+                    if (currentSettings && typeof currentSettings === 'object') {
+                        currentSettings.agendaHideCompleted = prevVal;
+                    }
+                    if (setHideEl) {
+                        setHideEl.checked = prevVal;
+                    }
+                    renderAgendaBoard();
+                }
+                if (typeof showToast === 'function') {
+                    showToast('err', tUi(
+                        'Could not save Agenda completed filter preference.',
+                        'No se pudo guardar la preferencia de filtro de completadas en Agenda.'
+                    ));
+                }
+            }
         });
     }
 
@@ -20874,6 +21025,19 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
             agendaState.showWeekend = settings.agendaShowWeekend;
         }
     }
+    if (typeof settings.agendaHideCompleted === 'boolean') {
+        const nextHide = settings.agendaHideCompleted;
+        const hideChanged = agendaState.hideCompleted !== nextHide;
+        agendaState.hideCompleted = nextHide;
+        writeCachedAgendaHideCompleted(nextHide);
+        const setHideEl = document.getElementById('setAgendaHideCompleted');
+        if (setHideEl) {
+            setHideEl.checked = nextHide;
+        }
+        if (hideChanged && !shouldSyncLayout && !syncAgendaDefaults) {
+            renderAgendaBoard();
+        }
+    }
     if (shouldSyncLayout) {
         hasInitializedAgendaLayoutFromSettings = true;
         lastSyncedDefaultAgendaLayout = nextDefaultLayout;
@@ -21272,6 +21436,7 @@ function populateSettingsForm(settings = {}) {
     setVal('setYoutubePlatformMode', getYouTubePlatformMode());
     setVal('setTimezone', settings.timezone || 'America/Monterrey');
     setCheck('setShowWeekend', settings.agendaShowWeekend !== false);
+    setCheck('setAgendaHideCompleted', Boolean(settings.agendaHideCompleted));
     if (document.getElementById('setUiLanguage')) {
         const uiLangVal = (window.DailyHubI18n && typeof window.DailyHubI18n.getLang === 'function')
             ? window.DailyHubI18n.getLang()
@@ -21462,6 +21627,7 @@ function collectSettingsFormPayload() {
         youtubePlatformMode: document.getElementById('setYoutubePlatformMode')?.value || 'auto',
         timezone: String(document.getElementById('setTimezone')?.value || 'America/Monterrey').trim(),
         agendaShowWeekend: Boolean(document.getElementById('setShowWeekend')?.checked),
+        agendaHideCompleted: Boolean(document.getElementById('setAgendaHideCompleted')?.checked),
         uiLanguage: (window.DailyHubI18n && typeof window.DailyHubI18n.getLang === 'function')
             ? window.DailyHubI18n.getLang()
             : (document.getElementById('setUiLanguage')?.value === 'es' ? 'es' : 'en')
@@ -27008,6 +27174,10 @@ function refreshDynamicLanguageViews(forcedLang = '') {
     }
     if (typeof renderMealsScheduleCardUI === 'function') {
         renderMealsScheduleCardUI();
+    }
+
+    if (typeof updateAgendaCompletedToggleBtnUI === 'function') {
+        updateAgendaCompletedToggleBtnUI();
     }
 
     if (activeViewEl) {

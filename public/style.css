@@ -15519,4 +15519,20 @@ body.agenda-dragging-active {
     .habit-row-actions > button {
         flex: 1 1 auto;
     }
+
+    #btnToggleAgendaCompleted {
+        flex: 0 1 auto;
+        font-size: 0.78rem;
+        padding: 6px 11px;
+    }
+}
+
+#btnToggleAgendaCompleted {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }

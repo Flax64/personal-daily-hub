@@ -16847,6 +16847,7 @@ function getDefaultUserSettings() {
         defaultAgendaCategory: 'all',
         defaultAgendaLayout: 'auto',
         agendaShowWeekend: true,
+        agendaHideCompleted: false,
         timezone: process.env.TZ || 'America/Monterrey',
         publicBaseUrl: '',
         youtubePlatformMode: 'auto',
@@ -16972,6 +16973,7 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
     const workoutDefaultDur = resolveWorkoutDefaultDuration(rest.workoutDefaultDurationMin, 60);
     return {
         ...rest,
+        agendaHideCompleted: Boolean(rest.agendaHideCompleted),
         ntfyRemindersEnabled: rest.ntfyRemindersEnabled !== false,
         agendaRepeatIntervalMinutes: Number.isInteger(Number(rest.agendaRepeatIntervalMinutes))
             ? Math.max(0, Math.min(60, Number(rest.agendaRepeatIntervalMinutes)))
@@ -17079,6 +17081,7 @@ function validateTimeZoneName(rawTz, fallbackTz) {
 function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings(), options = {}) {
     const next = { ...base };
     next.uiLanguage = normalizeUiLang(base.uiLanguage, 'en');
+    next.agendaHideCompleted = Boolean(base.agendaHideCompleted);
     next.workoutRemindersEnabled = Boolean(base.workoutRemindersEnabled);
     next.workoutRemindersPaused = Boolean(base.workoutRemindersPaused);
     next.workoutDefaultDurationMin = resolveWorkoutDefaultDuration(base.workoutDefaultDurationMin, 60);
@@ -17121,6 +17124,7 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
 
     const boolKeys = [
         'agendaShowWeekend',
+        'agendaHideCompleted',
         'phoneNotificationsEnabled',
         'ntfyRemindersEnabled',
         'desktopNotificationsEnabled',
