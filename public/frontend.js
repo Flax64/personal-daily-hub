@@ -4943,7 +4943,10 @@ if (formSleep) {
         const sleepTime = (sleepTimeInput?.value || '').trim();
         const stillAwake = !isNap && tipoRegistro !== 'desvelo_total' && Boolean(stillAwakeCheck?.checked);
         const wakeupTime = stillAwake || tipoRegistro === 'desvelo_total' ? '' : (wakeupTimeInput?.value || '').trim();
-        const quality = qualitySelect ? qualitySelect.value : '';
+        let quality = qualitySelect ? qualitySelect.value : '';
+        if (stillAwake && !quality) {
+            quality = 'Regular';
+        }
         const esDesvelo = isNap
             ? false
             : (tipoRegistro === 'desvelo_total'
@@ -4957,7 +4960,7 @@ if (formSleep) {
             return;
         }
         if (tipoRegistro !== 'desvelo_total') {
-            if (!sleepTime || (!stillAwake && !wakeupTime) || !quality) {
+            if (!sleepTime || (!stillAwake && (!wakeupTime || !quality))) {
                 setInlineBanner('sleepStatusBanner', 'err', 'Please fill in bedtime, wake-up time (or check "Going to sleep just now"), and rest quality.');
                 return;
             }
@@ -4977,9 +4980,7 @@ if (formSleep) {
 
         const finalTipoRegistro = isNap
             ? 'siesta'
-            : (tipoRegistro === 'normal' && stillAwake
-                ? 'normal'
-                : (tipoRegistro === 'normal' && esDesvelo ? 'desvelo_tarde' : tipoRegistro));
+            : ((tipoRegistro === 'normal' || tipoRegistro === 'desvelo_tarde') && esDesvelo ? 'desvelo_tarde' : tipoRegistro);
 
         const datos = {
             fecha,
@@ -4990,7 +4991,7 @@ if (formSleep) {
             esDesvelo,
             tipoRegistro: finalTipoRegistro,
             motivoDesvelo,
-            ...(tipoRegistro === 'normal' && stillAwake ? { enableSleepCheckin: true } : {})
+            ...(stillAwake ? { enableSleepCheckin: true } : {})
         };
 
         const sleepSignature = `${editingSleepSessionId || 'new'}|${fecha}|${sleepTime}|${wakeupTime}|${horas}|${quality}|${datos.tipoRegistro}|${esDesvelo ? 1 : 0}|${motivoDesvelo}`;
@@ -21200,7 +21201,7 @@ function populateSettingsForm(settings = {}) {
     setVal('setSleepDesveloBedtimeTime', settings.sleepDesveloBedtimeTime || '01:00');
     setVal('setSleepMinNormalHours', settings.sleepMinNormalHours ?? 7);
     setVal('setSleepCheckinIntervalMin', settings.sleepCheckinIntervalMinutes ?? 5);
-    setVal('setSleepCheckinMaxUnanswered', settings.sleepCheckinMaxUnanswered ?? 3);
+    setVal('setSleepCheckinMaxUnanswered', settings.sleepCheckinMaxUnanswered ?? 2);
 
     setCheck('setAgendaRemEnabled', settings.agendaRemindersEnabled !== false);
     setCheck('setAgendaEvents', settings.agendaNotifyEvents !== false);
@@ -21387,7 +21388,7 @@ function collectSettingsFormPayload() {
         sleepCheckinMaxUnanswered: (() => {
             const rawVal = document.getElementById('setSleepCheckinMaxUnanswered')?.value;
             const parsed = Number(rawVal);
-            return Number.isInteger(parsed) && parsed >= 0 && parsed <= 24 ? parsed : 3;
+            return Number.isInteger(parsed) && parsed >= 0 && parsed <= 24 ? parsed : 2;
         })(),
 
         agendaRemindersEnabled: Boolean(document.getElementById('setAgendaRemEnabled')?.checked),
