@@ -2712,6 +2712,7 @@
                             </div>
                             <div class="agenda-filter-group" role="group" aria-label="Routine overlay filter">
                                 <button type="button" class="agenda-filter-pill active" id="btnToggleAgendaFixedRoutine" aria-pressed="true" title="Show or hide Meals, Breaks, Naps, and Workouts in Agenda">Routine (Meals, Breaks, Workout)</button>
+                                <button type="button" class="agenda-filter-pill" id="btnToggleAgendaCompleted" aria-pressed="false" title="Hide or show completed activities in Weekly Agenda">👁️‍🗨️ Hide Completed</button>
                             </div>
                             <div class="agenda-filter-group agenda-course-filter-group" id="agendaCourseFilterGroup">
                                 <label class="sr-only" for="agendaCourseFilter">Class filter</label>
@@ -3953,6 +3954,10 @@
                             <label class="switch-row">
                                 <input type="checkbox" id="setShowWeekend" checked>
                                 <span>Include Saturday &amp; Sunday in Weekly Agenda by default</span>
+                            </label>
+                            <label class="switch-row">
+                                <input type="checkbox" id="setAgendaHideCompleted">
+                                <span>Hide completed activities in Agenda by default</span>
                             </label>
 
                             <div class="e2ee-key-box">

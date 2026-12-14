@@ -4471,4 +4471,63 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(i18nJs.includes("['No (Still awake)', 'No (Sigo despierto)']"));
         assert.ok(i18nJs.includes("['Stop alerts', 'Detener avisos']"));
     });
+
+    it('Agenda Semanal tiene toggle alternable #btnToggleAgendaCompleted, filtro visual en las 3 vistas y preferencia persistida EN/ES', () => {
+        const indexHtml = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+        const frontendJs = fs.readFileSync(path.join(ROOT, 'public', 'frontend.js'), 'utf8');
+        const i18nJs = fs.readFileSync(path.join(ROOT, 'public', 'i18n.js'), 'utf8');
+        const styleCss = fs.readFileSync(path.join(ROOT, 'public', 'style.css'), 'utf8');
+
+        const agendaViewIdx = indexHtml.indexOf('id="view-agenda"');
+        const settingsViewIdx = indexHtml.indexOf('id="view-settings"');
+        const toggleCompletedIdx = indexHtml.indexOf('id="btnToggleAgendaCompleted"');
+        const setHideIdx = indexHtml.indexOf('id="setAgendaHideCompleted"');
+
+        assert.ok(toggleCompletedIdx > agendaViewIdx && toggleCompletedIdx < settingsViewIdx, '#btnToggleAgendaCompleted debe vivir dentro de #view-agenda');
+        assert.ok(setHideIdx > settingsViewIdx, '#setAgendaHideCompleted debe vivir dentro de #view-settings');
+        assert.ok(styleCss.includes('#btnToggleAgendaCompleted'));
+
+        assert.ok(frontendJs.includes('hideCompleted: readCachedAgendaHideCompleted()'));
+        assert.ok(frontendJs.includes('body: JSON.stringify({ agendaHideCompleted: nextVal })'));
+        assert.ok(frontendJs.includes('const renderableItems = hideDone ? filteredItems.filter(i => !isAgendaCompletedHiddenItem(i)) : filteredItems;'));
+        assert.ok(frontendJs.includes('const filterRenderableRoutine = (entries) => ('));
+
+        // Verificar que renderAgendaBoard no muta agendaState.items al filtrar completadas
+        const renderStart = frontendJs.indexOf('function renderAgendaBoard(');
+        const renderEnd = frontendJs.indexOf('\nfunction ', renderStart + 30);
+        const renderBody = frontendJs.slice(renderStart, renderEnd);
+        assert.equal(/agendaState\.items\s*=/.test(renderBody), false, 'renderAgendaBoard no debe mutar agendaState.items');
+
+        // VM check para isAgendaCompletedHiddenItem e isRoutineCompletedHiddenEntry
+        const helperStart = frontendJs.indexOf('function getAgendaItemStatus(');
+        const helperEnd = frontendJs.indexOf('\nfunction ', helperStart + 25);
+        const getAgendaStatusSrc = frontendJs.slice(helperStart, helperEnd);
+        const filterHelperStart = frontendJs.indexOf('function isAgendaCompletedHiddenItem(');
+        const filterHelperEnd = frontendJs.indexOf('let agendaHideCompletedLastHiddenCount', filterHelperStart);
+        const filterHelperSrc = frontendJs.slice(filterHelperStart, filterHelperEnd);
+
+        const sb = {};
+        vm.runInNewContext(
+            `${getAgendaStatusSrc}\n${filterHelperSrc}\nthis.__isAgendaDone = isAgendaCompletedHiddenItem;\nthis.__isRoutineDone = isRoutineCompletedHiddenEntry;`,
+            sb
+        );
+        assert.strictEqual(sb.__isAgendaDone({ estado: 'done' }), true);
+        assert.strictEqual(sb.__isAgendaDone({ completada: 1 }), true);
+        assert.strictEqual(sb.__isAgendaDone({ estado: 'todo', completada: 0 }), false);
+        assert.strictEqual(sb.__isAgendaDone({ estado: 'in_progress', completada: 0 }), false);
+        assert.strictEqual(sb.__isAgendaDone({ estado: 'skipped', completada: 0 }), false);
+
+        assert.strictEqual(sb.__isRoutineDone({ estado: 'completado' }), true);
+        assert.strictEqual(sb.__isRoutineDone({ estado: 'programado' }), false);
+        assert.strictEqual(sb.__isRoutineDone({ estado: 'en_progreso' }), false);
+
+        // Paridad EN/ES y cero llaves duplicadas en PAIRS de public/i18n.js
+        for (const pair of [
+            "['👁️‍🗨️ Hide Completed', '👁️‍🗨️ Ocultar completadas']",
+            "['👁️ Show Completed', '👁️ Mostrar completadas']",
+            "['Hide completed activities in Agenda by default', 'Ocultar actividades completadas en Agenda por defecto']"
+        ]) {
+            assert.ok(i18nJs.includes(pair), `Falta par EN/ES en public/i18n.js: ${pair}`);
+        }
+    });
 });
