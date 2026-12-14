@@ -2441,7 +2441,17 @@
         ['Delete Habit?', '¿Eliminar hábito?'],
         ['Postpone Habit', 'Posponer Hábito'],
         ['Best', 'Mejor'],
-        ['days completed', 'días completados']
+        ['days completed', 'días completados'],
+        ['⏳ Going to sleep now (e.g. 10:30 PM or 2:00 AM) — log bedtime now, check every 5 min if you are asleep yet, and get a morning wake-up reminder', '⏳ Me voy durmiendo ahorita (ej. 10:30 PM o 2:00 AM) — guardar hora de dormir, preguntar cada 5 min si ya me dormí y recibir aviso matutino para despertar'],
+        ['Check-in every (min, "Going to sleep now"):', 'Preguntar cada (min, "Me voy durmiendo"):'],
+        ['Auto-stop check-ins after N unanswered (0 = until wake-up):', 'Auto-detener tras N avisos sin respuesta (0 = hasta despertar):'],
+        ['No (Still awake)', 'No (Sigo despierto)'],
+        ['Stop alerts', 'Detener avisos'],
+        ['No, still awake (+5 min)', 'No, sigo despierto (+5 min)'],
+        ['Could not update bedtime.', 'No se pudo actualizar la hora de dormir.'],
+        ['Bedtime updated +5 min.', 'Hora de dormir actualizada +5 min.'],
+        ['Could not stop check-in alerts.', 'No se pudieron detener los avisos.'],
+        ['Sleep check-ins stopped.', 'Avisos de sueño detenidos.']
     ];
 
     var EN_FROM_KEY = new Map();

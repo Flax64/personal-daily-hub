@@ -122,6 +122,7 @@ self.addEventListener('notificationclick', (event) => {
             ok: Boolean(res && res.ok),
             status: res ? res.status : 0,
             action: effectiveAction,
+            sleepCheckin: Boolean(data.sleepCheckin),
             reminderKey: data.key || '',
             targetView,
             targetDate: data.targetDate || null,

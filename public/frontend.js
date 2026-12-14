@@ -1769,6 +1769,9 @@ function attachDesktopNotificationSwMessageListener() {
                 }
             }
             if (typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
+            if (typeof cargarSuenoHoy === 'function' && (msg.sleepCheckin || msg.targetView === 'sueno' || document.querySelector('.app-view.active')?.id === 'view-sueno')) {
+                cargarSuenoHoy();
+            }
             if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
             if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
             if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
@@ -1821,7 +1824,14 @@ function buildDesktopNotificationOptions(reminder = {}) {
         habit: { start: 'start_habit', extend: 'extend_habit', complete: 'complete_habit', skip: 'skip_habit' }
     }[reminder.type];
 
-    if (reminder.type === 'word' || reminder.type === 'english') {
+    const isSleepCheckin = reminder.type === 'sleep' && (reminder.sleepCheckin || String(reminder.key || '').startsWith('sleep-checkin:'));
+
+    if (isSleepCheckin) {
+        actions.push({ action: 'sleep_not_asleep', title: tUi('No (Still awake)', 'No (Sigo despierto)') });
+        actionMap.sleep_not_asleep = { action: 'sleep_not_asleep', minutes: 0 };
+        actions.push({ action: 'sleep_checkin_stop', title: tUi('Stop alerts', 'Detener avisos') });
+        actionMap.sleep_checkin_stop = { action: 'sleep_checkin_stop', key: reminder.ackKey || reminder.key, minutes: 0 };
+    } else if (reminder.type === 'word' || reminder.type === 'english') {
         actions.push({ action: 'ack', title: tUi('✓ OK (Got it)', '✓ OK (Enterado)') });
         actionMap.ack = { action: 'ack', key: reminder.ackKey || reminder.key };
         actions.push({ action: 'snooze', title: `⏳ +${snoozeMin} min` });
@@ -1863,7 +1873,9 @@ function buildDesktopNotificationOptions(reminder = {}) {
 
     return {
         body: tServer(reminder.message || ''),
-        tag: String(reminder.key || `pdh-${Date.now()}`),
+        tag: isSleepCheckin
+            ? (reminder.refId ? `sleep-checkin-${reminder.refId}` : String(reminder.ackKey || reminder.key || `pdh-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '-'))
+            : String(reminder.key || `pdh-${Date.now()}`),
         renotify: true,
         requireInteraction: true,
         actions: actions.slice(0, maxActions),
@@ -1871,6 +1883,7 @@ function buildDesktopNotificationOptions(reminder = {}) {
             key: reminder.key || '',
             ackKey: reminder.ackKey || '',
             type: reminder.type || 'general',
+            sleepCheckin: Boolean(isSleepCheckin),
             refId: reminder.refId || null,
             workoutTargetId: reminder.workoutTargetId || null,
             mealTargetId: reminder.mealTargetId || null,
@@ -4265,9 +4278,67 @@ function buildSleepTodaySessionCard(r, labelPrefix) {
         card.appendChild(note);
     }
 
+    if (isPendingWake && Number(r.sleep_checkin_active) === 1 && r.hora_dormir) {
+        const chkInterval = Number(currentSettings?.sleepCheckinIntervalMinutes) || 5;
+        const checkinBadge = document.createElement('div');
+        checkinBadge.className = 'sleep-checkin-live-badge';
+        checkinBadge.textContent = tUi(
+            `⏳ Check every ${chkInterval} min · Bedtime: ${String(r.hora_dormir).slice(0, 5)}`,
+            `⏳ Revisión cada ${chkInterval} min · Hora dormir: ${String(r.hora_dormir).slice(0, 5)}`
+        );
+        card.appendChild(checkinBadge);
+    }
+
     if (r.id) {
         const actions = document.createElement('div');
         actions.className = 'sleep-today-actions';
+        if (isPendingWake && Number(r.sleep_checkin_active) === 1) {
+            const notAsleepBtn = document.createElement('button');
+            notAsleepBtn.type = 'button';
+            notAsleepBtn.className = 'agenda-chip-btn';
+            notAsleepBtn.textContent = tUi('No, still awake (+5 min)', 'No, sigo despierto (+5 min)');
+            notAsleepBtn.addEventListener('click', () => {
+                runWithButtonLock(notAsleepBtn, async () => {
+                    const res = await fetch(`/api/sleep/${r.id}/not-asleep`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({})
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        showToast('err', tServer(data?.message || data?.error || tUi('Could not update bedtime.', 'No se pudo actualizar la hora de dormir.')));
+                        return;
+                    }
+                    showToast('ok', tServer(data?.message || tUi('Bedtime updated +5 min.', 'Hora de dormir actualizada +5 min.')));
+                    cargarSuenoHoy();
+                    cargarRecordatoriosActivos();
+                }, { loadingText: '...' });
+            });
+            actions.appendChild(notAsleepBtn);
+
+            const stopBtn = document.createElement('button');
+            stopBtn.type = 'button';
+            stopBtn.className = 'btn-secondary btn-small';
+            stopBtn.textContent = tUi('Stop alerts', 'Detener avisos');
+            stopBtn.addEventListener('click', () => {
+                runWithButtonLock(stopBtn, async () => {
+                    const res = await fetch(`/api/sleep/${r.id}/checkin-stop`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({})
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        showToast('err', tServer(data?.message || data?.error || tUi('Could not stop check-in alerts.', 'No se pudieron detener los avisos.')));
+                        return;
+                    }
+                    showToast('ok', tServer(data?.message || tUi('Sleep check-ins stopped.', 'Avisos de sueño detenidos.')));
+                    cargarSuenoHoy();
+                    cargarRecordatoriosActivos();
+                }, { loadingText: '...' });
+            });
+            actions.appendChild(stopBtn);
+        }
         if (isPendingWake && typeof enterSleepWakeupCompletion === 'function') {
             const completeBtn = document.createElement('button');
             completeBtn.type = 'button';
@@ -4906,7 +4977,9 @@ if (formSleep) {
 
         const finalTipoRegistro = isNap
             ? 'siesta'
-            : (tipoRegistro === 'normal' && esDesvelo ? 'desvelo_tarde' : tipoRegistro);
+            : (tipoRegistro === 'normal' && stillAwake
+                ? 'normal'
+                : (tipoRegistro === 'normal' && esDesvelo ? 'desvelo_tarde' : tipoRegistro));
 
         const datos = {
             fecha,
@@ -4916,7 +4989,8 @@ if (formSleep) {
             horaDespertar: wakeupTime,
             esDesvelo,
             tipoRegistro: finalTipoRegistro,
-            motivoDesvelo
+            motivoDesvelo,
+            ...(tipoRegistro === 'normal' && stillAwake ? { enableSleepCheckin: true } : {})
         };
 
         const sleepSignature = `${editingSleepSessionId || 'new'}|${fecha}|${sleepTime}|${wakeupTime}|${horas}|${quality}|${datos.tipoRegistro}|${esDesvelo ? 1 : 0}|${motivoDesvelo}`;
@@ -20055,7 +20129,22 @@ function renderReminderTray(data) {
             (rType === 'habit' && (reminder.habitStage === 'ending' || reminder.habitStage === 'ended')) ||
             (rType === 'agenda' && (reminder.isDurationEndAlert || reminder.isDurationEndingAlert) && reminder.itemStatus === 'in_progress');
 
-        if (rType === 'word' || rType === 'english') {
+        const isSleepCheckinCard = rType === 'sleep' && (reminder.sleepCheckin || String(reminder.key || '').startsWith('sleep-checkin:'));
+        if (isSleepCheckinCard) {
+            const noBtn = document.createElement('button');
+            noBtn.type = 'button';
+            noBtn.className = 'reminder-btn done';
+            noBtn.textContent = tUi('No (Still awake)', 'No (Sigo despierto)');
+            noBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, 'sleep_not_asleep', 0, noBtn, card));
+            actions.appendChild(noBtn);
+
+            const stopBtn = document.createElement('button');
+            stopBtn.type = 'button';
+            stopBtn.className = 'reminder-btn';
+            stopBtn.textContent = tUi('Stop alerts', 'Detener avisos');
+            stopBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, 'sleep_checkin_stop', 0, stopBtn, card));
+            actions.appendChild(stopBtn);
+        } else if (rType === 'word' || rType === 'english') {
             const ackBtn = document.createElement('button');
             ackBtn.type = 'button';
             ackBtn.className = 'reminder-btn done';
@@ -20276,6 +20365,9 @@ function runUnifiedTrayAction(reminder, action, minutes = 0, triggerBtn = null, 
             if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
             if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
             if (typeof cargarHabitsVista === 'function') cargarHabitsVista({ silent: true });
+            if (typeof cargarSuenoHoy === 'function' && (rType === 'sleep' || document.querySelector('.app-view.active')?.id === 'view-sueno')) {
+                cargarSuenoHoy();
+            }
             if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
                 cargarInicioResumen();
             }
@@ -21107,6 +21199,8 @@ function populateSettingsForm(settings = {}) {
     setVal('setSleepTime', settings.sleepReminderTime || '08:30');
     setVal('setSleepDesveloBedtimeTime', settings.sleepDesveloBedtimeTime || '01:00');
     setVal('setSleepMinNormalHours', settings.sleepMinNormalHours ?? 7);
+    setVal('setSleepCheckinIntervalMin', settings.sleepCheckinIntervalMinutes ?? 5);
+    setVal('setSleepCheckinMaxUnanswered', settings.sleepCheckinMaxUnanswered ?? 3);
 
     setCheck('setAgendaRemEnabled', settings.agendaRemindersEnabled !== false);
     setCheck('setAgendaEvents', settings.agendaNotifyEvents !== false);
@@ -21285,6 +21379,16 @@ function collectSettingsFormPayload() {
         sleepReminderTime: String(document.getElementById('setSleepTime')?.value || '08:30').slice(0, 5),
         sleepDesveloBedtimeTime: String(document.getElementById('setSleepDesveloBedtimeTime')?.value || '01:00').slice(0, 5),
         sleepMinNormalHours: Number(document.getElementById('setSleepMinNormalHours')?.value ?? 7),
+        sleepCheckinIntervalMinutes: (() => {
+            const rawVal = document.getElementById('setSleepCheckinIntervalMin')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 1 && parsed <= 30 ? parsed : 5;
+        })(),
+        sleepCheckinMaxUnanswered: (() => {
+            const rawVal = document.getElementById('setSleepCheckinMaxUnanswered')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 0 && parsed <= 24 ? parsed : 3;
+        })(),
 
         agendaRemindersEnabled: Boolean(document.getElementById('setAgendaRemEnabled')?.checked),
         agendaNotifyEvents: Boolean(document.getElementById('setAgendaEvents')?.checked),
@@ -27331,6 +27435,7 @@ function applySyncScopesToActiveView(scopesToApply) {
         if (typeof cargarMoodsHoy === 'function') cargarMoodsHoy();
     } else if (activeViewId === 'view-sueno' && scopeSet.has('sleep')) {
         if (typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
+        if (currentUser.rol === 'admin' && typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
     } else if (activeViewId === 'view-workout' && (scopeSet.has('workout') || scopeSet.has('settings'))) {
         if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
     } else if (activeViewId === 'view-meals' && (scopeSet.has('meals') || scopeSet.has('settings'))) {

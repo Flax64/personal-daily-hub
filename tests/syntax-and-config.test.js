@@ -4403,4 +4403,70 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
             assert.ok(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string');
         }
     });
+
+    it('verifica check-in automático cada 5 min en Sueño (init.sql, server.js, frontend VM, sw-notifications.js y EN/ES)', () => {
+        const initSql = readText('init.sql');
+        const serverJs = readText('server.js');
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const swJs = readText('public/sw-notifications.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        for (const col of ['sleep_checkin_active', 'sleep_checkin_next_at', 'sleep_checkin_unanswered']) {
+            assert.ok(initSql.includes(col), `init.sql debe incluir ${col}`);
+            assert.ok(serverJs.includes(col), `server.js debe incluir ${col}`);
+        }
+        for (const fn of ['computeSleepNotAsleepUpdate', 'evaluateSleepCheckinReminders']) {
+            assert.ok(serverJs.includes(fn), `server.js debe definir y exportar ${fn}`);
+        }
+        assert.ok(serverJs.includes("'/api/sleep/:id/not-asleep'"));
+        assert.ok(serverJs.includes("'/api/sleep/:id/checkin-stop'"));
+
+        assert.ok(frontendJs.includes('sleep_not_asleep'));
+        assert.ok(frontendJs.includes('sleep_checkin_stop'));
+        assert.ok(frontendJs.includes('enableSleepCheckin'));
+        assert.ok(swJs.includes('sleepCheckin'));
+
+        assert.ok(indexHtml.includes('id="setSleepCheckinIntervalMin"'));
+        assert.ok(indexHtml.includes('id="setSleepCheckinMaxUnanswered"'));
+
+        // VM check de buildDesktopNotificationOptions para sleepCheckin
+        const optStart = frontendJs.indexOf('function buildDesktopNotificationOptions(');
+        const optEnd = frontendJs.indexOf('async function dispatchDesktopNotificationForReminder(');
+        const sb = {
+            currentSettings: { uiLanguage: 'es', notificationDefaultSnoozeMinutes: 15, notificationDefaultExtendMinutes: 10 },
+            Notification: function () {},
+            tUi: (en, es) => es || en,
+            tServer: (m) => String(m || '')
+        };
+        sb.Notification.maxActions = 2;
+        vm.runInNewContext(`${frontendJs.slice(optStart, optEnd)}\nthis.__build = buildDesktopNotificationOptions;`, sb);
+        const sleepOpts = sb.__build({
+            key: 'sleep-checkin:9:s0',
+            ackKey: 'sleep-checkin:9',
+            type: 'sleep',
+            sleepCheckin: true,
+            refId: 9,
+            message: 'Hora de dormir registrada: 23:30.'
+        });
+        assert.strictEqual(sleepOpts.tag, 'sleep-checkin-9');
+        assert.deepStrictEqual(Array.from(sleepOpts.actions.map((a) => a.action)), ['sleep_not_asleep', 'sleep_checkin_stop']);
+        assert.strictEqual(sleepOpts.data.sleepCheckin, true);
+
+        // Paridad EN/ES
+        for (const key of [
+            'action.sleep_not_asleep',
+            'action.sleep_checkin_stop',
+            'sleep.checkin_title',
+            'sleep.checkin_message',
+            'sleep.not_asleep_updated',
+            'sleep.checkin_stopped'
+        ]) {
+            assert.ok(serverI18n.DICTIONARIES.en[key], `Falta EN ${key}`);
+            assert.ok(serverI18n.DICTIONARIES.es[key], `Falta ES ${key}`);
+        }
+        assert.ok(i18nJs.includes("['No (Still awake)', 'No (Sigo despierto)']"));
+        assert.ok(i18nJs.includes("['Stop alerts', 'Detener avisos']"));
+    });
 });
