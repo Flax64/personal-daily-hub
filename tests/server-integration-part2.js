@@ -3767,4 +3767,724 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             }
         }
     });
+
+    it('zero-collision /extend, exact completion timing y reanudación inteligente (Agenda, Meals, Workout)', async () => {
+        const srv = require('../server');
+        const backupAgenda = agendaInserts.map((x) => ({ ...x }));
+        const backupWorkout = workoutInserts.map((x) => ({ ...x }));
+        const backupMealBreak = mealBreakInserts.map((x) => ({ ...x }));
+        const backupReminders = new Map(
+            Array.from(reminderStatesMap.entries()).map(([k, v]) => [k, v ? { ...v } : v])
+        );
+        const backupSettings = userSettingsMap.get(1);
+
+        try {
+            // Limpiar sesiones previas residuales para iniciar sin conflictos de sesión única activa
+            agendaInserts.forEach((a) => {
+                if (String(a.estado || '').toLowerCase() === 'in_progress') {
+                    a.estado = 'done';
+                    a.completada = 1;
+                }
+            });
+            workoutInserts.forEach((w) => {
+                if (['en_progreso', 'pausado'].includes(String(w.estado || '').toLowerCase())) {
+                    w.estado = 'completado';
+                }
+            });
+            mealBreakInserts.forEach((m) => {
+                if (String(m.estado || '').toLowerCase() === 'en_progreso') {
+                    m.estado = 'completado';
+                }
+            });
+
+            const tz = 'America/Monterrey';
+            const setSettingsRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    timezone: tz,
+                    workoutSchedule: [],
+                    breakAndNapSchedule: [],
+                    mandatoryMealsSchedule: [
+                        { slot: 'breakfast', titulo: 'Desayuno', hora: '08:00', duracionMin: 30 },
+                        { slot: 'lunch', titulo: 'Comida', hora: '15:00', duracionMin: 30 },
+                        { slot: 'dinner', titulo: 'Cena', hora: '21:00', duracionMin: 30 }
+                    ]
+                }
+            });
+            assert.strictEqual(setSettingsRes.status, 200);
+
+            // A. Unit tests sobre computeCompletedExactTiming y computeReopenedCompletedTiming
+            const s0500 = srv.zonedDateTimeToUtcMs('2028-03-06', '05:00', tz, 0);
+            const exactEarly = srv.computeCompletedExactTiming({
+                startMs: s0500,
+                currentDurMin: 30,
+                originalDurMin: null,
+                nowMs: srv.zonedDateTimeToUtcMs('2028-03-06', '05:25', tz, 0)
+            });
+            assert.strictEqual(exactEarly.applied, true);
+            assert.strictEqual(exactEarly.elapsedMin, 25);
+            assert.strictEqual(exactEarly.nextDurationMin, 25);
+            assert.strictEqual(exactEarly.nextOriginalDurMin, 30);
+
+            const exactSubMin = srv.computeCompletedExactTiming({
+                startMs: s0500,
+                currentDurMin: 30,
+                originalDurMin: null,
+                nowMs: s0500 + 20 * 1000
+            });
+            assert.strictEqual(exactSubMin.applied, true);
+            assert.strictEqual(exactSubMin.nextDurationMin, 1);
+
+            const exactBeforeStart = srv.computeCompletedExactTiming({
+                startMs: s0500,
+                currentDurMin: 30,
+                originalDurMin: null,
+                nowMs: srv.zonedDateTimeToUtcMs('2028-03-06', '04:50', tz, 0)
+            });
+            assert.strictEqual(exactBeforeStart.applied, false);
+            assert.strictEqual(exactBeforeStart.nextDurationMin, 30);
+
+            const exactDistant = srv.computeCompletedExactTiming({
+                startMs: s0500,
+                currentDurMin: 30,
+                originalDurMin: null,
+                nowMs: s0500 + 800 * 60000
+            });
+            assert.strictEqual(exactDistant.applied, false);
+            assert.strictEqual(exactDistant.nextDurationMin, 30);
+
+            const reopen0527 = srv.computeReopenedCompletedTiming({
+                startMs: s0500,
+                currentDurMin: 25,
+                originalDurMin: 30,
+                nowMs: srv.zonedDateTimeToUtcMs('2028-03-06', '05:27', tz, 0),
+                timeZone: tz
+            });
+            assert.strictEqual(reopen0527.mode, 'resume_original');
+            assert.strictEqual(reopen0527.nextDurationMin, 30);
+            assert.strictEqual(reopen0527.nextEndHora, '05:30');
+            assert.strictEqual(reopen0527.hora_fin_real, null);
+            assert.strictEqual(reopen0527.duracion_original_min, null);
+
+            for (const hhmm of ['05:30', '05:32', '05:34']) {
+                const r = srv.computeReopenedCompletedTiming({
+                    startMs: s0500,
+                    currentDurMin: 28,
+                    originalDurMin: 30,
+                    nowMs: srv.zonedDateTimeToUtcMs('2028-03-06', hhmm, tz, 0),
+                    timeZone: tz
+                });
+                assert.strictEqual(r.mode, 'extend_5m', `${hhmm} -> extend_5m`);
+                assert.strictEqual(r.nextDurationMin, 35, `${hhmm} -> 35 min`);
+                assert.strictEqual(r.nextEndHora, '05:35', `${hhmm} -> 05:35`);
+            }
+            for (const hhmm of ['05:35', '05:36']) {
+                const r = srv.computeReopenedCompletedTiming({
+                    startMs: s0500,
+                    currentDurMin: 28,
+                    originalDurMin: 30,
+                    nowMs: srv.zonedDateTimeToUtcMs('2028-03-06', hhmm, tz, 0),
+                    timeZone: tz
+                });
+                assert.strictEqual(r.mode, 'extend_5m', `${hhmm} -> extend_5m`);
+                assert.strictEqual(r.nextDurationMin, 40, `${hhmm} -> 40 min`);
+                assert.strictEqual(r.nextEndHora, '05:40', `${hhmm} -> 05:40`);
+            }
+
+            const s2330 = srv.zonedDateTimeToUtcMs('2028-03-06', '23:30', tz, 0);
+            const reopenMidnight = srv.computeReopenedCompletedTiming({
+                startMs: s2330,
+                currentDurMin: 25,
+                originalDurMin: 25,
+                nowMs: srv.zonedDateTimeToUtcMs('2028-03-06', '23:57', tz, 0),
+                timeZone: tz
+            });
+            assert.strictEqual(reopenMidnight.mode, 'extend_5m');
+            assert.strictEqual(reopenMidnight.nextEndHora, '00:00');
+            assert.strictEqual(reopenMidnight.nextDurationMin, 30);
+
+            const reopenDistant = srv.computeReopenedCompletedTiming({
+                startMs: s0500,
+                currentDurMin: 25,
+                originalDurMin: 30,
+                nowMs: s0500 + 600 * 60000,
+                timeZone: tz
+            });
+            assert.strictEqual(reopenDistant.mode, 'outside_window');
+
+            // B. Fix /api/agenda/:id/extend sin choques (Take a shower 13:58 -> 14:18 empuja Start the pickup truck 14:15 -> 14:23 sin tocar Comida 15:00 ni done/skipped)
+            const d1 = '2028-03-06';
+            const showerCreate = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d1, bloque: 'tarde', hora: '13:58', actividad: 'Take a shower', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(showerCreate.status, 201);
+            const showerId = JSON.parse(showerCreate.body).item.id;
+
+            const showerStart = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${showerId}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress', simulatedNow: `${d1}T13:58:00` }
+            });
+            assert.strictEqual(showerStart.status, 200);
+
+            const pickupCreate = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d1, bloque: 'tarde', hora: '14:15', actividad: 'Start the pickup truck', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(pickupCreate.status, 201);
+            const pickupId = JSON.parse(pickupCreate.body).item.id;
+
+            const doneCreate = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d1, bloque: 'tarde', hora: '14:16', actividad: 'Done Static', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'done' }
+            });
+            assert.strictEqual(doneCreate.status, 201);
+            const doneStaticId = JSON.parse(doneCreate.body).item.id;
+
+            const skipCreate = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d1, bloque: 'tarde', hora: '14:17', actividad: 'Skipped Static', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'skipped' }
+            });
+            assert.strictEqual(skipCreate.status, 201);
+            const skipStaticId = JSON.parse(skipCreate.body).item.id;
+
+            const showerExt = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/agenda/${showerId}/extend`,
+                headers: { Cookie: adminCookie },
+                body: { extraMinutes: 5, simulatedNow: `${d1}T14:10:00` }
+            });
+            assert.strictEqual(showerExt.status, 200);
+            const showerExtBody = JSON.parse(showerExt.body);
+            assert.strictEqual(showerExtBody.duracion_min, 20);
+            assert.strictEqual(showerExtBody.endHora, '14:18');
+            assert.strictEqual(showerExtBody.shiftedCount, 1);
+
+            const pickupRowAfterExt = agendaInserts.find((r) => Number(r.id) === Number(pickupId));
+            assert.strictEqual(String(pickupRowAfterExt.hora).slice(0, 5), '14:23');
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(doneStaticId)).hora).slice(0, 5), '14:16');
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(skipStaticId)).hora).slice(0, 5), '14:17');
+            const d1SettingsRes = await request({
+                port,
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(d1SettingsRes.status, 200);
+            assert.strictEqual(
+                JSON.parse(d1SettingsRes.body).settings.mandatoryMealsSchedule.find((m) => m.slot === 'lunch').hora,
+                '15:00'
+            );
+
+            const showerDone = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${showerId}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${d1}T14:18:00` }
+            });
+            assert.strictEqual(showerDone.status, 200);
+
+            // C. /api/meals-breaks/:id/extend con cruce de medianoche (23:50 -> 00:10 empuja agenda 00:00 del día siguiente a 00:15)
+            const d2 = '2028-03-07';
+            const d2Next = '2028-03-08';
+            const mbSave = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d2, tipo: 'break', titulo: 'Descanso Nocturno', hora_programada: '23:50', duracion_min: 15 }
+            });
+            assert.ok(mbSave.status === 200 || mbSave.status === 201);
+            const mbId = JSON.parse(mbSave.body).item.id;
+
+            const mbStart = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mbId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d2}T23:50:00` }
+            });
+            assert.strictEqual(mbStart.status, 200);
+
+            const nextDayAgRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d2Next, bloque: 'noche', hora: '00:06', actividad: 'Cierre Nocturno', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(nextDayAgRes.status, 201);
+            const nextDayAgId = JSON.parse(nextDayAgRes.body).item.id;
+
+            const mbExt = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mbId}/extend`,
+                headers: { Cookie: adminCookie },
+                body: { extraMinutes: 5, simulatedNow: `${d2}T23:58:00` }
+            });
+            assert.strictEqual(mbExt.status, 200);
+            const mbExtBody = JSON.parse(mbExt.body);
+            assert.strictEqual(mbExtBody.duracion_min, 20);
+            assert.strictEqual(mbExtBody.endHora, '00:10');
+            assert.strictEqual(mbExtBody.shiftedCount, 1);
+
+            const shiftedNextDayRow = agendaInserts.find((r) => Number(r.id) === Number(nextDayAgId));
+            assert.strictEqual(String(shiftedNextDayRow.fecha).slice(0, 10), d2Next);
+            assert.strictEqual(String(shiftedNextDayRow.hora).slice(0, 5), '00:15');
+
+            const mbDone = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mbId}/complete`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d2Next}T00:10:00` }
+            });
+            assert.strictEqual(mbDone.status, 200);
+
+            // D. /api/workout/:id/extend con dominó cruzado
+            const d3 = '2028-03-09';
+            const wkSave = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d3, titulo: 'Fuerza Tarde', hora_programada: '18:00', duracion_programada_min: 60 }
+            });
+            assert.ok(wkSave.status === 200 || wkSave.status === 201);
+            const wkId = JSON.parse(wkSave.body).item.id;
+
+            const wkStart = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d3}T18:00:00` }
+            });
+            assert.strictEqual(wkStart.status, 200);
+
+            const wkNextAg = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d3, bloque: 'noche', hora: '19:00', actividad: 'Cena Ligera Estudio', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(wkNextAg.status, 201);
+            const wkNextAgId = JSON.parse(wkNextAg.body).item.id;
+
+            const wkExt = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId}/extend`,
+                headers: { Cookie: adminCookie },
+                body: { extraMinutes: 10, simulatedNow: `${d3}T18:50:00` }
+            });
+            assert.strictEqual(wkExt.status, 200);
+            const wkExtBody = JSON.parse(wkExt.body);
+            assert.strictEqual(wkExtBody.duracion_programada_min, 70);
+            assert.strictEqual(wkExtBody.endHora, '19:10');
+            assert.strictEqual(wkExtBody.shiftedCount, 1);
+
+            const shiftedWkAg = agendaInserts.find((r) => Number(r.id) === Number(wkNextAgId));
+            assert.strictEqual(String(shiftedWkAg.hora).slice(0, 5), '19:15');
+
+            const wkFinish = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId}/finish`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d3}T19:10:00` }
+            });
+            assert.strictEqual(wkFinish.status, 200);
+
+            // E. Agenda: completar exacto (05:25 -> 25m), reabrir a 05:27 (30m) y reabrir a 05:32 (05:35 + empuja 05:33 -> 05:40)
+            const d4 = '2028-03-10';
+            const ag500Create = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d4, bloque: 'manana', hora: '05:00', actividad: 'Lectura Temprana', tipo: 'tarea', categoria: 'personal', duracion_min: 30, estado: 'todo' }
+            });
+            assert.strictEqual(ag500Create.status, 201);
+            const ag500Id = JSON.parse(ag500Create.body).item.id;
+
+            const ag500Start = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress', simulatedNow: `${d4}T05:00:00` }
+            });
+            assert.strictEqual(ag500Start.status, 200);
+
+            const ag500Complete = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${d4}T05:25:00` }
+            });
+            assert.strictEqual(ag500Complete.status, 200);
+            const ag500DoneBody = JSON.parse(ag500Complete.body);
+            assert.strictEqual(ag500DoneBody.duracion_min, 25);
+            assert.strictEqual(ag500DoneBody.duracion_original_min, 30);
+            assert.strictEqual(ag500DoneBody.endHora, '05:25');
+            assert.ok(ag500DoneBody.hora_fin_real);
+
+            const ag500Reopen0527 = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress', simulatedNow: `${d4}T05:27:00` }
+            });
+            assert.strictEqual(ag500Reopen0527.status, 200);
+            const ag500Reopen27Body = JSON.parse(ag500Reopen0527.body);
+            assert.strictEqual(ag500Reopen27Body.reopenMode, 'resume_original');
+            assert.strictEqual(ag500Reopen27Body.hora, '05:00');
+            assert.strictEqual(ag500Reopen27Body.duracion_min, 30);
+            assert.strictEqual(ag500Reopen27Body.duracion_original_min, null);
+
+            const ag500Complete28 = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${d4}T05:28:00` }
+            });
+            assert.strictEqual(ag500Complete28.status, 200);
+            assert.strictEqual(JSON.parse(ag500Complete28.body).duracion_min, 28);
+
+            const ag533Create = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d4, bloque: 'manana', hora: '05:33', actividad: 'Cafecito', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(ag533Create.status, 201);
+            const ag533Id = JSON.parse(ag533Create.body).item.id;
+
+            const ag500Reopen0532 = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress', simulatedNow: `${d4}T05:32:00` }
+            });
+            assert.strictEqual(ag500Reopen0532.status, 200);
+            const ag500Reopen32Body = JSON.parse(ag500Reopen0532.body);
+            assert.strictEqual(ag500Reopen32Body.reopenMode, 'extend_5m');
+            assert.strictEqual(ag500Reopen32Body.hora, '05:00');
+            assert.strictEqual(ag500Reopen32Body.duracion_min, 35);
+            assert.strictEqual(ag500Reopen32Body.endHora, '05:35');
+            assert.strictEqual(ag500Reopen32Body.shiftedCount, 1);
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(ag533Id)).hora).slice(0, 5), '05:40');
+
+            // Completar para dejar limpia la sesión activa y probar reapertura done -> todo a las 05:41 (extiende a 05:45 y empuja 05:40 -> 05:50)
+            const ag500Close = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${d4}T05:35:00` }
+            });
+            assert.strictEqual(ag500Close.status, 200);
+
+            const ag500ReopenTodo41 = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${ag500Id}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'todo', simulatedNow: `${d4}T05:41:00` }
+            });
+            assert.strictEqual(ag500ReopenTodo41.status, 200);
+            const ag500Todo41Body = JSON.parse(ag500ReopenTodo41.body);
+            assert.strictEqual(ag500Todo41Body.reopenMode, 'extend_5m');
+            assert.strictEqual(ag500Todo41Body.duracion_min, 45);
+            assert.strictEqual(ag500Todo41Body.endHora, '05:45');
+            assert.strictEqual(ag500Todo41Body.shiftedCount, 1);
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(ag533Id)).hora).slice(0, 5), '05:50');
+
+            // F. Meals/Breaks: completar exacto + /reopen (05:27 -> 30m, 05:32 -> 05:35 con dominó, 409 conflict, 403 RBAC)
+            const d5 = '2028-03-11';
+            const mb500Save = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d5, tipo: 'break', titulo: 'Break 05:00', hora_programada: '05:00', duracion_min: 30 }
+            });
+            assert.ok(mb500Save.status === 200 || mb500Save.status === 201);
+            const mb500Id = JSON.parse(mb500Save.body).item.id;
+
+            const mb500Start = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/start`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d5}T05:00:00` }
+            });
+            assert.strictEqual(mb500Start.status, 200);
+
+            const mb500Done = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/complete`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d5}T05:25:00` }
+            });
+            assert.strictEqual(mb500Done.status, 200);
+            const mb500DoneBody = JSON.parse(mb500Done.body);
+            assert.strictEqual(mb500DoneBody.item.duracion_min, 25);
+            assert.strictEqual(mb500DoneBody.item.duracion_original_min, 30);
+            assert.strictEqual(mb500DoneBody.item.endHora, '05:25');
+
+            const mb500Reopen27 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { targetEstado: 'en_progreso', simulatedNow: `${d5}T05:27:00` }
+            });
+            assert.strictEqual(mb500Reopen27.status, 200);
+            const mbReopen27Body = JSON.parse(mb500Reopen27.body);
+            assert.strictEqual(mbReopen27Body.reopenMode, 'resume_original');
+            assert.strictEqual(mbReopen27Body.duracion_min, 30);
+            assert.strictEqual(mbReopen27Body.endHora, '05:30');
+
+            const mb500Done28 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/complete`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d5}T05:28:00` }
+            });
+            assert.strictEqual(mb500Done28.status, 200);
+
+            // RBAC psiquiatra -> 403
+            const mbRbacRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/reopen`,
+                headers: { Cookie: medicoCookie },
+                body: { targetEstado: 'programado', simulatedNow: `${d5}T05:29:00` }
+            });
+            assert.strictEqual(mbRbacRes.status, 403);
+
+            // Sesión activa simultánea -> 409 ACTIVE_SESSION_CONFLICT
+            const mbBlockerAg = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d5, bloque: 'manana', hora: '09:00', actividad: 'Bloqueador Activo', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'in_progress' }
+            });
+            assert.strictEqual(mbBlockerAg.status, 201);
+            const mbBlockerId = JSON.parse(mbBlockerAg.body).item.id;
+
+            const mbConflictRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { targetEstado: 'en_progreso', simulatedNow: `${d5}T05:29:00` }
+            });
+            assert.strictEqual(mbConflictRes.status, 409);
+            assert.strictEqual(JSON.parse(mbConflictRes.body).code, 'ACTIVE_SESSION_CONFLICT');
+
+            const mbBlockerDone = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${mbBlockerId}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${d5}T09:10:00` }
+            });
+            assert.strictEqual(mbBlockerDone.status, 200);
+
+            // Colisión a las 05:33 -> al reabrir a las 05:32 como programado extiende 05:00-05:35 y mueve 05:33 -> 05:40
+            const mbAg533 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d5, bloque: 'manana', hora: '05:33', actividad: 'Tarea Colision Break', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(mbAg533.status, 201);
+            const mbAg533Id = JSON.parse(mbAg533.body).item.id;
+
+            const mb500Reopen32 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${mb500Id}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { targetEstado: 'programado', simulatedNow: `${d5}T05:32:00` }
+            });
+            assert.strictEqual(mb500Reopen32.status, 200);
+            const mbReopen32Body = JSON.parse(mb500Reopen32.body);
+            assert.strictEqual(mbReopen32Body.reopenMode, 'extend_5m');
+            assert.strictEqual(mbReopen32Body.duracion_min, 35);
+            assert.strictEqual(mbReopen32Body.endHora, '05:35');
+            assert.strictEqual(mbReopen32Body.shiftedCount, 1);
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(mbAg533Id)).hora).slice(0, 5), '05:40');
+
+            // G. Workout: finish exacto + /reopen (05:27 -> 30m, 05:32 -> 05:35 con dominó, 409 conflict, 403 RBAC)
+            const d6 = '2028-03-12';
+            const wk500Save = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d6, titulo: 'Entreno 05:00', hora_programada: '05:00', duracion_programada_min: 30 }
+            });
+            assert.ok(wk500Save.status === 200 || wk500Save.status === 201);
+            const wk500Id = JSON.parse(wk500Save.body).item.id;
+
+            const wk500Start = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/start`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d6}T05:00:00` }
+            });
+            assert.strictEqual(wk500Start.status, 200);
+
+            const wk500Finish25 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/finish`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d6}T05:25:00` }
+            });
+            assert.strictEqual(wk500Finish25.status, 200);
+            const wkFinish25Body = JSON.parse(wk500Finish25.body);
+            assert.strictEqual(wkFinish25Body.item.duracion_programada_min, 25);
+            assert.strictEqual(wkFinish25Body.item.duracion_original_min, 30);
+            assert.strictEqual(wkFinish25Body.item.endHora, '05:25');
+
+            const wk500Reopen27 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { targetEstado: 'en_progreso', simulatedNow: `${d6}T05:27:00` }
+            });
+            assert.strictEqual(wk500Reopen27.status, 200);
+            const wkReopen27Body = JSON.parse(wk500Reopen27.body);
+            assert.strictEqual(wkReopen27Body.reopenMode, 'resume_original');
+            assert.strictEqual(wkReopen27Body.duracion_programada_min, 30);
+            assert.strictEqual(wkReopen27Body.endHora, '05:30');
+
+            const wk500Finish28 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/finish`,
+                headers: { Cookie: adminCookie },
+                body: { simulatedNow: `${d6}T05:28:00` }
+            });
+            assert.strictEqual(wk500Finish28.status, 200);
+
+            // RBAC psiquiatra -> 403
+            const wkRbacRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/reopen`,
+                headers: { Cookie: medicoCookie },
+                body: { targetEstado: 'programado', simulatedNow: `${d6}T05:29:00` }
+            });
+            assert.strictEqual(wkRbacRes.status, 403);
+
+            // 409 ACTIVE_SESSION_CONFLICT
+            const wkBlockerAg = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d6, bloque: 'manana', hora: '10:00', actividad: 'Bloqueador Workout', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'in_progress' }
+            });
+            assert.strictEqual(wkBlockerAg.status, 201);
+            const wkBlockerId = JSON.parse(wkBlockerAg.body).item.id;
+
+            const wkConflictRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { targetEstado: 'en_progreso', simulatedNow: `${d6}T05:29:00` }
+            });
+            assert.strictEqual(wkConflictRes.status, 409);
+            assert.strictEqual(JSON.parse(wkConflictRes.body).code, 'ACTIVE_SESSION_CONFLICT');
+
+            const wkBlockerDone = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${wkBlockerId}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${d6}T10:10:00` }
+            });
+            assert.strictEqual(wkBlockerDone.status, 200);
+
+            const wkAg533 = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie },
+                body: { fecha: d6, bloque: 'manana', hora: '05:33', actividad: 'Tarea Colision Workout', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            });
+            assert.strictEqual(wkAg533.status, 201);
+            const wkAg533Id = JSON.parse(wkAg533.body).item.id;
+
+            const wk500Reopen32 = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wk500Id}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { targetEstado: 'programado', simulatedNow: `${d6}T05:32:00` }
+            });
+            assert.strictEqual(wk500Reopen32.status, 200);
+            const wkReopen32Body = JSON.parse(wk500Reopen32.body);
+            assert.strictEqual(wkReopen32Body.reopenMode, 'extend_5m');
+            assert.strictEqual(wkReopen32Body.duracion_programada_min, 35);
+            assert.strictEqual(wkReopen32Body.endHora, '05:35');
+            assert.strictEqual(wkReopen32Body.shiftedCount, 1);
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(wkAg533Id)).hora).slice(0, 5), '05:40');
+        } finally {
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupReminders.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
 };

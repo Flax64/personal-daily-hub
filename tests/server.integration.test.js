@@ -170,8 +170,22 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         { Field: 'estado' },
                         { Field: 'recordatorio_min' },
                         { Field: 'duracion_min' },
+                        { Field: 'duracion_original_min' },
                         { Field: 'en_progreso_desde' },
+                        { Field: 'hora_fin_real' },
                         { Field: 'serie_id' }
+                    ]);
+                }
+
+                if (normalized.startsWith('SHOW COLUMNS FROM RegistrosWorkout')) {
+                    return finish(null, [
+                        { Field: 'duracion_original_min' }
+                    ]);
+                }
+
+                if (normalized.startsWith('SHOW COLUMNS FROM RegistrosMealBreak')) {
+                    return finish(null, [
+                        { Field: 'duracion_original_min' }
                     ]);
                 }
 
@@ -373,7 +387,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         completada: params[7] ?? 0,
                         recordatorio_min: params[8] ?? null,
                         duracion_min: hasDuracionCol ? (params[durOffset] ?? null) : null,
+                        duracion_original_min: null,
                         en_progreso_desde: hasEnProgresoCol ? (params[9] ?? null) : null,
+                        hora_fin_real: null,
                         materia_id: params[matOffset] ?? null,
                         materia_nombre: params[matOffset + 1] ?? null,
                         serie_id: hasSerieCol ? (params[serieOffset] ?? null) : null
@@ -417,99 +433,33 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, agendaInserts.filter((a) => a.estado === 'in_progress' && Number(a.completada) === 0));
                 }
 
-                if (normalized.startsWith('UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, actividad = ?')) {
-                    const hasDuracionCol = normalized.includes('duracion_min = ?');
-                    const id = Number(params[hasDuracionCol ? 13 : 12]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.fecha = params[0];
-                    item.bloque = params[1];
-                    item.hora = params[2];
-                    item.actividad = params[3];
-                    item.tipo = params[4];
-                    item.categoria = params[5];
-                    item.estado = params[6];
-                    item.completada = params[7];
-                    item.recordatorio_min = params[8];
-                    item.en_progreso_desde = params[9] ?? null;
-                    item.materia_id = params[10] ?? null;
-                    item.materia_nombre = params[11] ?? null;
-                    if (hasDuracionCol) {
-                        item.duracion_min = params[12] ?? null;
+                if (normalized.startsWith('UPDATE RegistrosAgenda SET ') && normalized.includes(' WHERE id = ?')) {
+                    const setMatch = /^UPDATE RegistrosAgenda SET (.+) WHERE id = \?$/i.exec(normalized);
+                    if (setMatch) {
+                        const assignments = setMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+                        let pIdx = 0;
+                        const updates = {};
+                        for (const assign of assignments) {
+                            const eqIdx = assign.indexOf('=');
+                            if (eqIdx === -1) continue;
+                            const col = assign.slice(0, eqIdx).trim();
+                            const rhs = assign.slice(eqIdx + 1).trim();
+                            if (rhs === '?') {
+                                updates[col] = params[pIdx++];
+                            } else if (/^NULL$/i.test(rhs)) {
+                                updates[col] = null;
+                            } else if (/^'(.*)'$/.test(rhs)) {
+                                updates[col] = rhs.slice(1, -1);
+                            } else if (/^-?\d+$/.test(rhs)) {
+                                updates[col] = Number(rhs);
+                            }
+                        }
+                        const id = Number(params[pIdx]);
+                        const item = agendaInserts.find((a) => a.id === id);
+                        if (!item) return finish(null, { affectedRows: 0 });
+                        Object.assign(item, updates);
+                        return finish(null, { affectedRows: 1 });
                     }
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith('UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?')) {
-                    const id = Number(params[6]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.fecha = params[0];
-                    item.bloque = params[1];
-                    item.hora = params[2];
-                    item.estado = params[3];
-                    item.completada = params[4];
-                    item.en_progreso_desde = params[5] ?? null;
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith('UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ? WHERE id = ?')) {
-                    const id = Number(params[3]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.fecha = params[0];
-                    item.bloque = params[1];
-                    item.hora = params[2];
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith('UPDATE RegistrosAgenda SET fecha = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?')) {
-                    const id = Number(params[4]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.fecha = params[0];
-                    item.estado = params[1];
-                    item.completada = params[2];
-                    item.en_progreso_desde = params[3] ?? null;
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith('UPDATE RegistrosAgenda SET estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?')) {
-                    const id = Number(params[3]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.estado = params[0];
-                    item.completada = params[1];
-                    item.en_progreso_desde = params[2] ?? null;
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith("UPDATE RegistrosAgenda SET estado = 'done', completada = 1, en_progreso_desde = NULL WHERE id = ?")) {
-                    const id = Number(params[0]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.estado = 'done';
-                    item.completada = 1;
-                    item.en_progreso_desde = null;
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith("UPDATE RegistrosAgenda SET estado = 'skipped', completada = 0, en_progreso_desde = NULL WHERE id = ?")) {
-                    const id = Number(params[0]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.estado = 'skipped';
-                    item.completada = 0;
-                    item.en_progreso_desde = null;
-                    return finish(null, { affectedRows: 1 });
-                }
-
-                if (normalized.startsWith('UPDATE RegistrosAgenda SET duracion_min = ? WHERE id = ?')) {
-                    const id = Number(params[1]);
-                    const item = agendaInserts.find((a) => a.id === id);
-                    if (!item) return finish(null, { affectedRows: 0 });
-                    item.duracion_min = params[0];
-                    return finish(null, { affectedRows: 1 });
                 }
 
                 if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosAgenda') && normalized.includes('WHERE id = ?')) {
@@ -679,6 +629,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         segundos_pausados: Number(params[10]) || 0,
                         duracion_real_min: params[11] ?? null,
                         notas: params[12] ?? null,
+                        duracion_original_min: params.length >= 14 ? (params[13] ?? null) : null,
                         creado_en: '2026-12-02 10:00:00',
                         actualizado_en: '2026-12-02 10:00:00'
                     };
@@ -687,8 +638,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 }
 
                 if (normalized.startsWith('UPDATE RegistrosWorkout SET')) {
-                    const id = Number(params[12]);
-                    const uid = Number(params[13]);
+                    const hasOrigDur = normalized.includes('duracion_original_min = ?');
+                    const id = Number(params[hasOrigDur ? 13 : 12]);
+                    const uid = Number(params[hasOrigDur ? 14 : 13]);
                     const row = workoutInserts.find((w) => w.id === id && w.usuario_id === uid);
                     if (!row) return finish(null, { affectedRows: 0 });
                     row.fecha = params[0];
@@ -703,6 +655,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     row.segundos_pausados = Number(params[9]) || 0;
                     row.duracion_real_min = params[10] ?? null;
                     row.notas = params[11] ?? null;
+                    if (hasOrigDur) {
+                        row.duracion_original_min = params[12] ?? null;
+                    }
                     row.actualizado_en = '2026-12-02 10:05:00';
                     return finish(null, { affectedRows: 1 });
                 }
@@ -747,6 +702,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         hora_inicio_real: params[8] ?? null,
                         hora_fin_real: params[9] ?? null,
                         notas: params[10] ?? null,
+                        duracion_original_min: params.length >= 12 ? (params[11] ?? null) : null,
                         creado_en: '2026-12-02 10:00:00',
                         actualizado_en: '2026-12-02 10:00:00'
                     };
@@ -755,8 +711,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 }
 
                 if (normalized.startsWith('UPDATE RegistrosMealBreak SET')) {
-                    const id = Number(params[10]);
-                    const uid = Number(params[11]);
+                    const hasOrigDur = normalized.includes('duracion_original_min = ?');
+                    const id = Number(params[hasOrigDur ? 11 : 10]);
+                    const uid = Number(params[hasOrigDur ? 12 : 11]);
                     const row = mealBreakInserts.find((m) => m.id === id && m.usuario_id === uid);
                     if (!row) return finish(null, { affectedRows: 0 });
                     row.fecha = params[0];
@@ -769,6 +726,9 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     row.hora_inicio_real = params[7] ?? null;
                     row.hora_fin_real = params[8] ?? null;
                     row.notas = params[9] ?? null;
+                    if (hasOrigDur) {
+                        row.duracion_original_min = params[10] ?? null;
+                    }
                     row.actualizado_en = '2026-12-02 10:05:00';
                     return finish(null, { affectedRows: 1 });
                 }
