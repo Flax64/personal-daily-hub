@@ -58,6 +58,10 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
     let workoutIdSeq = 1;
     const mealBreakInserts = [];
     let mealBreakIdSeq = 1;
+    const habitConfigInserts = [];
+    let habitConfigIdSeq = 1;
+    const habitLogInserts = [];
+    let habitLogIdSeq = 1;
     const syncRevisions = {
         mood: 1,
         sleep: 1,
@@ -68,7 +72,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         music: 1,
         journal: 1,
         workout: 1,
-        meals: 1
+        meals: 1,
+        habits: 1
     };
     const userSettingsMap = new Map();
     const reminderStatesMap = new Map();
@@ -186,6 +191,22 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                 if (normalized.startsWith('SHOW COLUMNS FROM RegistrosMealBreak')) {
                     return finish(null, [
                         { Field: 'duracion_original_min' }
+                    ]);
+                }
+
+                if (normalized.startsWith('SHOW COLUMNS FROM HabitosConfig')) {
+                    return finish(null, [
+                        { Field: 'id' },
+                        { Field: 'recordatorios_pausados' },
+                        { Field: 'meta_dias' }
+                    ]);
+                }
+
+                if (normalized.startsWith('SHOW COLUMNS FROM RegistrosHabitos')) {
+                    return finish(null, [
+                        { Field: 'id' },
+                        { Field: 'duracion_original_min' },
+                        { Field: 'hora_fin_real' }
                     ]);
                 }
 
@@ -555,10 +576,22 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     const targetRefId = Number(params[0]);
                     const targetTipo = normalized.includes("tipo = 'workout'")
                         ? 'workout'
-                        : (normalized.includes("tipo = 'meals'") ? 'meals' : 'agenda');
+                        : (normalized.includes("tipo = 'meals'") ? 'meals' : (normalized.includes("tipo = 'habit'") ? 'habit' : 'agenda'));
                     for (const val of reminderStatesMap.values()) {
                         if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             val.estado = 'dismissed';
+                        }
+                    }
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith("DELETE FROM RecordatoriosEstado WHERE usuario_id = ? AND tipo = 'habit' AND clave_unica LIKE ?")) {
+                    const targetUid = Number(params[0]);
+                    const rawPattern = String(params[1] || '');
+                    const regex = new RegExp('^' + rawPattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*') + '$');
+                    for (const [k, val] of Array.from(reminderStatesMap.entries())) {
+                        if (Number(val.usuario_id) === targetUid && val.tipo === 'habit' && regex.test(String(val.clave_unica || ''))) {
+                            reminderStatesMap.delete(k);
                         }
                     }
                     return finish(null, { affectedRows: 1 });
@@ -600,11 +633,11 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, { affectedRows: 1 });
                 }
 
-                if (normalized.startsWith('DELETE FROM RecordatoriosEstado WHERE ref_id = ?')) {
+                if (normalized.startsWith("WHERE ref_id = ?") === false && normalized.startsWith('DELETE FROM RecordatoriosEstado WHERE ref_id = ?')) {
                     const targetRefId = Number(params[0]);
                     const targetTipo = normalized.includes("tipo = 'workout'")
                         ? 'workout'
-                        : (normalized.includes("tipo = 'meals'") ? 'meals' : 'agenda');
+                        : (normalized.includes("tipo = 'meals'") ? 'meals' : (normalized.includes("tipo = 'habit'") ? 'habit' : 'agenda'));
                     for (const [k, val] of reminderStatesMap.entries()) {
                         if (Number(val.ref_id) === targetRefId && val.tipo === targetTipo) {
                             reminderStatesMap.delete(k);
@@ -780,6 +813,184 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     const rows = mealBreakInserts
                         .filter((m) => m.usuario_id === uid && String(m.estado || '').toLowerCase() === 'en_progreso')
                         .sort((a, b) => a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO HabitosConfig')) {
+                    const newRow = {
+                        id: habitConfigIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        titulo: params[1] || 'Hábito',
+                        icono: params[2] || '🌱',
+                        categoria: params[3] || 'general',
+                        dias_semana: params[4] || '0,1,2,3,4,5,6',
+                        hora_programada: params[5] ?? null,
+                        duracion_min: Number(params[6]) || 20,
+                        meta_dias: params[7] !== undefined ? params[7] : null,
+                        fecha_inicio: params[8] || '2026-01-01',
+                        recordatorios_pausados: params[9] ? 1 : 0,
+                        activo: 1,
+                        notas: params[10] ?? null,
+                        creado_en: '2026-12-02 10:00:00',
+                        actualizado_en: '2026-12-02 10:00:00'
+                    };
+                    habitConfigInserts.push(newRow);
+                    return finish(null, { insertId: newRow.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE HabitosConfig SET recordatorios_pausados = ? WHERE id = ? AND usuario_id = ?')) {
+                    const [pausedVal, id, uid] = params;
+                    const row = habitConfigInserts.find((h) => h.id === Number(id) && h.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.recordatorios_pausados = pausedVal ? 1 : 0;
+                    row.actualizado_en = '2026-12-02 10:05:00';
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE HabitosConfig SET')) {
+                    const id = Number(params[10]);
+                    const uid = Number(params[11]);
+                    const row = habitConfigInserts.find((h) => h.id === id && h.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.titulo = params[0];
+                    row.icono = params[1] || '🌱';
+                    row.categoria = params[2] || 'general';
+                    row.dias_semana = params[3] || '0,1,2,3,4,5,6';
+                    row.hora_programada = params[4] ?? null;
+                    row.duracion_min = Number(params[5]) || 20;
+                    row.meta_dias = params[6] !== undefined ? params[6] : null;
+                    row.fecha_inicio = params[7] || row.fecha_inicio;
+                    row.recordatorios_pausados = params[8] ? 1 : 0;
+                    row.notas = params[9] ?? null;
+                    row.actualizado_en = '2026-12-02 10:05:00';
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM HabitosConfig WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = habitConfigInserts.findIndex((h) => h.id === Number(id) && h.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    habitConfigInserts.splice(idx, 1);
+                    for (let i = habitLogInserts.length - 1; i >= 0; i--) {
+                        if (habitLogInserts[i].habito_id === Number(id) && habitLogInserts[i].usuario_id === Number(uid)) {
+                            habitLogInserts.splice(i, 1);
+                        }
+                    }
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM HabitosConfig') && normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const row = habitConfigInserts.find((h) => h.id === Number(id) && h.usuario_id === Number(uid));
+                    return finish(null, row ? [{ ...row }] : []);
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM HabitosConfig') && normalized.includes('WHERE usuario_id = ?')) {
+                    const uid = Number(params[0]);
+                    const onlyActive = normalized.includes('activo = 1');
+                    const rows = habitConfigInserts
+                        .filter((h) => h.usuario_id === uid && (!onlyActive || Number(h.activo) === 1))
+                        .sort((a, b) => a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO RegistrosHabitos')) {
+                    const newRow = {
+                        id: habitLogIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        habito_id: Number(params[1]),
+                        fecha: params[2],
+                        hora_programada: params[3] ?? null,
+                        duracion_min: Number(params[4]) || 20,
+                        duracion_original_min: params[5] ?? null,
+                        estado: params[6] || 'programado',
+                        hora_inicio_real: params[7] ?? null,
+                        hora_fin_real: params[8] ?? null,
+                        notas: params[9] ?? null,
+                        creado_en: '2026-12-02 10:00:00',
+                        actualizado_en: '2026-12-02 10:00:00'
+                    };
+                    habitLogInserts.push(newRow);
+                    return finish(null, { insertId: newRow.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE RegistrosHabitos SET')) {
+                    const id = Number(params[7]);
+                    const uid = Number(params[8]);
+                    const row = habitLogInserts.find((r) => r.id === id && r.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.hora_programada = params[0] ?? null;
+                    row.duracion_min = Number(params[1]) || 20;
+                    row.duracion_original_min = params[2] ?? null;
+                    row.estado = params[3] || 'programado';
+                    row.hora_inicio_real = params[4] ?? null;
+                    row.hora_fin_real = params[5] ?? null;
+                    row.notas = params[6] ?? null;
+                    row.actualizado_en = '2026-12-02 10:05:00';
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM RegistrosHabitos WHERE habito_id = ? AND usuario_id = ?')) {
+                    const [habId, uid] = params;
+                    let cnt = 0;
+                    for (let i = habitLogInserts.length - 1; i >= 0; i--) {
+                        if (habitLogInserts[i].habito_id === Number(habId) && habitLogInserts[i].usuario_id === Number(uid)) {
+                            habitLogInserts.splice(i, 1);
+                            cnt += 1;
+                        }
+                    }
+                    return finish(null, { affectedRows: cnt });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes('WHERE usuario_id = ? AND habito_id = ? AND fecha = ?')) {
+                    const [uid, habId, fecha] = params;
+                    const row = habitLogInserts.find((r) => r.usuario_id === Number(uid) && r.habito_id === Number(habId) && r.fecha === fecha);
+                    return finish(null, row ? [{ ...row }] : []);
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const row = habitLogInserts.find((r) => r.id === Number(id) && r.usuario_id === Number(uid));
+                    return finish(null, row ? [{ ...row }] : []);
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes('WHERE usuario_id = ? AND habito_id = ?')) {
+                    const [uid, habId] = params;
+                    const rows = habitLogInserts
+                        .filter((r) => r.usuario_id === Number(uid) && r.habito_id === Number(habId))
+                        .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes('WHERE usuario_id = ? AND fecha BETWEEN ? AND ?')) {
+                    const [uid, begin, end] = params;
+                    const rows = habitLogInserts
+                        .filter((r) => r.usuario_id === Number(uid) && r.fecha >= begin && r.fecha <= end)
+                        .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes("estado = 'en_progreso'") && normalized.includes('fecha < ?')) {
+                    const [uid, beforeFecha] = params;
+                    const rows = habitLogInserts
+                        .filter((r) => r.usuario_id === Number(uid) && String(r.estado || '').toLowerCase() === 'en_progreso' && String(r.fecha) < String(beforeFecha))
+                        .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes("WHERE usuario_id = ? AND estado = 'en_progreso'")) {
+                    const uid = Number(params[0]);
+                    const rows = habitLogInserts
+                        .filter((r) => r.usuario_id === uid && String(r.estado || '').toLowerCase() === 'en_progreso')
+                        .sort((a, b) => a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosHabitos') && normalized.includes('WHERE usuario_id = ?')) {
+                    const uid = Number(params[0]);
+                    const rows = habitLogInserts
+                        .filter((r) => r.usuario_id === uid)
+                        .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || a.id - b.id);
                     return finish(null, rows.map((r) => ({ ...r })));
                 }
 
@@ -8526,12 +8737,12 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.ok(endedCand, 'Debe disparar meal-ended tras pasar 01:05 en #reminderTray');
             assert.ok(endedCand.key.startsWith(`meal-ended:${brk1Id}:${dPrev}:`));
             assert.strictEqual(endedCand.endHora, '01:05');
-            assert.deepStrictEqual(endedCand.actions.map((a) => a.id), ['complete_meal', 'snooze_15', 'ack']);
+            assert.deepStrictEqual(endedCand.actions.map((a) => a.id), ['extend_meal', 'extend_5', 'complete_meal', 'ack']);
             assert.strictEqual(ntfyCalls.length, 1);
             const endedPush = JSON.parse(ntfyCalls[0].options.body);
             assert.match(endedPush.sequence_id, /^[a-z0-9-]{1,64}$/);
             assert.ok(endedPush.message.includes('01:05'));
-            assert.deepStrictEqual(endedPush.actions.map((a) => a.label), ['Completar', 'Posponer 15m', 'OK']);
+            assert.deepStrictEqual(endedPush.actions.map((a) => a.label), ['Extender 10m', 'Completar', 'OK']);
 
             assert.strictEqual((await request({
                 port,
@@ -9014,8 +9225,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
             assert.strictEqual(ntfyCalls.length, 1);
             const pushEndingEs = JSON.parse(ntfyCalls[0].options.body);
             assert.match(pushEndingEs.sequence_id, /^[a-z0-9-]{1,64}$/);
-            assert.ok(pushEndingEs.actions.some((a) => a.label === 'Marcar hecha'));
-            assert.ok(pushEndingEs.actions.some((a) => a.label === 'OK'));
+            assert.deepStrictEqual(pushEndingEs.actions.map((a) => a.label), ['Extender 10m', 'Completar', 'OK']);
 
             // Verificar también en EN
             const resAt25En = await srv.evaluateAndDispatchUserReminders(adminUser, {
@@ -9570,6 +9780,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         agendaInserts,
         workoutInserts,
         mealBreakInserts,
+        habitConfigInserts,
+        habitLogInserts,
         userSettingsMap,
         reminderStatesMap,
         ROOT,

@@ -1713,12 +1713,207 @@ function updateYouTubePlatformUI() {
 // ==========================================
 // MAIN NAVIGATION & FIXED SIDEBAR
 // ==========================================
-const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'meals', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
+const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'meals', 'habits', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
 let currentUser = null;
 let sundayWatcherInterval = null;
 let reminderPollInterval = null;
 let currentSettings = null;
 const lastDesktopNotifiedKeys = new Set();
+let desktopNotificationSwRegistration = null;
+let desktopNotificationSwPromise = null;
+let desktopSwMessageListenerAttached = false;
+
+function isDesktopChromiumBrowser(
+    navObj = (typeof navigator !== 'undefined' ? navigator : null),
+    winObj = (typeof window !== 'undefined' ? window : null)
+) {
+    if (!winObj || !('Notification' in winObj) || !navObj) return false;
+    if (navObj.userAgentData && navObj.userAgentData.mobile === true) return false;
+    const ua = String(navObj.userAgent || '');
+    if (/Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini|BlackBerry/i.test(ua)) return false;
+    const brands = Array.isArray(navObj.userAgentData?.brands)
+        ? navObj.userAgentData.brands.map((b) => String(b?.brand || '')).join(' ')
+        : '';
+    if (/Edg|Chrome|Chromium/i.test(`${ua} ${brands}`)) return true;
+    return Boolean('serviceWorker' in navObj);
+}
+
+function attachDesktopNotificationSwMessageListener() {
+    if (desktopSwMessageListenerAttached || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    desktopSwMessageListenerAttached = true;
+    navigator.serviceWorker.addEventListener('message', (event) => {
+        const msg = event && event.data && typeof event.data === 'object' ? event.data : null;
+        if (!msg) return;
+        if (msg.type === 'PDH_SW_NAVIGATE') {
+            if (typeof window.focus === 'function') {
+                try { window.focus(); } catch (_) {}
+            }
+            if (msg.targetView) {
+                openReminderTarget({
+                    targetView: msg.targetView,
+                    targetDate: msg.targetDate || null,
+                    targetTime: msg.targetTime || null,
+                    targetTab: msg.targetTab || null
+                });
+            }
+            return;
+        }
+        if (msg.type === 'PDH_SW_REMINDER_ACTION_DONE') {
+            if (msg.status === 409 && msg.responseData?.code === 'ACTIVE_SESSION_CONFLICT') {
+                handleActiveSessionConflictError({ status: 409, payload: msg.responseData, message: msg.responseData?.message });
+            } else if (!msg.ok && msg.responseData?.message) {
+                showToast('err', tServer(msg.responseData.message));
+            } else if (msg.ok && msg.responseData) {
+                if (!notifyOverrunDominoIfAny(msg.responseData)) {
+                    showToast('ok', tServer(msg.responseData.message || tUi('Updated', 'Actualizado')));
+                }
+            }
+            if (typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
+            if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+            if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+            if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
+            if (typeof cargarHabitsVista === 'function') cargarHabitsVista({ silent: true });
+            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                cargarInicioResumen();
+            }
+        }
+    });
+}
+
+async function ensureDesktopNotificationServiceWorker() {
+    if (!isDesktopChromiumBrowser()) return null;
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+    attachDesktopNotificationSwMessageListener();
+    if (desktopNotificationSwRegistration) return desktopNotificationSwRegistration;
+    if (desktopNotificationSwPromise) return desktopNotificationSwPromise;
+    desktopNotificationSwPromise = navigator.serviceWorker
+        .register('/sw-notifications.js', { scope: '/' })
+        .then((reg) => {
+            desktopNotificationSwRegistration = reg;
+            return reg;
+        })
+        .catch(() => null)
+        .finally(() => {
+            desktopNotificationSwPromise = null;
+        });
+    return desktopNotificationSwPromise;
+}
+
+function buildDesktopNotificationOptions(reminder = {}) {
+    const snoozeMin = Number(currentSettings?.notificationDefaultSnoozeMinutes) || 15;
+    const extendMin = Number(currentSettings?.notificationDefaultExtendMinutes) || 10;
+    const rawMax = (typeof Notification !== 'undefined' && Number.isFinite(Number(Notification.maxActions)))
+        ? Number(Notification.maxActions)
+        : 2;
+    const maxActions = Math.max(0, Math.min(4, rawMax));
+    const st = String(reminder.itemStatus || '').trim().toLowerCase();
+    const isInProgress = st === 'in_progress' || st === 'en_progreso' || st === 'pausado' ||
+        (reminder.type === 'workout' && (reminder.workoutStage === 'ending' || reminder.workoutStage === 'ended')) ||
+        (reminder.type === 'meals' && (reminder.mealStage === 'ending' || reminder.mealStage === 'ended')) ||
+        (reminder.type === 'habit' && (reminder.habitStage === 'ending' || reminder.habitStage === 'ended'));
+
+    const actions = [];
+    const actionMap = {};
+    const domainAct = {
+        agenda: { start: 'start_agenda', extend: 'extend_agenda', complete: 'complete_agenda', skip: 'skip_agenda' },
+        workout: { start: 'start_workout', extend: 'extend_workout', complete: 'finish_workout', skip: 'skip_workout' },
+        meals: { start: 'start_meal', extend: 'extend_meal', complete: 'complete_meal', skip: 'skip_meal' },
+        habit: { start: 'start_habit', extend: 'extend_habit', complete: 'complete_habit', skip: 'skip_habit' }
+    }[reminder.type];
+
+    if (reminder.type === 'word' || reminder.type === 'english') {
+        actions.push({ action: 'ack', title: tUi('✓ OK (Got it)', '✓ OK (Enterado)') });
+        actionMap.ack = { action: 'ack', key: reminder.ackKey || reminder.key };
+        actions.push({ action: 'snooze', title: `⏳ +${snoozeMin} min` });
+        actionMap.snooze = { action: 'snooze', minutes: snoozeMin };
+    } else if (domainAct) {
+        if (isInProgress) {
+            actions.push({ action: 'complete', title: tUi('✅ Complete', '✅ Completar') });
+            actionMap.complete = { action: domainAct.complete, minutes: 0 };
+            actions.push({ action: 'extend', title: tUi(`⏱️ +${extendMin} min (Extend)`, `⏱️ +${extendMin} min (Extender)`) });
+            actionMap.extend = { action: domainAct.extend, minutes: extendMin };
+        } else {
+            actions.push({ action: 'start', title: tUi('▶ Start', '▶ Empezar') });
+            actionMap.start = { action: domainAct.start, minutes: 0 };
+            actions.push({ action: 'snooze', title: `⏳ +${snoozeMin} min` });
+            actionMap.snooze = { action: 'snooze', minutes: snoozeMin };
+            if (maxActions >= 3) {
+                if (reminder.type === 'meals' && reminder.mealKind === 'meal') {
+                    actions.push({ action: 'ack', title: tUi('✓ OK (Got it)', '✓ OK (Enterado)') });
+                    actionMap.ack = { action: 'ack', key: reminder.ackKey || reminder.key };
+                } else {
+                    actions.push({ action: 'skip', title: tUi('⏭ Skip', '⏭ Skipear') });
+                    actionMap.skip = { action: domainAct.skip, minutes: 0 };
+                }
+            }
+        }
+    } else {
+        if (reminder.ackKey || ['class', 'residencias', 'work'].includes(reminder.type)) {
+            actions.push({ action: 'ack', title: tUi('✓ OK (Got it)', '✓ OK (Enterado)') });
+            actionMap.ack = { action: 'ack', key: reminder.ackKey || reminder.key };
+        } else {
+            actions.push({ action: 'dismiss', title: tUi('Dismiss', 'Ocultar') });
+            actionMap.dismiss = { action: 'dismiss', minutes: 0 };
+        }
+        if (reminder.canSnooze) {
+            actions.push({ action: 'snooze', title: `⏳ +${snoozeMin} min` });
+            actionMap.snooze = { action: 'snooze', minutes: snoozeMin };
+        }
+    }
+
+    return {
+        body: tServer(reminder.message || ''),
+        tag: String(reminder.key || `pdh-${Date.now()}`),
+        renotify: true,
+        requireInteraction: true,
+        actions: actions.slice(0, maxActions),
+        data: {
+            key: reminder.key || '',
+            ackKey: reminder.ackKey || '',
+            type: reminder.type || 'general',
+            refId: reminder.refId || null,
+            workoutTargetId: reminder.workoutTargetId || null,
+            mealTargetId: reminder.mealTargetId || null,
+            habitTargetId: reminder.habitTargetId || null,
+            targetView: reminder.targetView || 'inicio',
+            targetDate: reminder.targetDate || null,
+            targetTime: reminder.targetTime || null,
+            targetTab: reminder.targetTab || null,
+            title: reminder.title || '',
+            message: reminder.message || '',
+            defaultSnoozeMin: snoozeMin,
+            defaultExtendMin: extendMin,
+            actionMap
+        }
+    };
+}
+
+async function dispatchDesktopNotificationForReminder(reminder = {}) {
+    if (!isDesktopChromiumBrowser()) return false;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+    const title = tServer(reminder.title || 'Personal Daily Hub');
+    const opts = buildDesktopNotificationOptions(reminder);
+    const swReg = await ensureDesktopNotificationServiceWorker();
+    if (swReg && typeof swReg.showNotification === 'function') {
+        try {
+            await swReg.showNotification(title, opts);
+            return true;
+        } catch (_) {}
+    }
+    try {
+        const n = new Notification(title, {
+            body: opts.body,
+            tag: opts.tag
+        });
+        n.onclick = () => {
+            window.focus();
+            openReminderTarget(reminder);
+        };
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
 const authOverlay = document.getElementById('authOverlay');
 const appShell = document.getElementById('appShell');
 const sidebar = document.getElementById('sidebar');
@@ -2033,6 +2228,8 @@ function showView(viewName, updateHash = true, options = {}) {
         if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista();
     } else if (targetView === 'meals') {
         if (typeof cargarMealsVista === 'function') cargarMealsVista();
+    } else if (targetView === 'habits') {
+        if (typeof cargarHabitsVista === 'function') cargarHabitsVista();
     } else if (targetView === 'journal') {
         updateE2eeKeyStatusUI();
         if (typeof cargarEstadoDiarioJournal === 'function') cargarEstadoDiarioJournal({ silent: true });
@@ -2167,6 +2364,15 @@ function openReminderTarget(reminder = {}) {
 
     if (targetView === 'meals') {
         showView('meals', true, { preserveTarget: true });
+        return;
+    }
+
+    if (targetView === 'habits') {
+        if (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+            const hDateEl = document.getElementById('habitsViewDate');
+            if (hDateEl) hDateEl.value = targetDate;
+        }
+        showView('habits', true, { preserveTarget: true });
         return;
     }
 
@@ -2683,6 +2889,60 @@ function cargarInicioResumen() {
                     p.className = 'muted-text';
                     p.textContent = tUi("Could not load today's meals & breaks.", 'No se pudieron cargar comidas y breaks de hoy.');
                     mealsBox.appendChild(p);
+                });
+        }
+
+        const habitsBox = document.getElementById('homeHabitsSummary');
+        if (habitsBox) {
+            habitsBox.replaceChildren(createLoadingBanner(tUi('Loading...', 'Cargando...'), 'sm'));
+            fetch(`/api/get-habits-day?begin=${hoyStr}&end=${hoyStr}`, fetchOpts)
+                .then(res => (res.ok ? res.json() : Promise.reject(new Error('Failed to fetch habits'))))
+                .then(data => {
+                    if (!homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    habitsBox.replaceChildren();
+                    const items = Array.isArray(data?.items) ? data.items : [];
+                    const summary = data?.summary || {};
+                    const total = Number(summary.total ?? items.length) || 0;
+                    const completed = Number(summary.completed ?? items.filter((h) => h.estado === 'completado').length) || 0;
+                    if (!total) {
+                        const p = document.createElement('p');
+                        p.className = 'muted-text';
+                        p.textContent = tUi('No long-term habits scheduled today yet.', 'Aún no tienes hábitos configurados para hoy.');
+                        habitsBox.appendChild(p);
+                        return;
+                    }
+                    const wrap = document.createElement('div');
+                    wrap.className = 'home-workout-meta';
+
+                    const summaryP = document.createElement('p');
+                    summaryP.style.margin = '0';
+                    const strongEl = document.createElement('strong');
+                    strongEl.textContent = tUi(
+                        `Today's progress: ${completed}/${total} completed`,
+                        `Progreso de hoy: ${completed}/${total} completados`
+                    );
+                    summaryP.appendChild(strongEl);
+                    wrap.appendChild(summaryP);
+
+                    const activeH = items.find((h) => h.estado === 'en_progreso');
+                    const nextH = activeH || items.find((h) => h.estado === 'programado');
+                    if (nextH) {
+                        const metaP = document.createElement('p');
+                        metaP.className = 'muted-text';
+                        metaP.style.margin = '0';
+                        const timeLabel = nextH.hora ? `${nextH.hora} · ${nextH.duracion_min || 20} min` : tUi(`Flexible · ${nextH.duracion_min || 20} min`, `Flexible · ${nextH.duracion_min || 20} min`);
+                        metaP.textContent = `${activeH ? tUi('Active', 'En curso') : tUi('Next', 'Siguiente')}: ${nextH.icono || '🌱'} ${nextH.titulo} (${timeLabel})`;
+                        wrap.appendChild(metaP);
+                    }
+                    habitsBox.appendChild(wrap);
+                })
+                .catch(err => {
+                    if (isAbortError(err) || !homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    habitsBox.replaceChildren();
+                    const p = document.createElement('p');
+                    p.className = 'muted-text';
+                    p.textContent = tUi("Could not load today's habits.", 'No se pudieron cargar los hábitos de hoy.');
+                    habitsBox.appendChild(p);
                 });
         }
     }
@@ -12789,7 +13049,9 @@ const agendaState = {
     items: [],
     workoutItems: [],
     mealBreakItems: [],
-    carryOverMealBreaks: []
+    carryOverMealBreaks: [],
+    habitItems: [],
+    carryOverHabits: []
 };
 
 function getActiveSemesterCourses() {
@@ -13045,6 +13307,26 @@ function getDetectedActiveSessionClient() {
         }
     }
 
+    const habList = [
+        ...(Array.isArray(habitsState?.carryOverItems) ? habitsState.carryOverItems : []),
+        ...(Array.isArray(habitsState?.todayItems) ? habitsState.todayItems : []),
+        ...(Array.isArray(agendaState.carryOverHabits) ? agendaState.carryOverHabits : []),
+        ...(Array.isArray(agendaState.habitItems) ? agendaState.habitItems : [])
+    ];
+    for (const h of habList) {
+        if (!h) continue;
+        if (String(h.estado || '').toLowerCase() === 'en_progreso') {
+            return {
+                domain: 'habit',
+                id: h.habito_id || h.id,
+                titulo: h.titulo || 'Hábito',
+                fecha: h.fechaOriginal || h.fecha,
+                hora: String(h.hora || h.hora_programada || '').slice(0, 5),
+                duracion_min: Number(h.duracion_min) || 20
+            };
+        }
+    }
+
     return null;
 }
 
@@ -13203,7 +13485,9 @@ async function submitLiveBlockExtension({ domain, itemId, extraMinutes = null, t
         ? `/api/workout/${encodeURIComponent(itemId)}/extend`
         : (cleanDomain === 'agenda'
             ? `/api/agenda/${encodeURIComponent(itemId)}/extend`
-            : `/api/meals-breaks/${encodeURIComponent(itemId)}/extend`);
+            : ((cleanDomain === 'habit' || cleanDomain === 'habits')
+                ? `/api/habits/${encodeURIComponent(itemId)}/extend`
+                : `/api/meals-breaks/${encodeURIComponent(itemId)}/extend`));
     const bodyPayload = targetEndTime
         ? { targetEndTime }
         : { extraMinutes: Number(extraMinutes) || 5 };
@@ -13223,6 +13507,9 @@ async function submitLiveBlockExtension({ domain, itemId, extraMinutes = null, t
             }
             if (typeof cargarMealsVista === 'function') {
                 await cargarMealsVista({ silent: true });
+            }
+            if (typeof cargarHabitsVista === 'function') {
+                await cargarHabitsVista({ silent: true });
             }
             if (typeof cargarAgendaSemana === 'function') {
                 cargarAgendaSemana({ preserveScroll: true });
@@ -13292,7 +13579,9 @@ async function submitRoutineBlockReopen({ domain, itemId, targetEstado = 'en_pro
     const cleanDomain = String(domain || 'meals').toLowerCase();
     const url = cleanDomain === 'workout'
         ? `/api/workout/${encodeURIComponent(itemId)}/reopen`
-        : `/api/meals-breaks/${encodeURIComponent(itemId)}/reopen`;
+        : ((cleanDomain === 'habit' || cleanDomain === 'habits')
+            ? `/api/habits/${encodeURIComponent(itemId)}/reopen`
+            : `/api/meals-breaks/${encodeURIComponent(itemId)}/reopen`);
     const bodyPayload = { targetEstado };
 
     const runReopen = async () => {
@@ -13310,6 +13599,9 @@ async function submitRoutineBlockReopen({ domain, itemId, targetEstado = 'en_pro
             }
             if (typeof cargarMealsVista === 'function') {
                 await cargarMealsVista({ silent: true });
+            }
+            if (typeof cargarHabitsVista === 'function') {
+                await cargarHabitsVista({ silent: true });
             }
             if (typeof cargarAgendaSemana === 'function') {
                 cargarAgendaSemana({ preserveScroll: true });
@@ -13727,6 +14019,29 @@ function normalizeAgendaFixedRoutineEntriesForDate(fechaIso, hoyIso) {
         });
     });
 
+    const habits = Array.isArray(agendaState.habitItems) ? agendaState.habitItems : [];
+    habits.forEach((h) => {
+        if (!h || h.isCarryOverFromPreviousDay === true) return;
+        if (String(h.fecha || '').slice(0, 10) !== fechaIso) return;
+        const startHora = String(h.hora || h.hora_programada || '').trim().slice(0, 5);
+        if (!/^[0-2]\d:[0-5]\d$/.test(startHora) && String(h.estado || '').toLowerCase() !== 'en_progreso') return;
+        const safeStart = /^[0-2]\d:[0-5]\d$/.test(startHora) ? startHora : '09:00';
+        const durMin = Number(h.duracion_min) || 20;
+        const endHora = h.endHora || formatAgendaMinutesModClient((parseAgendaHhMmToMinutes(safeStart) ?? 540) + durMin);
+        dayRoutineEntries.push({
+            entryType: 'routine',
+            routineKind: 'habit',
+            fecha: fechaIso,
+            hora: safeStart,
+            endHora,
+            duracionMin: durMin,
+            estado: String(h.estado || 'programado').toLowerCase(),
+            titulo: h.titulo || tUi('Habit', 'Hábito'),
+            isCarryOver: false,
+            raw: h
+        });
+    });
+
     if (fechaIso === hoyIso) {
         const carryRaw = Array.isArray(agendaState.carryOverMealBreaks) && agendaState.carryOverMealBreaks.length > 0
             ? agendaState.carryOverMealBreaks
@@ -13751,6 +14066,26 @@ function normalizeAgendaFixedRoutineEntriesForDate(fechaIso, hoyIso) {
                 titulo: m.titulo || tUi('Break', 'Break'),
                 isCarryOver: true,
                 raw: m
+            });
+        });
+
+        const carryHabitRaw = Array.isArray(agendaState.carryOverHabits) ? agendaState.carryOverHabits : [];
+        carryHabitRaw.forEach((h) => {
+            if (!h || String(h.estado || '').toLowerCase() !== 'en_progreso') return;
+            const startHora = String(h.hora || h.hora_programada || '23:30').slice(0, 5);
+            const durMin = Number(h.duracion_min) || 20;
+            const endHora = h.endHora || formatAgendaMinutesModClient((parseAgendaHhMmToMinutes(startHora) ?? 1410) + durMin);
+            carryOverEntries.push({
+                entryType: 'routine',
+                routineKind: 'habit',
+                fecha: h.fechaOriginal || h.fecha,
+                hora: startHora,
+                endHora,
+                duracionMin: durMin,
+                estado: 'en_progreso',
+                titulo: h.titulo || tUi('Habit', 'Hábito'),
+                isCarryOver: true,
+                raw: h
             });
         });
     }
@@ -13782,20 +14117,29 @@ async function triggerAgendaFixedRoutineAction(entry, actionType, btnEl) {
     if (!entry || !entry.raw) return;
     const raw = entry.raw;
     const isWorkout = entry.routineKind === 'workout';
+    const isHabit = entry.routineKind === 'habit';
+    const habitTargetId = raw.habito_id || raw.id;
     const targetUrl = isWorkout
         ? `/api/workout/${encodeURIComponent(raw.id)}/${actionType}`
-        : `/api/meals-breaks/${encodeURIComponent(raw.id)}/${actionType}`;
+        : (isHabit
+            ? `/api/habits/${encodeURIComponent(habitTargetId)}/${actionType}`
+            : `/api/meals-breaks/${encodeURIComponent(raw.id)}/${actionType}`);
     const reqBody = isWorkout
         ? {
             fecha: raw.fecha,
             ...(raw.templateId ? { templateId: raw.templateId } : {}),
             ...(actionType === 'postpone' ? { offsetMinutes: 15 } : {})
         }
-        : {
-            fecha: raw.fechaOriginal || raw.fecha,
-            ...(raw.slot_clave ? { slot_clave: raw.slot_clave } : {}),
-            ...(actionType === 'postpone' ? { offsetMinutes: 15 } : {})
-        };
+        : (isHabit
+            ? {
+                fecha: raw.fechaOriginal || raw.fecha,
+                ...(actionType === 'postpone' ? { minutes: Number(currentSettings?.notificationDefaultSnoozeMinutes) || 15 } : {})
+            }
+            : {
+                fecha: raw.fechaOriginal || raw.fecha,
+                ...(raw.slot_clave ? { slot_clave: raw.slot_clave } : {}),
+                ...(actionType === 'postpone' ? { offsetMinutes: 15 } : {})
+            });
 
     const runAction = async () => {
         try {
@@ -13894,6 +14238,8 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
         kindPill.textContent = tUi('💤 Nap · Break', '💤 Siesta · Break');
     } else if (entry.routineKind === 'workout') {
         kindPill.textContent = `🏋️ ${tUi('Workout', 'Entrenamiento')}`;
+    } else if (entry.routineKind === 'habit') {
+        kindPill.textContent = `${entry.raw?.icono || '🌱'} ${tUi('Habit', 'Hábito')}`;
     } else {
         kindPill.textContent = tUi('☕ Break', '☕ Break');
     }
@@ -13970,8 +14316,9 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
                     actions.appendChild(btnPost);
                 }
             }
-            if (estado === 'completado' && /^\d+$/.test(String(entry.raw?.id || ''))) {
-                const reopenDomain = entry.routineKind === 'workout' ? 'workout' : 'meals';
+            if (estado === 'completado' && (entry.routineKind === 'habit' || /^\d+$/.test(String(entry.raw?.id || '')))) {
+                const reopenDomain = entry.routineKind === 'workout' ? 'workout' : (entry.routineKind === 'habit' ? 'habit' : 'meals');
+                const reopenTargetId = entry.routineKind === 'habit' ? (entry.raw?.habito_id || entry.raw?.id) : entry.raw.id;
                 const btnResume = document.createElement('button');
                 btnResume.type = 'button';
                 btnResume.className = 'btn-submit btn-small';
@@ -13981,7 +14328,7 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
                     ev.stopPropagation();
                     submitRoutineBlockReopen({
                         domain: reopenDomain,
-                        itemId: entry.raw.id,
+                        itemId: reopenTargetId,
                         targetEstado: 'en_progreso',
                         btnEl: btnResume
                     });
@@ -13996,7 +14343,7 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
                     ev.stopPropagation();
                     submitRoutineBlockReopen({
                         domain: reopenDomain,
-                        itemId: entry.raw.id,
+                        itemId: reopenTargetId,
                         targetEstado: 'programado',
                         btnEl: btnTodo
                     });
@@ -14011,19 +14358,22 @@ function crearElementoRutinaFijaAgenda(entry, { compact = false } = {}) {
         btnOpen.textContent = compact ? '↗' : tUi('Open module →', 'Abrir módulo →');
         btnOpen.title = entry.routineKind === 'workout'
             ? tUi('Open Workout & Stopwatch', 'Abrir Entrenamiento')
-            : tUi('Open Meals & Breaks', 'Abrir Comidas y Breaks');
+            : (entry.routineKind === 'habit'
+                ? tUi('Open Long-Term Habits', 'Abrir Hábitos')
+                : tUi('Open Meals & Breaks', 'Abrir Comidas y Breaks'));
         btnOpen.addEventListener('click', (ev) => {
             ev.stopPropagation();
             if (typeof showView === 'function') {
-                showView(entry.routineKind === 'workout' ? 'workout' : 'meals', true);
+                showView(entry.routineKind === 'workout' ? 'workout' : (entry.routineKind === 'habit' ? 'habits' : 'meals'), true);
             }
         });
         actions.appendChild(btnOpen);
 
-        if (!compact && (estado === 'en_progreso' || (entry.routineKind === 'workout' && estado === 'pausado')) && entry.raw?.id) {
+        const extTargetId = entry.routineKind === 'habit' ? (entry.raw?.habito_id || entry.raw?.id) : entry.raw?.id;
+        if (!compact && (estado === 'en_progreso' || (entry.routineKind === 'workout' && estado === 'pausado')) && extTargetId) {
             card.appendChild(createLiveExtendControls({
-                domain: entry.routineKind === 'workout' ? 'workout' : 'meals',
-                itemId: entry.raw.id,
+                domain: entry.routineKind === 'workout' ? 'workout' : (entry.routineKind === 'habit' ? 'habit' : 'meals'),
+                itemId: extTargetId,
                 currentStartHhMm: entry.hora,
                 currentDurationMin: entry.duracionMin,
                 currentEndHhMm: entry.endHora,
@@ -14700,9 +15050,14 @@ function cargarAgendaSemana({ preserveScroll = false } = {}) {
             .then(res => (res.ok ? res.json() : null))
             .catch(() => null)
         : Promise.resolve(null);
+    const habitsPromise = isAdminUser
+        ? fetch(`/api/get-habits-day?begin=${begin}&end=${end}`, fetchOpts)
+            .then(res => (res.ok ? res.json() : null))
+            .catch(() => null)
+        : Promise.resolve(null);
 
-    Promise.all([agendaPromise, workoutPromise, mealsPromise])
-        .then(([items, workouts, mealsPayload]) => {
+    Promise.all([agendaPromise, workoutPromise, mealsPromise, habitsPromise])
+        .then(([items, workouts, mealsPayload, habitsPayload]) => {
             if (!agendaLoadTracker.isCurrent(reqToken.seq)) return;
             if (loadingBanner) {
                 loadingBanner.hidden = true;
@@ -14714,6 +15069,8 @@ function cargarAgendaSemana({ preserveScroll = false } = {}) {
             agendaState.carryOverMealBreaks = Array.isArray(mealsPayload?.carryOverInProgress)
                 ? mealsPayload.carryOverInProgress
                 : agendaState.mealBreakItems.filter((m) => m && m.isCarryOverFromPreviousDay === true && String(m.estado || '').toLowerCase() === 'en_progreso');
+            agendaState.habitItems = Array.isArray(habitsPayload?.items) ? habitsPayload.items : [];
+            agendaState.carryOverHabits = Array.isArray(habitsPayload?.carryOverInProgress) ? habitsPayload.carryOverInProgress : [];
             syncDetectedActiveSession();
             renderAgendaBoard();
             if (typeof renderAgendaHeaderCalendar === 'function') {
@@ -14736,6 +15093,8 @@ function cargarAgendaSemana({ preserveScroll = false } = {}) {
             agendaState.workoutItems = [];
             agendaState.mealBreakItems = [];
             agendaState.carryOverMealBreaks = [];
+            agendaState.habitItems = [];
+            agendaState.carryOverHabits = [];
             renderAgendaBoard();
             if (typeof renderAgendaHeaderCalendar === 'function') {
                 renderAgendaHeaderCalendar(false);
@@ -19639,9 +19998,20 @@ function renderReminderTray(data) {
         horario: tUi('Open Schedule', 'Abrir Horario'),
         workout: tUi('Open Workout', 'Abrir Entrenamiento'),
         meals: tUi('Open Meals & Breaks', 'Abrir Comidas y Breaks'),
+        habits: tUi('Open Habits', 'Abrir Hábitos'),
         journal: tUi('Open Journal', 'Abrir Diario'),
-        english: tUi('Open English', 'Abrir Idiomas')
+        english: tUi('Open Languages', 'Abrir Idiomas')
     };
+
+    const currentActiveKeys = new Set(activeList.map((r) => String(r?.key || '')).filter(Boolean));
+    for (const prevKey of Array.from(lastDesktopNotifiedKeys)) {
+        if (!currentActiveKeys.has(prevKey)) {
+            lastDesktopNotifiedKeys.delete(prevKey);
+        }
+    }
+
+    const defaultSnoozeMin = Number(currentSettings?.notificationDefaultSnoozeMinutes) || 15;
+    const defaultExtendMin = Number(currentSettings?.notificationDefaultExtendMinutes) || 10;
 
     activeList.forEach(reminder => {
         const card = document.createElement('div');
@@ -19677,30 +20047,63 @@ function renderReminderTray(data) {
             actions.appendChild(goBtn);
         }
 
-        if (reminder.type === 'workout') {
-            if (reminder.workoutStage === 'ending' || reminder.workoutStage === 'ended') {
-                const finishBtn = document.createElement('button');
-                finishBtn.type = 'button';
-                finishBtn.className = 'reminder-btn done';
-                finishBtn.textContent = tUi('✅ Finish now', '✅ Terminar ahora');
-                finishBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'finish_workout', 0, finishBtn, card));
-                actions.appendChild(finishBtn);
+        const rType = String(reminder.type || '').toLowerCase();
+        const stLower = String(reminder.itemStatus || '').trim().toLowerCase();
+        const isInProgressItem = stLower === 'in_progress' || stLower === 'en_progreso' || stLower === 'pausado' ||
+            (rType === 'workout' && (reminder.workoutStage === 'ending' || reminder.workoutStage === 'ended')) ||
+            (rType === 'meals' && (reminder.mealStage === 'ending' || reminder.mealStage === 'ended')) ||
+            (rType === 'habit' && (reminder.habitStage === 'ending' || reminder.habitStage === 'ended')) ||
+            (rType === 'agenda' && (reminder.isDurationEndAlert || reminder.isDurationEndingAlert) && reminder.itemStatus === 'in_progress');
 
-                if (reminder.refId) {
-                    [5, 10].forEach((extMins) => {
-                        const extBtn = document.createElement('button');
-                        extBtn.type = 'button';
-                        extBtn.className = 'reminder-btn';
-                        extBtn.textContent = `+${extMins} min`;
-                        extBtn.addEventListener('click', () => submitLiveBlockExtension({
-                            domain: 'workout',
-                            itemId: reminder.refId,
-                            extraMinutes: extMins,
-                            btnEl: extBtn
-                        }));
-                        actions.appendChild(extBtn);
-                    });
-                }
+        if (rType === 'word' || rType === 'english') {
+            const ackBtn = document.createElement('button');
+            ackBtn.type = 'button';
+            ackBtn.className = 'reminder-btn done';
+            ackBtn.textContent = tUi('✓ OK (Got it)', '✓ OK (Enterado)');
+            ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
+            actions.appendChild(ackBtn);
+
+            const snzBtn = document.createElement('button');
+            snzBtn.type = 'button';
+            snzBtn.className = 'reminder-btn';
+            snzBtn.textContent = tUi(`⏳ Snooze ${defaultSnoozeMin}m`, `⏳ Posponer ${defaultSnoozeMin}m`);
+            snzBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'snooze', defaultSnoozeMin, snzBtn));
+            actions.appendChild(snzBtn);
+
+            const dismissBtn = document.createElement('button');
+            dismissBtn.type = 'button';
+            dismissBtn.className = 'reminder-btn';
+            dismissBtn.textContent = tUi('Dismiss', 'Ocultar');
+            dismissBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'dismiss', 0, dismissBtn));
+            actions.appendChild(dismissBtn);
+        } else if (['agenda', 'workout', 'meals', 'habit'].includes(rType)) {
+            const domainActs = {
+                agenda: { start: 'start_agenda', extend: 'extend_agenda', complete: 'complete_agenda', skip: 'skip_agenda' },
+                workout: { start: 'start_workout', extend: 'extend_workout', complete: 'finish_workout', skip: 'skip_workout' },
+                meals: { start: 'start_meal', extend: 'extend_meal', complete: 'complete_meal', skip: 'skip_meal' },
+                habit: { start: 'start_habit', extend: 'extend_habit', complete: 'complete_habit', skip: 'skip_habit' }
+            }[rType];
+
+            if (isInProgressItem) {
+                const doneBtn = document.createElement('button');
+                doneBtn.type = 'button';
+                doneBtn.className = 'reminder-btn done';
+                doneBtn.textContent = tUi('✅ Complete', '✅ Completar');
+                doneBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, domainActs.complete, 0, doneBtn, card));
+                actions.appendChild(doneBtn);
+
+                const extPresets = Array.from(new Set([defaultExtendMin, 5, 10])).filter((n) => Number.isFinite(n) && n > 0);
+                extPresets.forEach((extMins) => {
+                    const extBtn = document.createElement('button');
+                    extBtn.type = 'button';
+                    extBtn.className = 'reminder-btn';
+                    extBtn.textContent = extMins === defaultExtendMin
+                        ? tUi(`⏱️ +${extMins}m`, `⏱️ +${extMins}m`)
+                        : `+${extMins}m`;
+                    extBtn.title = tUi(`Extend ${extMins} min`, `Extender ${extMins} min`);
+                    extBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, domainActs.extend, extMins, extBtn, card));
+                    actions.appendChild(extBtn);
+                });
 
                 const ackBtn = document.createElement('button');
                 ackBtn.type = 'button';
@@ -19712,23 +20115,32 @@ function renderReminderTray(data) {
                 const startBtn = document.createElement('button');
                 startBtn.type = 'button';
                 startBtn.className = 'reminder-btn done';
-                startBtn.textContent = tUi('▶ Start', '▶ Iniciar');
-                startBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'start_workout', 0, startBtn, card));
+                startBtn.textContent = tUi('▶ Start', '▶ Empezar');
+                startBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, domainActs.start, 0, startBtn, card));
                 actions.appendChild(startBtn);
 
                 const snzBtn = document.createElement('button');
                 snzBtn.type = 'button';
                 snzBtn.className = 'reminder-btn';
-                snzBtn.textContent = tUi('Snooze 15m', 'Posponer 15m');
-                snzBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'snooze', 15, snzBtn, card));
+                snzBtn.textContent = tUi(`⏳ Snooze ${defaultSnoozeMin}m`, `⏳ Posponer ${defaultSnoozeMin}m`);
+                snzBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, 'snooze', defaultSnoozeMin, snzBtn, card));
                 actions.appendChild(snzBtn);
 
-                const skipBtn = document.createElement('button');
-                skipBtn.type = 'button';
-                skipBtn.className = 'reminder-btn';
-                skipBtn.textContent = tUi('⏭ Skip Today', '⏭ Skipear hoy');
-                skipBtn.addEventListener('click', () => runWorkoutTrayAction(reminder, 'skip_workout', 0, skipBtn, card));
-                actions.appendChild(skipBtn);
+                if (rType === 'meals' && reminder.mealKind === 'meal') {
+                    const doneBtn = document.createElement('button');
+                    doneBtn.type = 'button';
+                    doneBtn.className = 'reminder-btn';
+                    doneBtn.textContent = tUi('✅ Complete', '✅ Completar');
+                    doneBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, domainActs.complete, 0, doneBtn, card));
+                    actions.appendChild(doneBtn);
+                } else {
+                    const skipBtn = document.createElement('button');
+                    skipBtn.type = 'button';
+                    skipBtn.className = 'reminder-btn';
+                    skipBtn.textContent = tUi('⏭ Skip', '⏭ Skipear');
+                    skipBtn.addEventListener('click', () => runUnifiedTrayAction(reminder, domainActs.skip, 0, skipBtn, card));
+                    actions.appendChild(skipBtn);
+                }
 
                 const ackBtn = document.createElement('button');
                 ackBtn.type = 'button';
@@ -19737,116 +20149,45 @@ function renderReminderTray(data) {
                 ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
                 actions.appendChild(ackBtn);
             }
-        } else if (reminder.type === 'meals') {
-            const doneBtn = document.createElement('button');
-            doneBtn.type = 'button';
-            doneBtn.className = 'reminder-btn done';
-            doneBtn.textContent = tUi('✅ Complete', '✅ Listo');
-            doneBtn.addEventListener('click', () => runMealBreakTrayAction(reminder, 'complete_meal', 0, doneBtn, card));
-            actions.appendChild(doneBtn);
+        } else {
+            if (reminder.canComplete && reminder.refId) {
+                const doneBtn = document.createElement('button');
+                doneBtn.type = 'button';
+                doneBtn.className = 'reminder-btn done';
+                doneBtn.textContent = tUi('✓ Mark done', '✓ Marcar hecha');
+                doneBtn.addEventListener('click', () => completeReminderAgendaItem(reminder, doneBtn));
+                actions.appendChild(doneBtn);
+            }
 
-            const mealExtTarget = reminder.refId || reminder.mealTargetId;
-            if ((reminder.mealStage === 'ending' || reminder.mealStage === 'ended') && mealExtTarget && /^\d+$/.test(String(mealExtTarget))) {
-                [5, 10].forEach((extMins) => {
-                    const extBtn = document.createElement('button');
-                    extBtn.type = 'button';
-                    extBtn.className = 'reminder-btn';
-                    extBtn.textContent = `+${extMins} min`;
-                    extBtn.addEventListener('click', () => submitLiveBlockExtension({
-                        domain: 'meals',
-                        itemId: mealExtTarget,
-                        extraMinutes: extMins,
-                        btnEl: extBtn
-                    }));
-                    actions.appendChild(extBtn);
+            const isCommuteAckCard = Boolean(
+                reminder.ackKey || ['class', 'residencias', 'work'].includes(rType)
+            );
+            if (isCommuteAckCard) {
+                const ackBtn = document.createElement('button');
+                ackBtn.type = 'button';
+                ackBtn.className = 'reminder-btn done';
+                ackBtn.textContent = tUi('✓ OK (Got it)', '✓ OK (Enterado)');
+                ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
+                actions.appendChild(ackBtn);
+            }
+
+            if (reminder.canSnooze) {
+                Array.from(new Set([defaultSnoozeMin, 30, 60])).forEach(mins => {
+                    const snzBtn = document.createElement('button');
+                    snzBtn.type = 'button';
+                    snzBtn.className = 'reminder-btn';
+                    snzBtn.textContent = mins === 60 ? tUi('Snooze 1h', 'Posponer 1h') : tUi(`Snooze ${mins}m`, `Posponer ${mins}m`);
+                    snzBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'snooze', mins, snzBtn));
+                    actions.appendChild(snzBtn);
                 });
             }
 
-            const snzBtn = document.createElement('button');
-            snzBtn.type = 'button';
-            snzBtn.className = 'reminder-btn';
-            snzBtn.textContent = tUi('Snooze 15m', 'Posponer 15m');
-            snzBtn.addEventListener('click', () => runMealBreakTrayAction(reminder, 'snooze', 15, snzBtn, card));
-            actions.appendChild(snzBtn);
-
-            const ackBtn = document.createElement('button');
-            ackBtn.type = 'button';
-            ackBtn.className = 'reminder-btn';
-            ackBtn.textContent = '✓ OK';
-            ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
-            actions.appendChild(ackBtn);
-        } else {
-        if (reminder.canComplete && reminder.refId) {
-            const doneBtn = document.createElement('button');
-            doneBtn.type = 'button';
-            doneBtn.className = 'reminder-btn done';
-            doneBtn.textContent = tUi('✓ Mark done', '✓ Marcar hecha');
-            doneBtn.addEventListener('click', () => completeReminderAgendaItem(reminder, doneBtn));
-            actions.appendChild(doneBtn);
-        }
-
-        if (
-            reminder.type === 'agenda' &&
-            reminder.refId &&
-            (reminder.isDurationEndAlert || reminder.isDurationEndingAlert)
-        ) {
-            [5, 10].forEach((extMins) => {
-                const extBtn = document.createElement('button');
-                extBtn.type = 'button';
-                extBtn.className = 'reminder-btn';
-                extBtn.textContent = `+${extMins} min`;
-                extBtn.addEventListener('click', () => submitLiveBlockExtension({
-                    domain: 'agenda',
-                    itemId: reminder.refId,
-                    extraMinutes: extMins,
-                    btnEl: extBtn
-                }));
-                actions.appendChild(extBtn);
-            });
-        }
-
-        const isCommuteAckCard = Boolean(
-            reminder.ackKey || ['class', 'residencias', 'work'].includes(String(reminder.type || ''))
-        );
-        if (isCommuteAckCard) {
-            const isAgendaAck = String(reminder.type || '') === 'agenda';
-            const ackBtn = document.createElement('button');
-            ackBtn.type = 'button';
-            ackBtn.className = 'reminder-btn done';
-            ackBtn.textContent = isAgendaAck
-                ? tUi('✓ OK', '✓ OK')
-                : tUi('✓ OK (Got it)', '✓ OK (Enterado)');
-            ackBtn.title = isAgendaAck
-                ? tUi(
-                    'Confirm and stop remaining pre/post reminders for this activity',
-                    'Confirmar enterado y detener los recordatorios restantes de esta actividad'
-                )
-                : tUi(
-                    'Confirm and stop remaining commute alerts for this class/shift today',
-                    'Confirmar enterado y detener los siguientes avisos de esta clase/turno hoy'
-                );
-            ackBtn.addEventListener('click', () => acknowledgeCommuteReminder(reminder, ackBtn, card));
-            actions.appendChild(ackBtn);
-        }
-
-        if (reminder.canSnooze) {
-            [15, 30, 60].forEach(mins => {
-                const snzBtn = document.createElement('button');
-                snzBtn.type = 'button';
-                snzBtn.className = 'reminder-btn';
-                snzBtn.textContent = mins === 60 ? tUi('Snooze 1h', 'Posponer 1h') : tUi(`Snooze ${mins}m`, `Posponer ${mins}m`);
-                snzBtn.title = tUi(`Postpone this reminder for ${mins} minutes`, `Posponer este recordatorio ${mins} minutos`);
-                snzBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'snooze', mins, snzBtn));
-                actions.appendChild(snzBtn);
-            });
-        }
-
-        const dismissBtn = document.createElement('button');
-        dismissBtn.type = 'button';
-        dismissBtn.className = 'reminder-btn';
-        dismissBtn.textContent = tUi('Dismiss', 'Ocultar');
-        dismissBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'dismiss', 0, dismissBtn));
-        actions.appendChild(dismissBtn);
+            const dismissBtn = document.createElement('button');
+            dismissBtn.type = 'button';
+            dismissBtn.className = 'reminder-btn';
+            dismissBtn.textContent = tUi('Dismiss', 'Ocultar');
+            dismissBtn.addEventListener('click', () => snoozeOrDismissReminder(reminder, 'dismiss', 0, dismissBtn));
+            actions.appendChild(dismissBtn);
         }
 
         card.append(info, actions);
@@ -19855,23 +20196,13 @@ function renderReminderTray(data) {
         if (
             currentSettings &&
             currentSettings.desktopNotificationsEnabled === true &&
+            isDesktopChromiumBrowser() &&
             'Notification' in window &&
             Notification.permission === 'granted' &&
             !lastDesktopNotifiedKeys.has(reminder.key)
         ) {
             lastDesktopNotifiedKeys.add(reminder.key);
-            try {
-                const n = new Notification(reminder.title || 'Personal Control Hub', {
-                    body: reminder.message || '',
-                    tag: reminder.key
-                });
-                n.onclick = () => {
-                    window.focus();
-                    openReminderTarget(reminder);
-                };
-            } catch (_) {
-                // Ignore browser Notification runtime error
-            }
+            dispatchDesktopNotificationForReminder(reminder);
         }
     });
 
@@ -19889,6 +20220,73 @@ function renderReminderTray(data) {
     }
 
     tray.hidden = false;
+}
+
+function runUnifiedTrayAction(reminder, action, minutes = 0, triggerBtn = null, cardEl = null) {
+    const rType = String(reminder?.type || '').toLowerCase();
+    if (rType === 'workout' && ['start_workout', 'finish_workout', 'skip_workout', 'snooze'].includes(action)) {
+        return runWorkoutTrayAction(reminder, action, minutes, triggerBtn, cardEl);
+    }
+    if (rType === 'meals' && ['complete_meal', 'snooze'].includes(action)) {
+        return runMealBreakTrayAction(reminder, action, minutes, triggerBtn, cardEl);
+    }
+    runWithButtonLock(triggerBtn, async () => {
+        try {
+            const resData = await submitMutationRequest({
+                url: '/api/reminders/snooze',
+                method: 'POST',
+                scopeKey: `reminder-unified-${rType}-${action}:${reminder.key}`,
+                signature: `${action}:${minutes}:${Date.now()}`,
+                buildBody: () => ({
+                    key: reminder.key,
+                    action,
+                    minutes,
+                    type: rType || 'general',
+                    refId: reminder.refId || null,
+                    workoutTargetId: reminder.workoutTargetId || null,
+                    mealTargetId: reminder.mealTargetId || null,
+                    habitTargetId: reminder.habitTargetId || null,
+                    title: reminder.title,
+                    message: reminder.message || ''
+                }),
+                parseJson: true
+            });
+            if (cardEl && cardEl.parentElement) {
+                cardEl.remove();
+            }
+            const tray = document.getElementById('reminderTray');
+            if (tray && tray.children.length === 0) {
+                tray.hidden = true;
+            }
+            if (!notifyOverrunDominoIfAny(resData)) {
+                const crossToast = action === 'snooze'
+                    ? buildMidnightCrossPostponeToast(
+                        resData?.previousFecha || reminder.targetDate,
+                        resData?.newFecha || resData?.item?.fecha,
+                        resData?.newHora || resData?.item?.hora
+                    )
+                    : '';
+                const shiftedCount = Number(resData?.shiftedCount) || 0;
+                const shiftToast = shiftedCount > 0 && resData?.message
+                    ? tServer(resData.message)
+                    : '';
+                showToast('ok', crossToast || shiftToast || tServer(resData?.message || tUi('Updated.', 'Actualizado.')));
+            }
+            if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+            if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+            if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
+            if (typeof cargarHabitsVista === 'function') cargarHabitsVista({ silent: true });
+            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                cargarInicioResumen();
+            }
+            cargarRecordatoriosActivos();
+        } catch (err) {
+            if (handleActiveSessionConflictError(err)) {
+                return;
+            }
+            showToast('err', `${tUi('Error updating reminder', 'Error al actualizar recordatorio')}: ${tServer(err.message)}`);
+        }
+    }, { loadingText: '...' });
 }
 
 function runWorkoutTrayAction(reminder, action, minutes = 0, triggerBtn = null, cardEl = null) {
@@ -20350,6 +20748,15 @@ function aplicarSettingsEnEstado(settings, { syncAgendaDefaults = false, fromRem
     if (typeof syncSettingsMealEndingLeadUI === 'function') {
         syncSettingsMealEndingLeadUI(settings.mealBreakEndingLeadMinutes);
     }
+    if (typeof syncSettingsHabitEndingLeadUI === 'function') {
+        syncSettingsHabitEndingLeadUI(settings.habitEndingLeadMinutes);
+    }
+    if (settings.desktopNotificationsEnabled && typeof ensureDesktopNotificationServiceWorker === 'function') {
+        ensureDesktopNotificationServiceWorker();
+    }
+    if (typeof updatePcNotificationPermissionBadge === 'function') {
+        updatePcNotificationPermissionBadge();
+    }
     if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
         syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
     }
@@ -20687,6 +21094,11 @@ function populateSettingsForm(settings = {}) {
         : '';
     setVal('setPublicBaseUrl', settings.publicBaseUrl || originFallback);
     setCheck('setDesktopNotify', settings.desktopNotificationsEnabled);
+    setVal('setNotificationDefaultSnoozeMin', settings.notificationDefaultSnoozeMinutes ?? 15);
+    setVal('setNotificationDefaultExtendMin', settings.notificationDefaultExtendMinutes ?? 10);
+    if (typeof updatePcNotificationPermissionBadge === 'function') {
+        updatePcNotificationPermissionBadge();
+    }
 
     setCheck('setMoodEnabled', settings.moodRemindersEnabled !== false);
     setCheck('setMoodNotifyPending', settings.moodNotifyPending !== false);
@@ -20748,8 +21160,13 @@ function populateSettingsForm(settings = {}) {
     setCheck('setWorkoutRemindersPaused', settings.workoutRemindersPaused === true);
     setCheck('setMealRemindersEnabled', settings.mealRemindersEnabled === true);
     setCheck('setMealRemindersPaused', settings.mealRemindersPaused === true);
+    setCheck('setHabitRemindersEnabled', settings.habitRemindersEnabled === true);
+    setCheck('setHabitRemindersPaused', settings.habitRemindersPaused === true);
     if (typeof syncSettingsMealEndingLeadUI === 'function') {
         syncSettingsMealEndingLeadUI(settings.mealBreakEndingLeadMinutes);
+    }
+    if (typeof syncSettingsHabitEndingLeadUI === 'function') {
+        syncSettingsHabitEndingLeadUI(settings.habitEndingLeadMinutes);
     }
     if (typeof syncSettingsAgendaEndingLeadUI === 'function') {
         syncSettingsAgendaEndingLeadUI(settings.agendaEndingLeadMinutes);
@@ -20850,6 +21267,16 @@ function collectSettingsFormPayload() {
         ntfyPriority: Number(document.getElementById('setNtfyPriority')?.value || 4),
         publicBaseUrl: String(document.getElementById('setPublicBaseUrl')?.value || '').trim(),
         desktopNotificationsEnabled: Boolean(document.getElementById('setDesktopNotify')?.checked),
+        notificationDefaultSnoozeMinutes: (() => {
+            const rawVal = document.getElementById('setNotificationDefaultSnoozeMin')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 1 && parsed <= 240 ? parsed : 15;
+        })(),
+        notificationDefaultExtendMinutes: (() => {
+            const rawVal = document.getElementById('setNotificationDefaultExtendMin')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 1 && parsed <= 120 ? parsed : 10;
+        })(),
 
         moodRemindersEnabled: Boolean(document.getElementById('setMoodEnabled')?.checked),
         moodNotifyPending: Boolean(document.getElementById('setMoodNotifyPending')?.checked),
@@ -20909,6 +21336,13 @@ function collectSettingsFormPayload() {
         mealRemindersPaused: Boolean(document.getElementById('setMealRemindersPaused')?.checked),
         mealBreakEndingLeadMinutes: (() => {
             const rawVal = document.getElementById('setMealBreakEndingLeadMin')?.value;
+            const parsed = Number(rawVal);
+            return Number.isInteger(parsed) && parsed >= 0 && parsed <= 60 ? parsed : 5;
+        })(),
+        habitRemindersEnabled: Boolean(document.getElementById('setHabitRemindersEnabled')?.checked),
+        habitRemindersPaused: Boolean(document.getElementById('setHabitRemindersPaused')?.checked),
+        habitEndingLeadMinutes: (() => {
+            const rawVal = document.getElementById('setHabitEndingLeadMin')?.value;
             const parsed = Number(rawVal);
             return Number.isInteger(parsed) && parsed >= 0 && parsed <= 60 ? parsed : 5;
         })(),
@@ -21177,6 +21611,107 @@ function initSettingsHandlers() {
         });
     }
 
+    const btnGoHabits = document.getElementById('btnSettingsGoHabits');
+    if (btnGoHabits) {
+        btnGoHabits.addEventListener('click', () => {
+            if (typeof showView === 'function') {
+                showView('habits', true);
+            }
+        });
+    }
+
+    const setHabitLeadPresetEl = document.getElementById('setHabitEndingLeadPreset');
+    const setHabitLeadMinEl = document.getElementById('setHabitEndingLeadMin');
+    if (setHabitLeadPresetEl && setHabitLeadMinEl) {
+        setHabitLeadPresetEl.addEventListener('change', () => {
+            const v = setHabitLeadPresetEl.value;
+            if (v === 'custom') {
+                setHabitLeadMinEl.focus();
+                return;
+            }
+            setHabitLeadMinEl.value = v;
+        });
+        setHabitLeadMinEl.addEventListener('input', () => {
+            const raw = String(setHabitLeadMinEl.value || '').trim();
+            setHabitLeadPresetEl.value = ['0', '5', '10', '15'].includes(raw) ? raw : 'custom';
+        });
+    }
+
+    const btnReqPcPerm = document.getElementById('btnRequestPcNotifyPermission');
+    if (btnReqPcPerm) {
+        btnReqPcPerm.addEventListener('click', async () => {
+            if (!isDesktopChromiumBrowser()) {
+                updatePcNotificationPermissionBadge();
+                showToast('info', tUi(
+                    'Mobile browser detected — alerts remain exclusive to ntfy with no duplicate popups.',
+                    'Celular detectado — tus alertas siguen exclusivas por ntfy sin duplicados.'
+                ));
+                return;
+            }
+            if (!('Notification' in window)) return;
+            try {
+                const perm = await Notification.requestPermission();
+                if (perm === 'granted') {
+                    if (desktopCheck) desktopCheck.checked = true;
+                    await ensureDesktopNotificationServiceWorker();
+                    showToast('ok', tUi(
+                        'Chrome/Edge desktop notifications enabled! Save Settings to keep it active.',
+                        '¡Notificaciones nativas en Chrome/Edge activadas! Guarda Cambios para mantenerlo activo.'
+                    ));
+                } else if (perm === 'denied') {
+                    if (desktopCheck) desktopCheck.checked = false;
+                    showToast('err', tUi(
+                        'Notification permission blocked in browser settings.',
+                        'Permiso de notificaciones bloqueado en la configuración del navegador.'
+                    ));
+                }
+            } catch (_) {}
+            updatePcNotificationPermissionBadge();
+        });
+    }
+
+    const btnTestPc = document.getElementById('btnTestPcNotification');
+    if (btnTestPc) {
+        btnTestPc.addEventListener('click', async () => {
+            if (!isDesktopChromiumBrowser()) {
+                updatePcNotificationPermissionBadge();
+                showToast('info', tUi(
+                    'Desktop PC notifications only fire on Chrome/Edge PC. Mobile uses ntfy.',
+                    'Las notificaciones de PC solo se muestran en Chrome/Edge de escritorio. En celular se usa ntfy.'
+                ));
+                return;
+            }
+            if ('Notification' in window && Notification.permission === 'default') {
+                try { await Notification.requestPermission(); } catch (_) {}
+                updatePcNotificationPermissionBadge();
+            }
+            if (!('Notification' in window) || Notification.permission !== 'granted') {
+                updatePcNotificationPermissionBadge();
+                showToast('err', tUi(
+                    'Grant notification permission in Chrome/Edge first.',
+                    'Primero concede permiso de notificaciones en Chrome/Edge.'
+                ));
+                return;
+            }
+            const ok = await dispatchDesktopNotificationForReminder({
+                key: `test:pc:${Date.now()}`,
+                type: 'test',
+                title: tUi('Personal Daily Hub — PC Alert Ready', 'Personal Daily Hub — Alerta PC Lista'),
+                message: tUi(
+                    'Chrome/Edge native notification test worked! Mobile stays on ntfy without duplicates.',
+                    '¡Prueba exitosa en Chrome/Edge! Tu celular continúa por ntfy sin duplicados.'
+                ),
+                targetView: 'settings',
+                canSnooze: false
+            });
+            if (ok) {
+                showToast('ok', tUi('Test PC notification sent!', '¡Notificación de prueba enviada en PC!'));
+            } else {
+                showToast('err', tUi('Could not show browser notification.', 'No se pudo mostrar la notificación del navegador.'));
+            }
+        });
+    }
+
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange(() => {
             renderAgendaReminderLivePreview();
@@ -21233,16 +21768,24 @@ function initSettingsHandlers() {
 
     if (desktopCheck) {
         desktopCheck.addEventListener('change', () => {
-            if (desktopCheck.checked && 'Notification' in window && Notification.permission === 'default') {
+            if (desktopCheck.checked && isDesktopChromiumBrowser() && 'Notification' in window && Notification.permission === 'default') {
                 Notification.requestPermission().then(perm => {
-                    if (perm === 'denied') {
+                    if (perm === 'granted') {
+                        ensureDesktopNotificationServiceWorker();
+                    } else if (perm === 'denied') {
                         desktopCheck.checked = false;
                         setSettingsBanner('err', tUi(
                             'Browser denied desktop notifications. Phone notifications remain independent via ntfy.',
                             'El navegador denegó las notificaciones de escritorio. Las del celular siguen independientes vía ntfy.'
                         ));
                     }
+                    updatePcNotificationPermissionBadge();
                 }).catch(() => { });
+            } else if (desktopCheck.checked) {
+                ensureDesktopNotificationServiceWorker();
+                updatePcNotificationPermissionBadge();
+            } else {
+                updatePcNotificationPermissionBadge();
             }
         });
     }
@@ -26370,6 +26913,7 @@ function refreshDynamicLanguageViews(forcedLang = '') {
         else if (vid === 'view-sueno' && typeof cargarSuenoHoy === 'function') cargarSuenoHoy();
         else if (vid === 'view-workout' && typeof renderWorkoutAllSections === 'function') renderWorkoutAllSections();
         else if (vid === 'view-meals' && typeof renderMealsAllSections === 'function') renderMealsAllSections();
+        else if (vid === 'view-habits' && typeof renderHabitsAllSections === 'function') renderHabitsAllSections();
         else if (vid === 'view-journal' && typeof renderJournalDailyCoverage === 'function' && lastJournalDailyStatus) renderJournalDailyCoverage(lastJournalDailyStatus);
         else if (vid === 'view-english') {
             if (typeof renderMusicCatalog === 'function') renderMusicCatalog();
@@ -26714,7 +27258,7 @@ function applyDeepLinkParamsFromUrl(searchStr = '', hashStr = '') {
 // ==========================================
 // REAL-TIME CROSS-SESSION SYNC (SSE + /api/sync/revisions)
 // ==========================================
-const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals'];
+const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals', 'habits'];
 const lastAppliedSyncRevisions = {};
 const localSyncWriteTimestamps = {};
 const pendingSyncScopes = new Set();
@@ -26736,6 +27280,7 @@ function inferSyncScopeFromUrl(urlStr = '') {
     if (/\/api\/(send-to-pc|journal\/)/i.test(clean)) return 'journal';
     if (/\/api\/(get-workout|workout)/i.test(clean)) return 'workout';
     if (/\/api\/(get-meals-breaks|meals-breaks)/i.test(clean)) return 'meals';
+    if (/\/api\/(get-habits-day|habits)/i.test(clean)) return 'habits';
     return '';
 }
 
@@ -26780,7 +27325,7 @@ function applySyncScopesToActiveView(scopesToApply) {
             .catch(() => { });
     }
 
-    if (activeViewId === 'view-inicio' && (scopeSet.has('mood') || scopeSet.has('sleep') || scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('settings'))) {
+    if (activeViewId === 'view-inicio' && (scopeSet.has('mood') || scopeSet.has('sleep') || scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('habits') || scopeSet.has('settings'))) {
         if (typeof cargarInicioResumen === 'function') cargarInicioResumen();
     } else if (activeViewId === 'view-mood' && scopeSet.has('mood')) {
         if (typeof cargarMoodsHoy === 'function') cargarMoodsHoy();
@@ -26790,9 +27335,11 @@ function applySyncScopesToActiveView(scopesToApply) {
         if (typeof cargarWorkoutVista === 'function') cargarWorkoutVista({ silent: true });
     } else if (activeViewId === 'view-meals' && (scopeSet.has('meals') || scopeSet.has('settings'))) {
         if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
+    } else if (activeViewId === 'view-habits' && (scopeSet.has('habits') || scopeSet.has('settings'))) {
+        if (typeof cargarHabitsVista === 'function') cargarHabitsVista({ silent: true });
     } else if (activeViewId === 'view-crisis' && scopeSet.has('crisis')) {
         if (typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
-    } else if (activeViewId === 'view-agenda' && (scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('settings'))) {
+    } else if (activeViewId === 'view-agenda' && (scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('habits') || scopeSet.has('settings'))) {
         if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
     } else if (activeViewId === 'view-horario' && scopeSet.has('planner')) {
         if (typeof cargarPlannerVista === 'function') cargarPlannerVista();
@@ -29984,6 +30531,645 @@ function initMealsHandlers() {
     }
 }
 
+// ==========================================
+// LONG-TERM HABITS CONTROLLER (#view-habits) & PC PERMISSION BADGE
+// ==========================================
+function syncSettingsHabitEndingLeadUI(rawLead) {
+    const val = (rawLead !== undefined && rawLead !== null && Number.isInteger(Number(rawLead)) && Number(rawLead) >= 0 && Number(rawLead) <= 60)
+        ? Number(rawLead)
+        : 5;
+    const minEl = document.getElementById('setHabitEndingLeadMin');
+    const presetEl = document.getElementById('setHabitEndingLeadPreset');
+    if (minEl && document.activeElement !== minEl) {
+        minEl.value = String(val);
+    }
+    if (presetEl && document.activeElement !== presetEl) {
+        presetEl.value = ['0', '5', '10', '15'].includes(String(val)) ? String(val) : 'custom';
+    }
+}
+
+function updatePcNotificationPermissionBadge() {
+    const badge = document.getElementById('pcNotifyPermissionStatus');
+    if (!badge) return;
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+        badge.className = 'ntfy-delivery-status-pill is-idle';
+        badge.textContent = tUi('Unavailable in this browser', 'No disponible en este navegador');
+        return;
+    }
+    if (!isDesktopChromiumBrowser()) {
+        badge.className = 'ntfy-delivery-status-pill is-ready';
+        badge.textContent = tUi('📱 Mobile: uses ntfy only (no duplicates)', '📱 Celular: solo ntfy (sin duplicados)');
+        return;
+    }
+    const perm = Notification.permission;
+    if (perm === 'granted') {
+        badge.className = 'ntfy-delivery-status-pill is-ok';
+        badge.textContent = tUi('✅ Enabled in Chrome / Edge', '✅ Activado en Chrome / Edge');
+    } else if (perm === 'denied') {
+        badge.className = 'ntfy-delivery-status-pill is-err';
+        badge.textContent = tUi('⛔ Blocked in browser settings', '⛔ Bloqueado en el navegador');
+    } else {
+        badge.className = 'ntfy-delivery-status-pill is-idle';
+        badge.textContent = tUi('🟡 Pending permission', '🟡 Permiso pendiente');
+    }
+}
+
+const habitsState = {
+    selectedDate: formatLocalDate(new Date()),
+    catalog: [],
+    todayItems: [],
+    carryOverItems: [],
+    summary: { total: 0, completed: 0, inProgress: 0, skipped: 0, pending: 0 },
+    postponeTarget: null,
+    timerInterval: null
+};
+const habitsLoadTracker = createRequestTracker();
+let habitsHandlersInitialized = false;
+
+function formatHabitClockElapsed(sec = 0) {
+    const clean = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(clean / 3600);
+    const m = Math.floor((clean % 3600) / 60);
+    const s = clean % 60;
+    return h > 0
+        ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+        : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function getHabitsStatusLabel(estado = 'programado') {
+    const st = String(estado || 'programado').toLowerCase();
+    if (st === 'en_progreso') return tUi('IN PROGRESS', 'EN PROGRESO');
+    if (st === 'completado') return tUi('COMPLETED', 'COMPLETADO');
+    if (st === 'omitido') return tUi('SKIPPED', 'OMITIDO');
+    return tUi('PENDING', 'PENDIENTE');
+}
+
+function stopHabitsLiveTimer() {
+    if (habitsState.timerInterval) {
+        clearInterval(habitsState.timerInterval);
+        habitsState.timerInterval = null;
+    }
+}
+
+function startHabitsLiveTimerIfNeeded() {
+    stopHabitsLiveTimer();
+    const all = [...(habitsState.carryOverItems || []), ...(habitsState.todayItems || [])];
+    const active = all.find((h) => h && String(h.estado || '').toLowerCase() === 'en_progreso');
+    const banner = document.getElementById('habitsActiveBanner');
+    const titleEl = document.getElementById('habitsActiveTitle');
+    const timerEl = document.getElementById('habitsActiveTimer');
+    if (!active || !banner || !titleEl || !timerEl) {
+        if (banner) banner.hidden = true;
+        return;
+    }
+
+    banner.hidden = false;
+    titleEl.textContent = `${active.icono || '🌱'} ${active.titulo || tUi('Habit', 'Hábito')}`;
+    let elapsedSec = Number(active.elapsedSeconds) || 0;
+    const targetSec = Math.max(60, (Number(active.duracion_min) || 20) * 60);
+    const updateClock = () => {
+        const rem = Math.max(0, targetSec - elapsedSec);
+        timerEl.textContent = `${formatHabitClockElapsed(elapsedSec)} · ${tUi('Left', 'Resta')}: ${formatHabitClockElapsed(rem)}`;
+    };
+    updateClock();
+    habitsState.timerInterval = setInterval(() => {
+        elapsedSec += 1;
+        updateClock();
+    }, 1000);
+}
+
+function openHabitPostponeBox(habitItem) {
+    const box = document.getElementById('habitPostponeControls');
+    const titleEl = document.getElementById('habitPostponeTitle');
+    if (!box || !habitItem) return;
+    habitsState.postponeTarget = habitItem;
+    if (titleEl) {
+        titleEl.textContent = `⏳ ${tUi('Postpone', 'Posponer')}: ${habitItem.icono || '🌱'} ${habitItem.titulo || ''}`;
+    }
+    box.hidden = false;
+}
+
+async function runHabitPostponeFromBox(minutesNum) {
+    const target = habitsState.postponeTarget;
+    if (!target) return;
+    const habId = target.habito_id || target.id;
+    try {
+        const resData = await submitMutationRequest({
+            url: `/api/habits/${encodeURIComponent(habId)}/postpone`,
+            method: 'POST',
+            scopeKey: `habit-postpone:${habId}`,
+            signature: `${habId}:${minutesNum}:${Date.now()}`,
+            buildBody: () => ({ fecha: target.fecha || habitsState.selectedDate, minutes: Number(minutesNum) }),
+            parseJson: true
+        });
+        const box = document.getElementById('habitPostponeControls');
+        if (box) box.hidden = true;
+        habitsState.postponeTarget = null;
+        showToast('ok', tServer(resData?.message || tUi('Habit postponed.', 'Hábito pospuesto.')));
+        await cargarHabitsVista({ silent: true });
+        if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+        if (typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
+    } catch (err) {
+        showToast('err', tServer(err?.message || 'Could not postpone habit.'));
+    }
+}
+
+async function runHabitItemAction(habitItem, actionName, btnEl = null) {
+    if (!habitItem) return;
+    const habId = habitItem.habito_id || habitItem.id;
+    const url = `/api/habits/${encodeURIComponent(habId)}/${actionName}`;
+    const fecha = habitItem.fechaOriginal || habitItem.fecha || habitsState.selectedDate;
+    const exec = async () => {
+        try {
+            const resData = await submitMutationRequest({
+                url,
+                method: 'POST',
+                scopeKey: `habit-${actionName}:${habId}:${fecha}`,
+                signature: `${habId}:${actionName}:${Date.now()}`,
+                buildBody: () => ({ fecha }),
+                parseJson: true
+            });
+            if (!notifyOverrunDominoIfAny(resData)) {
+                showToast('ok', tServer(resData?.message || tUi('Habit updated!', '¡Hábito actualizado!')));
+            }
+            await cargarHabitsVista({ silent: true });
+            if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+            if (typeof cargarRecordatoriosActivos === 'function') cargarRecordatoriosActivos();
+            if (typeof cargarInicioResumen === 'function' && document.querySelector('.app-view.active')?.id === 'view-inicio') {
+                cargarInicioResumen();
+            }
+        } catch (err) {
+            if (handleActiveSessionConflictError(err)) return;
+            showToast('err', tServer(err?.message || 'Could not update habit.'));
+        }
+    };
+    if (btnEl && typeof runWithButtonLock === 'function') {
+        await runWithButtonLock(btnEl, exec);
+    } else {
+        await exec();
+    }
+}
+
+function openHabitCatalogForm(habitCfg = null) {
+    const panel = document.getElementById('habitFormCard');
+    if (!panel) return;
+    const isEdit = Boolean(habitCfg && habitCfg.id);
+    document.getElementById('habitFormId').value = isEdit ? String(habitCfg.id) : '';
+    document.getElementById('habitTitle').value = isEdit ? (habitCfg.titulo || '') : '';
+    document.getElementById('habitIcon').value = isEdit ? (habitCfg.icono || '🌱') : '🌱';
+    document.getElementById('habitCategory').value = isEdit ? (habitCfg.categoria || 'general') : 'general';
+    document.getElementById('habitDurationMin').value = isEdit ? String(habitCfg.duracion_min || 20) : '20';
+    document.getElementById('habitScheduledTime').value = isEdit && habitCfg.hora ? String(habitCfg.hora).slice(0, 5) : '';
+    document.getElementById('habitGoalDays').value = isEdit && habitCfg.meta_dias ? String(habitCfg.meta_dias) : '';
+    document.getElementById('habitStartDate').value = isEdit && habitCfg.fecha_inicio ? String(habitCfg.fecha_inicio).slice(0, 10) : formatLocalDate(new Date());
+    document.getElementById('habitRemindersPaused').checked = isEdit ? Boolean(habitCfg.recordatorios_pausados) : false;
+    document.getElementById('habitNotes').value = isEdit ? (habitCfg.notas || '') : '';
+    const daysSet = new Set(isEdit && Array.isArray(habitCfg.dias_semana) ? habitCfg.dias_semana.map(Number) : [0, 1, 2, 3, 4, 5, 6]);
+    document.querySelectorAll('.habit-day-chk').forEach((chk) => {
+        chk.checked = daysSet.has(Number(chk.value));
+    });
+    panel.hidden = false;
+    document.getElementById('habitTitle')?.focus();
+}
+
+function renderHabitsAllSections() {
+    const dateLabel = document.getElementById('habitsTodayDateLabel');
+    const progBadge = document.getElementById('habitsTodayProgressBadge');
+    const carryBox = document.getElementById('habitsCarryOverBox');
+    const todayList = document.getElementById('habitsTodayList');
+    const catalogList = document.getElementById('habitsCatalogList');
+    const dateInput = document.getElementById('habitsViewDate');
+
+    if (dateInput && !dateInput.value) {
+        dateInput.value = habitsState.selectedDate;
+    }
+    if (dateLabel) {
+        dateLabel.textContent = habitsState.selectedDate;
+    }
+    const sum = habitsState.summary || {};
+    if (progBadge) {
+        progBadge.textContent = tUi(
+            `${sum.completed || 0}/${sum.total || 0} completed`,
+            `${sum.completed || 0}/${sum.total || 0} completados`
+        );
+    }
+
+    if (carryBox) {
+        const carryItems = Array.isArray(habitsState.carryOverItems) ? habitsState.carryOverItems : [];
+        carryBox.replaceChildren();
+        carryBox.hidden = carryItems.length === 0;
+        carryItems.forEach((cItem) => {
+            const row = document.createElement('div');
+            row.className = 'habit-row-card is-carry-over';
+            const info = document.createElement('div');
+            info.className = 'habit-row-main';
+            const titleStrong = document.createElement('strong');
+            titleStrong.textContent = `${cItem.icono || '🌱'} ${cItem.titulo} (${tUi('from', 'desde')} ${cItem.fechaOriginal || cItem.fecha})`;
+            info.appendChild(titleStrong);
+            const btnDone = document.createElement('button');
+            btnDone.type = 'button';
+            btnDone.className = 'btn-submit btn-small';
+            btnDone.textContent = tUi('✅ Complete', '✅ Completar');
+            btnDone.addEventListener('click', () => runHabitItemAction(cItem, 'complete', btnDone));
+            row.append(info, btnDone);
+            carryBox.appendChild(row);
+        });
+    }
+
+    startHabitsLiveTimerIfNeeded();
+
+    if (todayList) {
+        todayList.replaceChildren();
+        const items = Array.isArray(habitsState.todayItems) ? habitsState.todayItems : [];
+        if (items.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No habits scheduled for this day. Click "+ New Habit" to create one.', 'No hay hábitos para este día. Pulsa "+ Nuevo Hábito" para crear uno.');
+            todayList.appendChild(p);
+        } else {
+            items.forEach((h) => {
+                const st = String(h.estado || 'programado').toLowerCase();
+                const row = document.createElement('div');
+                row.className = `habit-row-card is-state-${st}`;
+
+                const top = document.createElement('div');
+                top.className = 'habit-row-top';
+                const left = document.createElement('div');
+                left.className = 'habit-row-main';
+                const tEl = document.createElement('strong');
+                protectUserNode(tEl);
+                tEl.textContent = `${h.icono || '🌱'} ${h.titulo || tUi('Habit', 'Hábito')}`;
+                const meta = document.createElement('span');
+                meta.className = 'muted-text';
+                meta.textContent = h.hora
+                    ? `${h.hora} – ${h.endHora || h.hora} · ${h.duracion_min || 20} min`
+                    : tUi(`Flexible · ${h.duracion_min || 20} min`, `Flexible · ${h.duracion_min || 20} min`);
+                left.append(tEl, meta);
+
+                const badge = document.createElement('span');
+                badge.className = `workout-status-badge is-${st}`;
+                badge.textContent = getHabitsStatusLabel(st);
+                top.append(left, badge);
+                row.appendChild(top);
+
+                const acts = document.createElement('div');
+                acts.className = 'habit-row-actions';
+                if (st === 'programado') {
+                    const bStart = document.createElement('button');
+                    bStart.type = 'button';
+                    bStart.className = 'btn-primary btn-small';
+                    bStart.textContent = tUi('▶ Start', '▶ Empezar');
+                    bStart.addEventListener('click', () => runHabitItemAction(h, 'start', bStart));
+
+                    const bPost = document.createElement('button');
+                    bPost.type = 'button';
+                    bPost.className = 'btn-secondary btn-small';
+                    bPost.textContent = tUi('⏳ Postpone', '⏳ Posponer');
+                    bPost.addEventListener('click', () => openHabitPostponeBox(h));
+
+                    const bSkip = document.createElement('button');
+                    bSkip.type = 'button';
+                    bSkip.className = 'btn-secondary btn-small';
+                    bSkip.textContent = tUi('⏭ Skip today', '⏭ Skipear hoy');
+                    bSkip.addEventListener('click', () => runHabitItemAction(h, 'skip', bSkip));
+
+                    const bDone = document.createElement('button');
+                    bDone.type = 'button';
+                    bDone.className = 'btn-submit btn-small';
+                    bDone.textContent = tUi('✅ Complete', '✅ Completar');
+                    bDone.addEventListener('click', () => runHabitItemAction(h, 'complete', bDone));
+
+                    acts.append(bStart, bPost, bSkip, bDone);
+                } else if (st === 'en_progreso') {
+                    [5, 10].forEach((m) => {
+                        const bExt = document.createElement('button');
+                        bExt.type = 'button';
+                        bExt.className = 'agenda-chip-btn';
+                        bExt.textContent = `+${m}m`;
+                        bExt.addEventListener('click', () => submitLiveBlockExtension({
+                            domain: 'habit',
+                            itemId: h.habito_id || h.id,
+                            extraMinutes: m,
+                            btnEl: bExt
+                        }));
+                        acts.appendChild(bExt);
+                    });
+                    const bDone = document.createElement('button');
+                    bDone.type = 'button';
+                    bDone.className = 'btn-submit btn-small';
+                    bDone.textContent = tUi('✅ Complete', '✅ Completar');
+                    bDone.addEventListener('click', () => runHabitItemAction(h, 'complete', bDone));
+                    acts.appendChild(bDone);
+                } else if (st === 'completado' || st === 'omitido') {
+                    const bResume = document.createElement('button');
+                    bResume.type = 'button';
+                    bResume.className = 'btn-submit btn-small';
+                    bResume.textContent = tUi('▶ Resume', '▶ Reanudar');
+                    bResume.addEventListener('click', () => submitRoutineBlockReopen({
+                        domain: 'habit',
+                        itemId: h.habito_id || h.id,
+                        targetEstado: 'en_progreso',
+                        btnEl: bResume
+                    }));
+
+                    const bTodo = document.createElement('button');
+                    bTodo.type = 'button';
+                    bTodo.className = 'btn-secondary btn-small';
+                    bTodo.textContent = tUi('↩️ To Do', '↩️ Por hacer');
+                    bTodo.addEventListener('click', () => submitRoutineBlockReopen({
+                        domain: 'habit',
+                        itemId: h.habito_id || h.id,
+                        targetEstado: 'programado',
+                        btnEl: bTodo
+                    }));
+                    acts.append(bResume, bTodo);
+                }
+
+                row.appendChild(acts);
+                todayList.appendChild(row);
+            });
+        }
+    }
+
+    if (catalogList) {
+        catalogList.replaceChildren();
+        const cat = Array.isArray(habitsState.catalog) ? habitsState.catalog : [];
+        if (cat.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No long-term habits configured yet.', 'Aún no tienes hábitos a largo plazo configurados.');
+            catalogList.appendChild(p);
+        } else {
+            cat.forEach((cfg) => {
+                const card = document.createElement('div');
+                card.className = 'habit-row-card';
+                const top = document.createElement('div');
+                top.className = 'habit-row-top';
+
+                const info = document.createElement('div');
+                info.className = 'habit-row-main';
+                const titleEl = document.createElement('strong');
+                protectUserNode(titleEl);
+                titleEl.textContent = `${cfg.icono || '🌱'} ${cfg.titulo}`;
+                const sub = document.createElement('span');
+                sub.className = 'muted-text';
+                const schedPart = cfg.hora ? `${cfg.hora} · ${cfg.duracion_min} min` : tUi(`Flexible · ${cfg.duracion_min} min`, `Flexible · ${cfg.duracion_min} min`);
+                const completedPart = cfg.meta_dias
+                    ? `${cfg.totalCompletedDays || 0}/${cfg.meta_dias} ${tUi('days', 'días')} (${cfg.progressPct || 0}%)`
+                    : `${cfg.totalCompletedDays || 0} ${tUi('days completed', 'días completados')}`;
+                sub.textContent = `${schedPart} · ${completedPart}`;
+                info.append(titleEl, sub);
+
+                const streakBadge = document.createElement('span');
+                streakBadge.className = 'habit-streak-badge';
+                streakBadge.textContent = `🔥 ${cfg.currentStreak || 0}d (${tUi('Best', 'Mejor')}: ${cfg.bestStreak || 0}d)`;
+                top.append(info, streakBadge);
+                card.appendChild(top);
+
+                if (cfg.meta_dias) {
+                    const barWrap = document.createElement('div');
+                    barWrap.className = 'habit-goal-bar';
+                    const fill = document.createElement('div');
+                    fill.className = 'habit-goal-bar-fill';
+                    fill.style.width = `${Math.max(4, Math.min(100, Number(cfg.progressPct) || 0))}%`;
+                    barWrap.appendChild(fill);
+                    card.appendChild(barWrap);
+                }
+
+                const acts = document.createElement('div');
+                acts.className = 'habit-row-actions';
+
+                const bPause = document.createElement('button');
+                bPause.type = 'button';
+                bPause.className = `btn-secondary btn-small${cfg.recordatorios_pausados ? ' is-paused' : ''}`;
+                bPause.textContent = cfg.recordatorios_pausados
+                    ? tUi('🔔 Enable reminders', '🔔 Activar avisos')
+                    : tUi('🔕 Pause reminders', '🔕 Pausar avisos');
+                bPause.addEventListener('click', () => runWithButtonLock(bPause, async () => {
+                    try {
+                        await submitMutationRequest({
+                            url: `/api/habits/${encodeURIComponent(cfg.id)}/pause-reminders`,
+                            method: 'PATCH',
+                            scopeKey: `habit-pause:${cfg.id}`,
+                            signature: `${cfg.id}:${!cfg.recordatorios_pausados}`,
+                            buildBody: () => ({ paused: !cfg.recordatorios_pausados }),
+                            parseJson: true
+                        });
+                        await cargarHabitsVista({ silent: true });
+                        showToast('ok', tUi('Habit reminders updated.', 'Recordatorios del hábito actualizados.'));
+                    } catch (err) {
+                        showToast('err', tServer(err?.message || 'Error updating pause state.'));
+                    }
+                }));
+
+                const bEdit = document.createElement('button');
+                bEdit.type = 'button';
+                bEdit.className = 'btn-secondary btn-small';
+                bEdit.textContent = tUi('Edit', 'Editar');
+                bEdit.addEventListener('click', () => openHabitCatalogForm(cfg));
+
+                const bDel = document.createElement('button');
+                bDel.type = 'button';
+                bDel.className = 'btn-secondary btn-small';
+                bDel.textContent = tUi('Delete', 'Eliminar');
+                bDel.addEventListener('click', async () => {
+                    const ok = await openConfirmDialog({
+                        title: tUi('Delete Habit?', '¿Eliminar hábito?'),
+                        message: tUi(`Delete "${cfg.titulo}" and its history?`, `¿Eliminar "${cfg.titulo}" y su historial?`),
+                        confirmText: tUi('Delete', 'Eliminar'),
+                        danger: true
+                    });
+                    if (!ok) return;
+                    try {
+                        await submitMutationRequest({
+                            url: `/api/habits/${encodeURIComponent(cfg.id)}`,
+                            method: 'DELETE',
+                            scopeKey: `habit-del:${cfg.id}`,
+                            signature: String(cfg.id),
+                            parseJson: true
+                        });
+                        await cargarHabitsVista({ silent: true });
+                        if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+                        showToast('ok', tUi('Habit deleted.', 'Hábito eliminado.'));
+                    } catch (err) {
+                        showToast('err', tServer(err?.message || 'Error deleting habit.'));
+                    }
+                });
+
+                acts.append(bPause, bEdit, bDel);
+                card.appendChild(acts);
+                catalogList.appendChild(card);
+            });
+        }
+    }
+}
+
+async function cargarHabitsVista({ silent = false } = {}) {
+    if (!currentUser || currentUser.rol !== 'admin') return;
+    const reqToken = habitsLoadTracker.begin();
+    const fetchOpts = reqToken.signal ? { signal: reqToken.signal, cache: 'no-store' } : { cache: 'no-store' };
+    const dateInput = document.getElementById('habitsViewDate');
+    if (dateInput && dateInput.value && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.value)) {
+        habitsState.selectedDate = dateInput.value;
+    } else if (!habitsState.selectedDate) {
+        habitsState.selectedDate = formatLocalDate(new Date());
+    }
+    const selDate = habitsState.selectedDate;
+    try {
+        const [catRes, dayRes] = await Promise.all([
+            fetch('/api/habits', fetchOpts).then((r) => (r.ok ? r.json() : { habits: [] })),
+            fetch(`/api/get-habits-day?begin=${encodeURIComponent(selDate)}&end=${encodeURIComponent(selDate)}`, fetchOpts).then((r) => (r.ok ? r.json() : { items: [], carryOverInProgress: [], summary: {} }))
+        ]);
+        if (!habitsLoadTracker.isCurrent(reqToken.seq)) return;
+        habitsState.catalog = Array.isArray(catRes?.habits) ? catRes.habits : [];
+        habitsState.todayItems = Array.isArray(dayRes?.items) ? dayRes.items : [];
+        habitsState.carryOverItems = Array.isArray(dayRes?.carryOverInProgress) ? dayRes.carryOverInProgress : [];
+        habitsState.summary = dayRes?.summary || {};
+        renderHabitsAllSections();
+    } catch (err) {
+        if (isAbortError(err) || !habitsLoadTracker.isCurrent(reqToken.seq)) return;
+        if (!silent) {
+            setInlineBanner('habitsGlobalStatusBanner', 'err', tServer(err?.message || 'Could not load habits.'));
+        }
+    }
+}
+
+function initHabitsHandlers() {
+    if (habitsHandlersInitialized || typeof document === 'undefined') return;
+    habitsHandlersInitialized = true;
+
+    const dateInput = document.getElementById('habitsViewDate');
+    if (dateInput) {
+        if (!dateInput.value) dateInput.value = habitsState.selectedDate;
+        dateInput.addEventListener('change', () => cargarHabitsVista());
+    }
+    const btnToday = document.getElementById('btnHabitsToday');
+    if (btnToday) {
+        btnToday.addEventListener('click', () => {
+            const today = formatLocalDate(new Date());
+            habitsState.selectedDate = today;
+            if (dateInput) dateInput.value = today;
+            cargarHabitsVista();
+        });
+    }
+    const btnNew = document.getElementById('btnOpenHabitForm');
+    if (btnNew) {
+        btnNew.addEventListener('click', () => openHabitCatalogForm(null));
+    }
+    const btnCancel = document.getElementById('btnCancelHabit');
+    if (btnCancel) {
+        btnCancel.addEventListener('click', () => {
+            const panel = document.getElementById('habitFormCard');
+            if (panel) panel.hidden = true;
+        });
+    }
+    const btnFlex = document.getElementById('btnHabitTimeFlexible');
+    if (btnFlex) {
+        btnFlex.addEventListener('click', () => {
+            const tInp = document.getElementById('habitScheduledTime');
+            if (tInp) tInp.value = '';
+        });
+    }
+    document.querySelectorAll('#habitSuggestionChips [data-habit-preset]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+            const [titulo, icono, categoria, dur] = String(chip.dataset.habitPreset || '').split('|');
+            if (titulo) document.getElementById('habitTitle').value = titulo;
+            if (icono) document.getElementById('habitIcon').value = icono;
+            if (categoria) document.getElementById('habitCategory').value = categoria;
+            if (dur) document.getElementById('habitDurationMin').value = dur;
+        });
+    });
+
+    const form = document.getElementById('habitForm');
+    if (form) {
+        form.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const editId = String(document.getElementById('habitFormId')?.value || '').trim();
+            const dias = Array.from(document.querySelectorAll('.habit-day-chk:checked')).map((c) => Number(c.value));
+            const rawHora = String(document.getElementById('habitScheduledTime')?.value || '').trim();
+            const rawMeta = String(document.getElementById('habitGoalDays')?.value || '').trim();
+            const payload = {
+                titulo: String(document.getElementById('habitTitle')?.value || '').trim(),
+                icono: String(document.getElementById('habitIcon')?.value || '🌱').trim() || '🌱',
+                categoria: document.getElementById('habitCategory')?.value || 'general',
+                dias_semana: dias.length > 0 ? dias : [0, 1, 2, 3, 4, 5, 6],
+                hora_programada: rawHora || null,
+                duracion_min: Number(document.getElementById('habitDurationMin')?.value) || 20,
+                meta_dias: rawMeta ? Number(rawMeta) : null,
+                fecha_inicio: String(document.getElementById('habitStartDate')?.value || '').trim() || formatLocalDate(new Date()),
+                recordatorios_pausados: Boolean(document.getElementById('habitRemindersPaused')?.checked),
+                notas: String(document.getElementById('habitNotes')?.value || '').trim() || null
+            };
+            const btnSave = document.getElementById('btnSaveHabit');
+            await runWithButtonLock(btnSave, async () => {
+                try {
+                    await submitMutationRequest({
+                        url: editId ? `/api/habits/${encodeURIComponent(editId)}` : '/api/habits',
+                        method: editId ? 'PUT' : 'POST',
+                        scopeKey: `habit-save:${editId || 'new'}`,
+                        signature: JSON.stringify(payload),
+                        buildBody: () => payload,
+                        parseJson: true
+                    });
+                    document.getElementById('habitFormCard').hidden = true;
+                    await cargarHabitsVista({ silent: true });
+                    if (typeof cargarAgendaSemana === 'function') cargarAgendaSemana({ preserveScroll: true });
+                    showToast('ok', tUi(editId ? 'Habit updated!' : 'Habit created!', editId ? '¡Hábito actualizado!' : '¡Hábito creado!'));
+                } catch (err) {
+                    showToast('err', tServer(err?.payload?.error || err?.message || 'Error saving habit.'));
+                }
+            });
+        });
+    }
+
+    const btnPostClose = document.getElementById('btnHabitPostponeClose');
+    if (btnPostClose) {
+        btnPostClose.addEventListener('click', () => {
+            const box = document.getElementById('habitPostponeControls');
+            if (box) box.hidden = true;
+        });
+    }
+    document.querySelectorAll('[data-habit-postpone]').forEach((btn) => {
+        btn.addEventListener('click', () => runHabitPostponeFromBox(Number(btn.dataset.habitPostpone) || 15));
+    });
+    const btnPostApply = document.getElementById('btnHabitPostponeApply');
+    if (btnPostApply) {
+        btnPostApply.addEventListener('click', () => {
+            const val = Number(document.getElementById('habitPostponeCustomVal')?.value) || 20;
+            const unit = document.getElementById('habitPostponeCustomUnit')?.value || 'minutes';
+            runHabitPostponeFromBox(unit === 'hours' ? val * 60 : val);
+        });
+    }
+
+    const findActiveHabit = () => [...(habitsState.carryOverItems || []), ...(habitsState.todayItems || [])]
+        .find((h) => h && String(h.estado || '').toLowerCase() === 'en_progreso');
+    document.getElementById('btnHabitActiveExt5')?.addEventListener('click', (ev) => {
+        const a = findActiveHabit();
+        if (a) submitLiveBlockExtension({ domain: 'habit', itemId: a.habito_id || a.id, extraMinutes: 5, btnEl: ev.currentTarget });
+    });
+    document.getElementById('btnHabitActiveExt10')?.addEventListener('click', (ev) => {
+        const a = findActiveHabit();
+        if (a) submitLiveBlockExtension({ domain: 'habit', itemId: a.habito_id || a.id, extraMinutes: 10, btnEl: ev.currentTarget });
+    });
+    document.getElementById('btnHabitActiveExtCustom')?.addEventListener('click', async () => {
+        const a = findActiveHabit();
+        if (!a) return;
+        const minsStr = await openPromptDialog({
+            title: tUi('Extend Habit', 'Extender Hábito'),
+            label: tUi('Additional minutes (1–240):', 'Minutos adicionales (1–240):'),
+            defaultValue: '15'
+        });
+        const mins = Number(minsStr);
+        if (Number.isInteger(mins) && mins >= 1 && mins <= 240) {
+            submitLiveBlockExtension({ domain: 'habit', itemId: a.habito_id || a.id, extraMinutes: mins });
+        }
+    });
+    document.getElementById('btnHabitActiveComplete')?.addEventListener('click', (ev) => {
+        const a = findActiveHabit();
+        if (a) runHabitItemAction(a, 'complete', ev.currentTarget);
+    });
+}
+
 function initApp() {
     initTheme();
     actualizarCabecerasDeFecha();
@@ -30009,6 +31195,7 @@ function initApp() {
     initJournalDownloadHandlers();
     initWorkoutHandlers();
     initMealsHandlers();
+    initHabitsHandlers();
     if (window.DailyHubI18n && typeof window.DailyHubI18n.onChange === 'function') {
         window.DailyHubI18n.onChange((nextLang, meta) => {
             if (!meta || meta.source !== 'server') {
