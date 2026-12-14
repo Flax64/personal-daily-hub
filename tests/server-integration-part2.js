@@ -9,6 +9,8 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         agendaInserts,
         workoutInserts,
         mealBreakInserts,
+        habitConfigInserts,
+        habitLogInserts,
         userSettingsMap,
         reminderStatesMap,
         ROOT,
@@ -559,7 +561,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             }
             assert.strictEqual(prePayload.topic, 'hub_flavio_prepost_26');
             assert.ok(prePayload.message.startsWith('En 15 min: Revisión de tesis 🚀'), `Mensaje inesperado: ${prePayload.message}`);
-            assert.ok(Array.isArray(prePayload.actions) && prePayload.actions.some((a) => a.label === 'OK'));
+            assert.deepStrictEqual(prePayload.actions.map((a) => a.label), ['Empezar', 'Posponer 15m', 'Skipear']);
 
             // Segundo tick en el mismo paso (09:46:10) -> NO debe duplicar envío del paso -15
             const tMinus14 = new Date(srv.zonedDateTimeToUtcMs(targetDate, '09:46', 'America/Monterrey', 10));
@@ -604,14 +606,15 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.strictEqual(ntfyDiag.lastError, null);
             assert.ok(ntfyDiag.lastSuccessAt);
 
-            // Pulsar botón OK (ack) desde ntfy -> detiene inmediatamente futuros pasos (+15, +20)
-            const okActionObj = postEnPayload.actions.find((a) => a.label === 'OK');
-            assert.ok(okActionObj, 'Debe incluir acción OK firmada en ntfy');
-            const okUrl = new URL(okActionObj.url);
+            // Pulsar botón Skipear desde ntfy (o confirmar OK vía /api/reminders/ack) -> detiene inmediatamente futuros pasos (+15, +20)
+            const skipActionObj = postEnPayload.actions.find((a) => a.label === 'Skip' || a.label === 'Skipear');
+            assert.ok(skipActionObj, 'Debe incluir acción Skip firmada en ntfy para todo');
             const ackHttpRes = await request({
                 port,
                 method: 'POST',
-                reqPath: `${okUrl.pathname}${okUrl.search}`
+                reqPath: '/api/reminders/ack',
+                headers: { Cookie: adminCookie },
+                body: { key: `agenda:${task1Id}:${targetDate}`, ackKey: `agenda:${task1Id}:${targetDate}`, type: 'agenda' }
             });
             assert.strictEqual(ackHttpRes.status, 200);
             assert.strictEqual(JSON.parse(ackHttpRes.body).action, 'acknowledged');
@@ -2143,9 +2146,9 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.deepStrictEqual(prePush.tags, ['muscle']);
             assert.match(prePush.sequence_id, /^[a-z0-9-]{1,64}$/);
             assert.strictEqual(prePush.actions.length, 3);
-            assert.strictEqual(prePush.actions[0].label, 'Iniciar');
+            assert.strictEqual(prePush.actions[0].label, 'Empezar');
             assert.strictEqual(prePush.actions[1].label, 'Posponer 15m');
-            assert.strictEqual(prePush.actions[2].label, 'Skipear hoy');
+            assert.strictEqual(prePush.actions[2].label, 'Skipear');
 
             // Acción remota "Iniciar" desde botón ntfy (usando la URL firmada del push)
             const startActionObj = prePush.actions[0];
@@ -2178,11 +2181,10 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.ok(endRes.active.some((r) => r.key === `workout-ending-10m:${startedId}:${testDate}`));
             assert.strictEqual(ntfyCalls.length, 2);
             const endPush = JSON.parse(ntfyCalls[1].options.body);
-            assert.strictEqual(endPush.actions[0].label, 'Terminar ahora');
-            assert.strictEqual(endPush.actions[1].label, 'OK');
+            assert.deepStrictEqual(endPush.actions.map((a) => a.label), ['Extender 10m', 'Completar', 'OK']);
 
             // Pulsar OK en el aviso de cierre evita que vuelva a dispararse
-            const ackBtn = endPush.actions[1];
+            const ackBtn = endPush.actions[2];
             const ackRemoteRes = await request({
                 port,
                 method: 'POST',
@@ -2197,8 +2199,8 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.strictEqual(afterAckRes.active.some((r) => r.type === 'workout'), false);
             assert.strictEqual(ntfyCalls.length, 2);
 
-            // Acción remota "Terminar ahora" guarda estado completado
-            const finishBtn = endPush.actions[0];
+            // Acción remota "Completar" guarda estado completado
+            const finishBtn = endPush.actions[1];
             const finishRemoteRes = await request({
                 port,
                 method: 'POST',
@@ -2611,6 +2613,9 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             });
             assert.ok(esCands.some((c) => c.mealKind === 'break' && c.mealStage === 'start' && c.title.includes('Break')));
 
+            const breakStartCand = esCands.find((c) => c.mealKind === 'break' && c.mealStage === 'start');
+            assert.ok(breakStartCand, 'Debe existir break en etapa start a las 16:30');
+
             await srv.sendPhonePushViaNtfy({
                 settings: {
                     ...savedCfg,
@@ -2620,7 +2625,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
                     ntfyPriority: 4,
                     publicBaseUrl: 'https://dailyhub.example.test'
                 },
-                reminder: { ...esCands[0], lang: 'es' },
+                reminder: { ...breakStartCand, lang: 'es' },
                 baseUrl: 'https://dailyhub.example.test',
                 userId: 1,
                 lang: 'es'
@@ -2628,7 +2633,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             assert.strictEqual(ntfyCalls.length, 1);
             const mealPush = JSON.parse(ntfyCalls[0].options.body);
             assert.match(mealPush.sequence_id, /^[a-z0-9-]{1,64}$/);
-            assert.strictEqual(mealPush.actions[0].label, 'Completar');
+            assert.strictEqual(mealPush.actions[0].label, 'Empezar');
 
             // 5. mealBreakEndingLeadMinutes en settings + hora_fin calculando duracion_min + aviso antes de terminar
             for (const validLead of [5, 10, 0]) {
@@ -2789,7 +2794,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
                 assert.strictEqual(ntfyCalls.length, 1);
                 const endPush = JSON.parse(ntfyCalls[0].options.body);
                 assert.match(endPush.sequence_id, /^[a-z0-9-]{1,64}$/);
-                assert.deepStrictEqual(endPush.actions.map((a) => a.label), ['Completar', 'Posponer 15m', 'OK']);
+                assert.deepStrictEqual(endPush.actions.map((a) => a.label), ['Extender 10m', 'Completar', 'OK']);
             }
 
             // Con lead = 10 y comida 14:00-14:45: dispara a las 14:35
@@ -4476,6 +4481,703 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             workoutInserts.push(...backupWorkout);
             mealBreakInserts.length = 0;
             mealBreakInserts.push(...backupMealBreak);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupReminders.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
+
+    it('acciones unificadas por estado (todo vs in_progress) en ntfy y /api/reminders/action con protección de 3 comidas obligatorias', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        const origFetch = globalThis.fetch;
+        const ntfyCalls = [];
+        globalThis.fetch = async (url, options = {}) => {
+            if (String(url).startsWith('https://ntfy.sh')) {
+                ntfyCalls.push({ url: String(url), options });
+                return { ok: true, status: 200, text: async () => 'ok', json: async () => ({ id: 'ntfy-uni' }) };
+            }
+            return origFetch(url, options);
+        };
+
+        const backupAgenda = agendaInserts.map((r) => ({ ...r }));
+        const backupWorkout = workoutInserts.map((r) => ({ ...r }));
+        const backupMealBreak = mealBreakInserts.map((r) => ({ ...r }));
+        const backupHabitCfg = habitConfigInserts.map((r) => ({ ...r }));
+        const backupHabitLogs = habitLogInserts.map((r) => ({ ...r }));
+        const backupReminders = new Map(reminderStatesMap);
+        const backupSettings = userSettingsMap.has(1) ? { ...userSettingsMap.get(1) } : undefined;
+
+        try {
+            agendaInserts.length = 0;
+            workoutInserts.length = 0;
+            mealBreakInserts.length = 0;
+            habitConfigInserts.length = 0;
+            habitLogInserts.length = 0;
+            reminderStatesMap.clear();
+
+            const cfgRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: 'America/Monterrey',
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'pdh_unified_actions_2027',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://dailyhub.example.test',
+                    notificationDefaultSnoozeMinutes: 20,
+                    notificationDefaultExtendMinutes: 15,
+                    workoutRemindersEnabled: true,
+                    workoutRemindersPaused: false,
+                    mealRemindersEnabled: true,
+                    mealRemindersPaused: false,
+                    habitRemindersEnabled: true,
+                    habitRemindersPaused: false
+                }
+            });
+            assert.strictEqual(cfgRes.status, 200);
+            const cfg = JSON.parse(cfgRes.body).settings;
+            assert.strictEqual(cfg.notificationDefaultSnoozeMinutes, 20);
+            assert.strictEqual(cfg.notificationDefaultExtendMinutes, 15);
+
+            const dTest = '2027-07-12'; // Lunes
+            const tz = 'America/Monterrey';
+
+            // 1. Agenda todo + Break programado + Meal programado + Habit programado + Workout programado (07:00 lejos de Desayuno 09:00)
+            const agTodoId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'uni-ag-todo' },
+                body: { fecha: dTest, bloque: 'manana', hora: '07:00', actividad: 'Revisar reportes', tipo: 'tarea', categoria: 'personal', duracion_min: 30, estado: 'todo' }
+            })).body).item.id;
+
+            const agLaterId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'uni-ag-later' },
+                body: { fecha: dTest, bloque: 'manana', hora: '07:36', actividad: 'Llamada cliente', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            })).body).item.id;
+
+            const brkTodoId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dTest, tipo: 'break', titulo: 'Pausa café', hora_programada: '10:00', duracion_min: 15 }
+            })).body).item.id;
+
+            const habTodoRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/habits',
+                headers: { Cookie: adminCookie },
+                body: { titulo: 'Meditación guiada', hora_programada: '11:00', duracion_min: 15, dias_semana: '0,1,2,3,4,5,6', fecha_inicio: dTest }
+            });
+            assert.strictEqual(habTodoRes.status, 201);
+            const habTodoId = JSON.parse(habTodoRes.body).habit.id;
+
+            const wkTodoId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dTest, bloque: 'tarde', hora_programada: '16:00', duracion_programada_min: 40, actividad: 'Cardio' }
+            })).body).item.id;
+
+            // Verificar payload ntfy en estado todo/programado -> Empezar, Posponer 20m, Skipear
+            const todoReminders = [
+                { key: `agenda:${agTodoId}`, type: 'agenda', itemStatus: 'todo', refId: agTodoId, title: 'Revisar reportes', message: '07:00', targetView: 'agenda', targetDate: dTest, targetTime: '07:00', canSnooze: true },
+                { key: `meal-start:${brkTodoId}:${dTest}:10:00`, type: 'meals', mealKind: 'break', mealStage: 'start', itemStatus: 'programado', refId: brkTodoId, mealTargetId: String(brkTodoId), title: 'Pausa café', message: '10:00', targetView: 'meals', targetDate: dTest, targetTime: '10:00' },
+                { key: `habit-start:${habTodoId}:${dTest}`, type: 'habit', itemStatus: 'programado', refId: habTodoId, habitTargetId: `${habTodoId}:${dTest}`, title: 'Meditación guiada', message: '11:00', targetView: 'habits', targetDate: dTest, targetTime: '11:00' },
+                { key: `workout-start:${wkTodoId}:${dTest}:16:00`, type: 'workout', workoutStage: 'start', itemStatus: 'programado', refId: wkTodoId, workoutTargetId: String(wkTodoId), title: 'Cardio', message: '16:00', targetView: 'workout', targetDate: dTest, targetTime: '16:00' }
+            ];
+
+            for (const rem of todoReminders) {
+                ntfyCalls.length = 0;
+                await srv.sendPhonePushViaNtfy({
+                    settings: cfg,
+                    reminder: rem,
+                    baseUrl: 'https://dailyhub.example.test',
+                    userId: 1,
+                    lang: 'es'
+                });
+                assert.strictEqual(ntfyCalls.length, 1);
+                const push = JSON.parse(ntfyCalls[0].options.body);
+                assert.deepStrictEqual(push.actions.map((a) => a.label), ['Empezar', 'Posponer 20m', 'Skipear'], `Tipo ${rem.type} todo debe usar botones unificados`);
+            }
+
+            // Comida obligatoria programada -> Empezar, Posponer 20m, OK (NUNCA Skipear)
+            ntfyCalls.length = 0;
+            const mandatoryMealKey = `meal-start:breakfast:${dTest}:09:00`;
+            await srv.sendPhonePushViaNtfy({
+                settings: cfg,
+                reminder: {
+                    key: mandatoryMealKey,
+                    ackKey: `meals:breakfast:${dTest}`,
+                    type: 'meals',
+                    mealKind: 'meal',
+                    mealStage: 'start',
+                    itemStatus: 'programado',
+                    mealTargetId: `meal:${dTest}:breakfast`,
+                    title: 'Desayuno',
+                    message: '09:00',
+                    targetView: 'meals',
+                    targetDate: dTest
+                },
+                baseUrl: 'https://dailyhub.example.test',
+                userId: 1,
+                lang: 'es'
+            });
+            const mandatoryPush = JSON.parse(ntfyCalls[0].options.body);
+            assert.deepStrictEqual(mandatoryPush.actions.map((a) => a.label), ['Empezar', 'Posponer 20m', 'OK']);
+
+            // Intentar skip_meal sobre comida obligatoria -> 400 MANDATORY_MEAL_CANNOT_SKIP
+            const adminSkipMealRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: {
+                    key: mandatoryMealKey,
+                    action: 'skip_meal',
+                    type: 'meals',
+                    mealTargetId: `meal:${dTest}:breakfast`
+                }
+            });
+            assert.strictEqual(adminSkipMealRes.status, 400);
+            assert.strictEqual(JSON.parse(adminSkipMealRes.body).code, 'MANDATORY_MEAL_CANNOT_SKIP');
+
+            // 2. Invocar start_agenda remoto desde botón ntfy -> in_progress -> payload en_progreso ['Extender 15m', 'Completar', 'OK'] -> extend_agenda (domino 5m) -> complete_agenda
+            ntfyCalls.length = 0;
+            await srv.sendPhonePushViaNtfy({
+                settings: cfg,
+                reminder: todoReminders[0],
+                baseUrl: 'https://dailyhub.example.test',
+                userId: 1,
+                lang: 'es'
+            });
+            const agTodoPush = JSON.parse(ntfyCalls[0].options.body);
+            const agStartUrl = new URL(agTodoPush.actions[0].url);
+            const agStartRes = await request({
+                port,
+                method: 'POST',
+                reqPath: agStartUrl.pathname + agStartUrl.search,
+                body: JSON.parse(agTodoPush.actions[0].body)
+            });
+            assert.strictEqual(agStartRes.status, 200);
+            const startedAgRow = agendaInserts.find((r) => Number(r.id) === Number(agTodoId));
+            assert.strictEqual(startedAgRow.estado, 'in_progress');
+            // Fijar anclaje determinista 07:00 para probar extend +15m (07:00-07:45 choca con 07:36 -> empujada a 07:50)
+            startedAgRow.fecha = dTest;
+            startedAgRow.hora = '07:00';
+            startedAgRow.duracion_min = 30;
+            startedAgRow.en_progreso_desde = new Date(srv.zonedDateTimeToUtcMs(dTest, '07:00', tz, 0)).toISOString();
+
+            // Payload en progreso para Agenda / Workout / Break / Habit
+            const inProgReminders = [
+                { key: `agenda-in-progress:${agTodoId}`, type: 'agenda', itemStatus: 'in_progress', refId: agTodoId, title: 'Revisar reportes', message: 'En progreso', targetView: 'agenda', targetDate: dTest },
+                { key: `workout-ending-10m:${wkTodoId}:${dTest}`, type: 'workout', workoutStage: 'ending', itemStatus: 'en_progreso', refId: wkTodoId, workoutTargetId: String(wkTodoId), title: 'Cardio', message: '16:30', targetView: 'workout', targetDate: dTest },
+                { key: `meal-ending:${brkTodoId}:${dTest}:10:15:m5`, type: 'meals', mealKind: 'break', mealStage: 'ending', itemStatus: 'en_progreso', refId: brkTodoId, mealTargetId: String(brkTodoId), title: 'Pausa café', message: '10:15', targetView: 'meals', targetDate: dTest },
+                { key: `habit-ending:${habTodoId}:${dTest}`, type: 'habit', habitStage: 'ending', itemStatus: 'en_progreso', refId: habTodoId, habitTargetId: `${habTodoId}:${dTest}`, title: 'Meditación guiada', message: '11:15', targetView: 'habits', targetDate: dTest }
+            ];
+
+            let agExtendAct = null;
+            let agCompleteAct = null;
+            for (const rem of inProgReminders) {
+                ntfyCalls.length = 0;
+                await srv.sendPhonePushViaNtfy({
+                    settings: cfg,
+                    reminder: rem,
+                    baseUrl: 'https://dailyhub.example.test',
+                    userId: 1,
+                    lang: 'es'
+                });
+                assert.strictEqual(ntfyCalls.length, 1);
+                const p = JSON.parse(ntfyCalls[0].options.body);
+                assert.deepStrictEqual(p.actions.map((a) => a.label), ['Extender 15m', 'Completar', 'OK'], `Tipo ${rem.type} in_progress debe mostrar Extender 15m / Completar / OK`);
+                if (rem.type === 'agenda') {
+                    agExtendAct = p.actions[0];
+                    agCompleteAct = p.actions[1];
+                }
+            }
+
+            // Ejecutar extend_agenda (+15m -> 08:45, empuja agLaterId de 08:36 a 08:50 por margen de 5m)
+            const extUrl = new URL(agExtendAct.url);
+            const extRes = await request({
+                port,
+                method: 'POST',
+                reqPath: extUrl.pathname + extUrl.search,
+                body: JSON.parse(agExtendAct.body)
+            });
+            assert.strictEqual(extRes.status, 200);
+            const extData = JSON.parse(extRes.body);
+            assert.strictEqual(extData.ok, true);
+            assert.strictEqual(extData.duracion_min, 45);
+            assert.ok(extData.shiftedCount >= 1);
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(agLaterId)).hora).slice(0, 5), '07:50');
+
+            // Ejecutar complete_agenda remoto
+            const compUrl = new URL(agCompleteAct.url);
+            const compRes = await request({
+                port,
+                method: 'POST',
+                reqPath: compUrl.pathname + compUrl.search,
+                body: JSON.parse(agCompleteAct.body)
+            });
+            assert.strictEqual(compRes.status, 200);
+            assert.strictEqual(agendaInserts.find((r) => Number(r.id) === Number(agTodoId)).estado, 'done');
+
+            // Probar skip_agenda vía /api/reminders/snooze
+            const skipAgRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/snooze',
+                headers: { Cookie: adminCookie },
+                body: { key: `agenda:${agLaterId}`, action: 'skip_agenda', type: 'agenda', refId: agLaterId }
+            });
+            assert.strictEqual(skipAgRes.status, 200);
+            assert.strictEqual(agendaInserts.find((r) => Number(r.id) === Number(agLaterId)).estado, 'skipped');
+        } finally {
+            globalThis.fetch = origFetch;
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            habitConfigInserts.length = 0;
+            habitConfigInserts.push(...backupHabitCfg);
+            habitLogInserts.length = 0;
+            habitLogInserts.push(...backupHabitLogs);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupReminders.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
+
+    it('módulo de Hábitos de largo plazo: RBAC, CRUD, anti-empalmes, ciclo start/extend/complete/skip/reopen, racha y pausa de recordatorios', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        const backupAgenda = agendaInserts.map((r) => ({ ...r }));
+        const backupWorkout = workoutInserts.map((r) => ({ ...r }));
+        const backupMealBreak = mealBreakInserts.map((r) => ({ ...r }));
+        const backupHabitCfg = habitConfigInserts.map((r) => ({ ...r }));
+        const backupHabitLogs = habitLogInserts.map((r) => ({ ...r }));
+        const backupReminders = new Map(reminderStatesMap);
+        const backupSettings = userSettingsMap.has(1) ? { ...userSettingsMap.get(1) } : undefined;
+
+        try {
+            agendaInserts.length = 0;
+            workoutInserts.length = 0;
+            mealBreakInserts.length = 0;
+            habitConfigInserts.length = 0;
+            habitLogInserts.length = 0;
+            reminderStatesMap.clear();
+
+            const cfgRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: 'America/Monterrey',
+                    habitRemindersEnabled: true,
+                    habitRemindersPaused: false,
+                    habitEndingLeadMinutes: 5
+                }
+            });
+            assert.strictEqual(cfgRes.status, 200);
+            const cfg = JSON.parse(cfgRes.body).settings;
+
+            const dHab = '2027-07-13'; // Martes
+            const tz = 'America/Monterrey';
+
+            // 1. RBAC: psiquiatra recibe 403 en /api/habits y /api/get-habits-day
+            for (const ep of [
+                { method: 'GET', reqPath: '/api/habits' },
+                { method: 'POST', reqPath: '/api/habits', body: { titulo: 'Leer', duracion_min: 20 } },
+                { method: 'GET', reqPath: `/api/get-habits-day?begin=${dHab}&end=${dHab}` }
+            ]) {
+                const rbacRes = await request({
+                    port,
+                    method: ep.method,
+                    reqPath: ep.reqPath,
+                    headers: { Cookie: medicoCookie },
+                    ...(ep.body ? { body: ep.body } : {})
+                });
+                assert.strictEqual(rbacRes.status, 403, `Psiquiatra debe recibir 403 en ${ep.method} ${ep.reqPath}`);
+            }
+
+            // 2. CRUD: hábito con hora fija "Leer" (07:00, 20m, meta 30 días) y hábito flexible "Estudiar Duolingo" (sin hora)
+            const leerRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/habits',
+                headers: { Cookie: adminCookie },
+                body: { titulo: 'Leer', icono: '📚', categoria: 'lectura', hora_programada: '07:00', duracion_min: 20, meta_dias: 30, dias_semana: '0,1,2,3,4,5,6', fecha_inicio: dHab }
+            });
+            assert.strictEqual(leerRes.status, 201);
+            const leerId = JSON.parse(leerRes.body).habit.id;
+
+            const duoRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/habits',
+                headers: { Cookie: adminCookie },
+                body: { titulo: 'Estudiar Duolingo', icono: '🦉', categoria: 'idiomas', hora_programada: null, duracion_min: 15, meta_dias: 60, dias_semana: '0,1,2,3,4,5,6', fecha_inicio: dHab }
+            });
+            assert.strictEqual(duoRes.status, 201);
+            const duoId = JSON.parse(duoRes.body).habit.id;
+
+            // Hábito fijo bloquea empalme en Agenda (07:10 choca con 07:00-07:20)
+            const agClashRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'hab-ag-clash' },
+                body: { fecha: dHab, bloque: 'manana', hora: '07:10', actividad: 'Choque con Leer', tipo: 'tarea', categoria: 'personal', duracion_min: 20 }
+            });
+            assert.strictEqual(agClashRes.status, 409);
+            assert.strictEqual(JSON.parse(agClashRes.body).code, 'AGENDA_TIME_CONFLICT');
+
+            // 3. Bloqueo de sesión única activa (409 ACTIVE_SESSION_CONFLICT)
+            const agBlockerRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'hab-ag-blocker' },
+                body: { fecha: dHab, bloque: 'manana', hora: '12:00', actividad: 'Sesión activa', tipo: 'tarea', categoria: 'personal', duracion_min: 20, estado: 'in_progress' }
+            });
+            assert.strictEqual(agBlockerRes.status, 201);
+            const agBlockerId = JSON.parse(agBlockerRes.body).item.id;
+
+            const habConflictRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${leerId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dHab, simulatedNow: `${dHab}T07:00:00` }
+            });
+            assert.strictEqual(habConflictRes.status, 409);
+            assert.strictEqual(JSON.parse(habConflictRes.body).code, 'ACTIVE_SESSION_CONFLICT');
+
+            await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/agenda/${agBlockerId}/estado`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${dHab}T12:15:00` }
+            });
+
+            // 4. Ciclo completo: start (07:00) -> actividad pendiente a las 07:26 -> extend +10m (07:00-07:30 empuja 07:26 a 07:35) -> complete (07:25 exacto) -> reopen
+            const agPostId = JSON.parse((await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'hab-post-task' },
+                body: { fecha: dHab, bloque: 'manana', hora: '07:26', actividad: 'Correo matutino', tipo: 'tarea', categoria: 'personal', duracion_min: 15, estado: 'todo' }
+            })).body).item.id;
+
+            const startHabRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${leerId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dHab, simulatedNow: `${dHab}T07:00:00` }
+            });
+            assert.strictEqual(startHabRes.status, 200);
+            assert.strictEqual(JSON.parse(startHabRes.body).item.estado, 'en_progreso');
+
+            const extHabRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${leerId}/extend`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dHab, extraMinutes: 10 }
+            });
+            assert.strictEqual(extHabRes.status, 200);
+            const extHabData = JSON.parse(extHabRes.body);
+            assert.strictEqual(extHabData.item.duracion_min, 30);
+            assert.ok(extHabData.shiftedCount >= 1);
+            assert.strictEqual(String(agendaInserts.find((r) => Number(r.id) === Number(agPostId)).hora).slice(0, 5), '07:35');
+
+            const compHabRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${leerId}/complete`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dHab, simulatedNow: `${dHab}T07:25:00` }
+            });
+            assert.strictEqual(compHabRes.status, 200);
+            const compHabItem = JSON.parse(compHabRes.body).item;
+            assert.strictEqual(compHabItem.estado, 'completado');
+            assert.strictEqual(compHabItem.duracion_min, 25);
+            assert.strictEqual(compHabItem.duracion_original_min, 30);
+
+            // Verificar racha y estadísticas en GET /api/habits y resumen en GET /api/get-habits-day
+            const listHabRes = await request({ port, reqPath: `/api/habits?fecha=${dHab}`, headers: { Cookie: adminCookie } });
+            assert.strictEqual(listHabRes.status, 200);
+            const leerSummary = JSON.parse(listHabRes.body).habits.find((h) => Number(h.id) === Number(leerId));
+            assert.ok(leerSummary.currentStreak >= 1);
+            assert.ok(leerSummary.totalCompletedDays >= 1);
+
+            const dayHabRes = await request({ port, reqPath: `/api/get-habits-day?begin=${dHab}&end=${dHab}`, headers: { Cookie: adminCookie } });
+            assert.strictEqual(dayHabRes.status, 200);
+            const dayData = JSON.parse(dayHabRes.body);
+            assert.strictEqual(dayData.summary.completed, 1);
+            assert.strictEqual(dayData.summary.total, 2);
+
+            // Reopen dentro de la hora fin planeada (07:27 < 07:30) -> restaura 30 min
+            const reopenHabRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${leerId}/reopen`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dHab, targetEstado: 'programado', simulatedNow: `${dHab}T07:27:00` }
+            });
+            assert.strictEqual(reopenHabRes.status, 200);
+            assert.strictEqual(JSON.parse(reopenHabRes.body).item.duracion_min, 30);
+
+            // 5. Skip libera franja horaria y silencia recordatorio del día
+            const skipHabRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${leerId}/skip`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dHab }
+            });
+            assert.strictEqual(skipHabRes.status, 200);
+            assert.strictEqual(JSON.parse(skipHabRes.body).item.estado, 'omitido');
+
+            // Ahora 07:05 en Agenda ya NO choca con el hábito omitido
+            const agFreeRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'hab-slot-freed' },
+                body: { fecha: dHab, bloque: 'manana', hora: '07:05', actividad: 'Franja liberada', tipo: 'tarea', categoria: 'personal', duracion_min: 15 }
+            });
+            assert.strictEqual(agFreeRes.status, 201);
+
+            // 6. Pausa individual y global de recordatorios en evaluateHabitReminders
+            const habAlertRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/habits',
+                headers: { Cookie: adminCookie },
+                body: { titulo: 'Estirar espalda', hora_programada: '18:00', duracion_min: 15, dias_semana: '0,1,2,3,4,5,6', fecha_inicio: dHab }
+            });
+            assert.strictEqual(habAlertRes.status, 201);
+            const habAlertId = JSON.parse(habAlertRes.body).habit.id;
+
+            const activeNow = srv.zonedDateTimeToUtcMs(dHab, '18:00', tz, 0);
+            const getCands = (customSettings, customItems) => srv.evaluateHabitReminders({
+                settings: customSettings,
+                todayItems: customItems,
+                localNow: { dateStr: dHab, nowMs: activeNow, hhmm: '18:00', minutesOfDay: 18 * 60 },
+                nowMs: activeNow,
+                uiLang: 'es'
+            });
+
+            const itemsBeforePause = srv.buildEffectiveHabitsForRange({
+                configRows: habitConfigInserts,
+                logRows: habitLogInserts,
+                beginDate: dHab,
+                endDate: dHab,
+                timezone: tz
+            });
+            assert.ok(getCands(cfg, itemsBeforePause).some((c) => Number(c.refId) === Number(habAlertId)), 'Debe disparar aviso de hábito a las 18:00');
+            assert.strictEqual(getCands(cfg, itemsBeforePause).some((c) => Number(c.refId) === Number(leerId)), false, 'Hábito skippeado no debe disparar');
+
+            // Pausa individual via PATCH /api/habits/:id/pause-reminders
+            const pauseOneRes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/habits/${habAlertId}/pause-reminders`,
+                headers: { Cookie: adminCookie },
+                body: { paused: true }
+            });
+            assert.strictEqual(pauseOneRes.status, 200);
+            const itemsAfterPause = srv.buildEffectiveHabitsForRange({
+                configRows: habitConfigInserts,
+                logRows: habitLogInserts,
+                beginDate: dHab,
+                endDate: dHab,
+                timezone: tz
+            });
+            assert.strictEqual(getCands(cfg, itemsAfterPause).some((c) => Number(c.refId) === Number(habAlertId)), false);
+
+            // Reanudar individual pero activar pausa global habitRemindersPaused
+            await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/habits/${habAlertId}/pause-reminders`,
+                headers: { Cookie: adminCookie },
+                body: { paused: false }
+            });
+            const itemsUnpaused = srv.buildEffectiveHabitsForRange({
+                configRows: habitConfigInserts,
+                logRows: habitLogInserts,
+                beginDate: dHab,
+                endDate: dHab,
+                timezone: tz
+            });
+            assert.strictEqual(
+                getCands({ ...cfg, habitRemindersPaused: true }, itemsUnpaused).some((c) => Number(c.refId) === Number(habAlertId)),
+                false
+            );
+        } finally {
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            habitConfigInserts.length = 0;
+            habitConfigInserts.push(...backupHabitCfg);
+            habitLogInserts.length = 0;
+            habitLogInserts.push(...backupHabitLogs);
+            reminderStatesMap.clear();
+            for (const [k, v] of backupReminders.entries()) {
+                reminderStatesMap.set(k, v);
+            }
+            if (backupSettings !== undefined) {
+                userSettingsMap.set(1, backupSettings);
+            } else {
+                userSettingsMap.delete(1);
+            }
+        }
+    });
+
+    it('botón OK (Enterado) para Diario (word) y Estudio de Idiomas (english) silencia ambos el resto del día', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+        const origFetch = globalThis.fetch;
+        const ntfyCalls = [];
+        globalThis.fetch = async (url, options = {}) => {
+            if (String(url).startsWith('https://ntfy.sh')) {
+                ntfyCalls.push({ url: String(url), options });
+                return { ok: true, status: 200, text: async () => 'ok', json: async () => ({ id: 'ntfy-ok-word-eng' }) };
+            }
+            return origFetch(url, options);
+        };
+
+        const backupReminders = new Map(reminderStatesMap);
+        const backupSettings = userSettingsMap.has(1) ? { ...userSettingsMap.get(1) } : undefined;
+
+        try {
+            reminderStatesMap.clear();
+            const dDay = '2027-07-14'; // Miércoles (weekday 3)
+            const tz = 'America/Monterrey';
+
+            const cfgRes = await request({
+                port,
+                method: 'PUT',
+                reqPath: '/api/settings',
+                headers: { Cookie: adminCookie },
+                body: {
+                    uiLanguage: 'es',
+                    timezone: tz,
+                    phoneNotificationsEnabled: true,
+                    ntfyServerUrl: 'https://ntfy.sh',
+                    ntfyTopic: 'pdh_word_english_ack_2027',
+                    ntfyPriority: 4,
+                    publicBaseUrl: 'https://dailyhub.example.test',
+                    wordEodReminderEnabled: true,
+                    wordEodReminderTime: '09:00',
+                    englishReminderEnabled: true,
+                    englishReminderDays: [0, 1, 2, 3, 4, 5, 6],
+                    englishReminderTime: '10:00',
+                    moodRemindersEnabled: false,
+                    sleepReminderEnabled: false,
+                    agendaRemindersEnabled: false,
+                    workoutRemindersEnabled: false,
+                    mealRemindersEnabled: false,
+                    habitRemindersEnabled: false
+                }
+            });
+            assert.strictEqual(cfgRes.status, 200);
+            const saved = JSON.parse(cfgRes.body).settings;
+            const adminUser = { id: 1, usuario: 'admin', rol: 'admin' };
+            const checkNow = new Date(srv.zonedDateTimeToUtcMs(dDay, '10:15', tz, 0));
+
+            ntfyCalls.length = 0;
+            const firstEval = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: checkNow
+            });
+            const wordCand = firstEval.active.find((r) => r.type === 'word');
+            const engCand = firstEval.active.find((r) => r.type === 'english');
+            assert.ok(wordCand, 'Debe generar recordatorio de Diario (word)');
+            assert.ok(engCand, 'Debe generar recordatorio de Idiomas (english)');
+            assert.strictEqual(wordCand.ackKey, `word:${dDay}`);
+            assert.strictEqual(wordCand.seriesKey, `word:${dDay}`);
+            assert.strictEqual(engCand.ackKey, `english:${dDay}:10:00`);
+            assert.strictEqual(engCand.seriesKey, `english:${dDay}:10:00`);
+
+            // Ambos envíos ntfy incluyen sequence_id válido y botón OK como primera acción
+            assert.strictEqual(ntfyCalls.length, 2);
+            const wordPush = JSON.parse(ntfyCalls[0].options.body);
+            const engPush = JSON.parse(ntfyCalls[1].options.body);
+            assert.match(wordPush.sequence_id, /^[a-z0-9-]{1,64}$/);
+            assert.match(engPush.sequence_id, /^[a-z0-9-]{1,64}$/);
+            assert.strictEqual(wordPush.actions[0].label, 'OK');
+            assert.strictEqual(engPush.actions[0].label, 'OK');
+
+            // 1. Confirmar OK en Diario vía /api/reminders/ack
+            const wordAckRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/reminders/ack',
+                headers: { Cookie: adminCookie },
+                body: { key: wordCand.key, ackKey: wordCand.ackKey, type: 'word' }
+            });
+            assert.strictEqual(wordAckRes.status, 200);
+            const wordAckBody = JSON.parse(wordAckRes.body);
+            assert.strictEqual(wordAckBody.ok, true);
+            assert.match(wordAckBody.message, /Diario/i);
+
+            // 2. Confirmar OK en Idiomas vía acción remota firmada ntfy (/api/reminders/action)
+            const engOkBtn = engPush.actions[0];
+            const engOkUrl = new URL(engOkBtn.url);
+            const engAckRes = await request({
+                port,
+                method: 'POST',
+                reqPath: engOkUrl.pathname + engOkUrl.search,
+                body: JSON.parse(engOkBtn.body)
+            });
+            assert.strictEqual(engAckRes.status, 200);
+            const engAckBody = JSON.parse(engAckRes.body);
+            assert.strictEqual(engAckBody.ok, true);
+            assert.match(engAckBody.message, /Idiomas/i);
+
+            // 3. No deben volver a aparecer en ticks posteriores ni en GET /api/reminders/active el resto del día
+            ntfyCalls.length = 0;
+            const laterEval = await srv.evaluateAndDispatchUserReminders(adminUser, {
+                dispatchPush: true,
+                nowDate: new Date(srv.zonedDateTimeToUtcMs(dDay, '12:30', tz, 0))
+            });
+            assert.strictEqual(laterEval.active.some((r) => r.type === 'word' || r.type === 'english'), false);
+            assert.strictEqual(ntfyCalls.length, 0);
+            assert.strictEqual(Boolean(saved), true);
+        } finally {
+            globalThis.fetch = origFetch;
             reminderStatesMap.clear();
             for (const [k, v] of backupReminders.entries()) {
                 reminderStatesMap.set(k, v);

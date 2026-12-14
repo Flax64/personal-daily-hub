@@ -200,6 +200,46 @@
                     targetView: 'meals',
                     tagEn: 'Carry-over across midnight + Pre-end alert',
                     tagEs: 'Sigue tras 00:00 + Aviso pre-fin'
+                },
+                {
+                    icon: '🌱',
+                    titleEn: 'Long-Term Habits & Daily Streaks',
+                    titleEs: 'Hábitos a Largo Plazo y Rachas Diarias',
+                    flowEn: [
+                        '1. Create ongoing habits (Reading, Duolingo, Meditation, Study) with optional fixed time or flexible daily mode.',
+                        '2. Start, extend (+5/+10 min domino shift), complete at exact clock time, postpone across midnight, or skip today.',
+                        '3. Pause reminders globally in Settings or per habit without losing your 🔥 streak or goal progress bar.'
+                    ],
+                    flowEs: [
+                        '1. Crea hábitos continuos (Leer, Duolingo, Meditar, Estudiar) con horario fijo opcional o modo flexible.',
+                        '2. Inicia, extiende (+5/+10 min sin choques), completa al minuto exacto, pospón o skipea solo hoy.',
+                        '3. Pausa recordatorios de forma global en Ajustes o por hábito sin perder tu racha 🔥 ni tu barra de meta.'
+                    ],
+                    keyRuleEn: 'Key rule: Fixed-time habits block Agenda overlaps and trigger unified alerts; flexible habits run anytime without blocking slots.',
+                    keyRuleEs: 'Regla clave: Los hábitos con hora participan en anti-empalmes; los flexibles no bloquean tu agenda hasta iniciar.',
+                    targetView: 'habits',
+                    tagEn: 'Streaks 🔥 + Independent Alerts',
+                    tagEs: 'Rachas 🔥 + Avisos Independientes'
+                },
+                {
+                    icon: '💻',
+                    titleEn: 'Native PC Notifications (Chrome / Edge) & Unified Actions',
+                    titleEs: 'Notificaciones Nativas en PC (Chrome / Edge) y Acciones Unificadas',
+                    flowEn: [
+                        '1. Enable Chrome/Edge desktop notifications via our dedicated Service Worker (/sw-notifications.js) while mobile stays exclusively on ntfy (zero duplicates).',
+                        '2. Pending alerts offer Start · Snooze Xm · Skip (mandatory meals protected); in-progress blocks offer Extend Xm · Complete.',
+                        '3. Daily Journal & Language Study alerts now include an instant OK (Got it) button to silence the rest of the day.'
+                    ],
+                    flowEs: [
+                        '1. Activa alertas nativas en Chrome/Edge mediante Service Worker (/sw-notifications.js) sin duplicar alertas en tu celular (ntfy).',
+                        '2. Avisos pendientes muestran Empezar · Posponer Xm · Skipear (comidas protegidas); en curso muestran Extender Xm · Completar.',
+                        '3. Diario e Idiomas ahora tienen botón OK (Enterado) para confirmar y silenciar el resto del día.'
+                    ],
+                    keyRuleEn: 'Key rule: Customize your X-minute Snooze (15m default) & Extend (10m default) buttons in Settings.',
+                    keyRuleEs: 'Regla clave: Personaliza los minutos X de Posponer (15m) y Extender (10m) directo en Ajustes.',
+                    targetView: 'settings',
+                    tagEn: 'Desktop SW · ntfy Mobile · Xm Sync',
+                    tagEs: 'SW en PC · ntfy Celular · Xm Unificado'
                 }
             ]
         },

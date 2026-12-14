@@ -46,6 +46,7 @@ describe('Sintaxis de código (JS, HTML, CSS, Python, Bash)', () => {
             'public/translator-widget.js',
             'public/translator-popup.js',
             'public/hangul-trace-recognizer.js',
+            'public/sw-notifications.js',
             'public/frontend.js',
             'scripts/release-version.js',
             'tests/ci-summary.js'
@@ -4073,7 +4074,7 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
 
         const allTextEn = [];
         const allTextEs = [];
-        const validViews = new Set(['inicio', 'mood', 'sueno', 'crisis', 'journal', 'english', 'agenda', 'horario', 'workout', 'meals', 'resumen', 'medico', 'settings']);
+        const validViews = new Set(['inicio', 'mood', 'sueno', 'crisis', 'journal', 'english', 'agenda', 'horario', 'workout', 'meals', 'habits', 'resumen', 'medico', 'settings']);
         for (const sec of guide.SECTIONS) {
             assert.ok(sec.id && sec.badgeEn && sec.badgeEs && Array.isArray(sec.cards) && sec.cards.length >= 2);
             allTextEn.push(sec.badgeEn);
@@ -4094,10 +4095,10 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
 
         const joinedEn = allTextEn.join(' ');
         const joinedEs = allTextEs.join(' ');
-        for (const kw of ['Unified View', 'domino', 'Done or Skipped', 'Workout', 'Mandatory Daily Meals', 'en_progreso', 'Hangul', '3-Tab', 'buildNtfySequenceId']) {
+        for (const kw of ['Unified View', 'domino', 'Done or Skipped', 'Workout', 'Mandatory Daily Meals', 'en_progreso', 'Hangul', '3-Tab', 'buildNtfySequenceId', 'Long-Term Habits', 'Native PC Notifications']) {
             assert.ok(joinedEn.includes(kw), `Guía EN debe documentar "${kw}"`);
         }
-        for (const kw of ['Vista Unificada', 'dominó', 'Comidas Obligatorias', 'En progreso', 'Hangul', '3 Pestañas', 'Entrenamiento']) {
+        for (const kw of ['Vista Unificada', 'dominó', 'Comidas Obligatorias', 'En progreso', 'Hangul', '3 Pestañas', 'Entrenamiento', 'Hábitos', 'Notificaciones Nativas en PC']) {
             assert.ok(joinedEs.includes(kw), `Guía ES debe documentar "${kw}"`);
         }
     });
@@ -4271,6 +4272,135 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         for (const key of sessionKeys) {
             assert.ok(serverI18n.DICTIONARIES.en[key], `Falta EN ${key}`);
             assert.ok(serverI18n.DICTIONARIES.es[key], `Falta ES ${key}`);
+        }
+    });
+
+    it('verifica sw-notifications.js, isDesktopChromiumBrowser en VM, #view-habits, controles Settings y paridad EN/ES', () => {
+        const swCode = readText('public/sw-notifications.js');
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        // 1. Service Worker dedicado sin script inline
+        assert.ok(swCode.includes("addEventListener('notificationclick'"));
+        assert.ok(swCode.includes("credentials: 'include'"));
+        assert.ok(swCode.includes('/api/reminders/snooze'));
+        assert.ok(swCode.includes('PDH_SW_REMINDER_ACTION_DONE'));
+        assert.ok(swCode.includes('PDH_SW_NAVIGATE'));
+        assert.doesNotMatch(swCode, /<script\b/i);
+
+        // 2. VM test de isDesktopChromiumBrowser y buildDesktopNotificationOptions
+        const fnStart = frontendJs.indexOf('function isDesktopChromiumBrowser(');
+        const fnEnd = frontendJs.indexOf('async function ensureDesktopNotificationServiceWorker(');
+        assert.ok(fnStart > 0 && fnEnd > fnStart, 'Debe existir isDesktopChromiumBrowser antes de ensureDesktopNotificationServiceWorker');
+        const optStart = frontendJs.indexOf('function buildDesktopNotificationOptions(');
+        const optEnd = frontendJs.indexOf('async function dispatchDesktopNotificationForReminder(');
+        assert.ok(optStart > 0 && optEnd > optStart, 'Debe existir buildDesktopNotificationOptions antes de dispatchDesktopNotificationForReminder');
+
+        const vmSandbox = {
+            currentSettings: {
+                uiLanguage: 'es',
+                notificationDefaultSnoozeMinutes: 20,
+                notificationDefaultExtendMinutes: 15
+            },
+            Notification: function DummyNotif() {},
+            tUi: (en, es) => es || en,
+            tServer: (msg) => String(msg || ''),
+            window: {},
+            navigator: { serviceWorker: {} }
+        };
+        vmSandbox.Notification.maxActions = 2;
+        vmSandbox.window.Notification = vmSandbox.Notification;
+        vmSandbox.navigator.serviceWorker = {};
+        vm.runInNewContext(
+            `${frontendJs.slice(fnStart, fnEnd)}\n${frontendJs.slice(optStart, optEnd)}\n` +
+            `this.__isDesktop = isDesktopChromiumBrowser; this.__buildOpts = buildDesktopNotificationOptions;`,
+            vmSandbox
+        );
+
+        const winWithNotif = { Notification: function () {} };
+        assert.strictEqual(
+            vmSandbox.__isDesktop({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36', serviceWorker: {} }, winWithNotif),
+            true
+        );
+        assert.strictEqual(
+            vmSandbox.__isDesktop({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0', serviceWorker: {} }, winWithNotif),
+            true
+        );
+        assert.strictEqual(
+            vmSandbox.__isDesktop({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36', serviceWorker: {} }, winWithNotif),
+            false
+        );
+        assert.strictEqual(
+            vmSandbox.__isDesktop({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1', serviceWorker: {} }, winWithNotif),
+            false
+        );
+        assert.strictEqual(
+            vmSandbox.__isDesktop({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0', userAgentData: { mobile: true, brands: [{ brand: 'Google Chrome' }] }, serviceWorker: {} }, winWithNotif),
+            false
+        );
+
+        const inProgOpts = vmSandbox.__buildOpts({ key: 'agenda:1', type: 'agenda', itemStatus: 'in_progress', refId: 1, message: 'En curso' });
+        assert.deepStrictEqual(Array.from(inProgOpts.actions.map((a) => a.action)), ['complete', 'extend']);
+        assert.match(inProgOpts.actions[1].title, /\+15 min/);
+
+        const wordOpts = vmSandbox.__buildOpts({ key: 'word:2027-07-14', ackKey: 'word:2027-07-14', type: 'word', message: 'Diario' });
+        assert.strictEqual(wordOpts.actions[0].action, 'ack');
+        assert.match(wordOpts.actions[0].title, /OK/);
+
+        vmSandbox.Notification.maxActions = 3;
+        const todoOpts3 = vmSandbox.__buildOpts({ key: 'habit:1', type: 'habit', itemStatus: 'todo', refId: 1, message: 'Leer' });
+        assert.deepStrictEqual(Array.from(todoOpts3.actions.map((a) => a.action)), ['start', 'snooze', 'skip']);
+        const mealOpts3 = vmSandbox.__buildOpts({ key: 'meal-start:lunch:2027-07-14:14:00', type: 'meals', mealKind: 'meal', itemStatus: 'programado', message: 'Comida' });
+        assert.deepStrictEqual(Array.from(mealOpts3.actions.map((a) => a.action)), ['start', 'snooze', 'ack']);
+
+        // 3. HTML #view-habits, botón sidebar sin emoji duplicado, #homeHabitsSummary y Settings PC/Hábitos
+        assert.ok(indexHtml.includes('id="view-habits"'));
+        const habitsNavMatch = indexHtml.match(/<button[^>]*data-view="habits"[^>]*>[\s\S]*?<\/button>/i);
+        assert.ok(habitsNavMatch, 'Falta botón sidebar data-view="habits"');
+        assert.ok(habitsNavMatch[0].includes('admin-only-nav'), 'Botón habits debe ser admin-only-nav');
+        const habitsLabelMatch = habitsNavMatch[0].match(/<span class="nav-label">([\s\S]*?)<\/span>/i);
+        assert.ok(habitsLabelMatch, 'Botón habits debe tener .nav-label');
+        assert.doesNotMatch(habitsLabelMatch[1], /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u, '.nav-label de habits no debe duplicar emoji');
+
+        const inicioSecMatch = indexHtml.match(/<section[^>]*id="view-inicio"[\s\S]*?<section[^>]*id="view-/);
+        assert.ok(inicioSecMatch && inicioSecMatch[0].includes('id="homeHabitsSummary"'), 'Falta #homeHabitsSummary dentro de #view-inicio');
+
+        for (const elId of [
+            'btnRequestPcNotifyPermission',
+            'btnTestPcNotification',
+            'setNotificationDefaultSnoozeMin',
+            'setNotificationDefaultExtendMin',
+            'setHabitRemindersEnabled',
+            'setHabitRemindersPaused'
+        ]) {
+            assert.ok(indexHtml.includes(`id="${elId}"`), `Falta id="${elId}" en public/index.html`);
+        }
+
+        // 4. Paridad EN/ES exacta en lib/server-i18n.js y pares válidos en public/i18n.js
+        const enKeys = Object.keys(serverI18n.DICTIONARIES.en).sort();
+        const esKeys = Object.keys(serverI18n.DICTIONARIES.es).sort();
+        assert.deepStrictEqual(enKeys, esKeys, 'lib/server-i18n.js debe mantener exactamente las mismas claves EN y ES');
+        for (const reqKey of [
+            'reminder.word_ack_success',
+            'reminder.english_ack_success',
+            'action.start_now',
+            'action.snooze_xm',
+            'action.extend_xm',
+            'action.skip_item',
+            'reminder.habit_started',
+            'reminder.habit_completed'
+        ]) {
+            assert.ok(serverI18n.DICTIONARIES.en[reqKey] && serverI18n.DICTIONARIES.es[reqKey], `Falta par EN/ES en server-i18n: ${reqKey}`);
+        }
+
+        const i18nSandbox = { window: {} };
+        vm.runInNewContext(i18nJs, i18nSandbox);
+        const i18nApi = i18nSandbox.window.DailyHubI18n;
+        assert.ok(i18nApi && Array.isArray(i18nApi.PAIRS) && i18nApi.PAIRS.length > 0);
+        for (const pair of i18nApi.PAIRS) {
+            assert.ok(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string');
         }
     });
 });

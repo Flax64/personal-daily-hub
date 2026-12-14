@@ -251,6 +251,47 @@ CREATE TABLE IF NOT EXISTS RegistrosMealBreak (
 );
 
 -- =========================================================================
+-- MÓDULO DE HÁBITOS A LARGO PLAZO (HABITS) — SOLO ADMIN
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS HabitosConfig (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    titulo VARCHAR(120) NOT NULL,
+    icono VARCHAR(16) NULL DEFAULT '🌱',
+    categoria VARCHAR(40) NOT NULL DEFAULT 'general',
+    dias_semana VARCHAR(32) NOT NULL DEFAULT '0,1,2,3,4,5,6',
+    hora_programada TIME NULL DEFAULT NULL,
+    duracion_min INT NOT NULL DEFAULT 20,
+    meta_dias INT NULL DEFAULT NULL,
+    fecha_inicio DATE NOT NULL,
+    recordatorios_pausados TINYINT(1) NOT NULL DEFAULT 0,
+    activo TINYINT(1) NOT NULL DEFAULT 1,
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_habitos_cfg_user (usuario_id, activo)
+);
+
+CREATE TABLE IF NOT EXISTS RegistrosHabitos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    habito_id INT NOT NULL,
+    fecha DATE NOT NULL,
+    hora_programada TIME NULL DEFAULT NULL,
+    duracion_min INT NOT NULL DEFAULT 20,
+    duracion_original_min INT NULL DEFAULT NULL,
+    estado ENUM('programado','en_progreso','completado','omitido') NOT NULL DEFAULT 'programado',
+    hora_inicio_real DATETIME NULL,
+    hora_fin_real DATETIME NULL,
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_habito_fecha (usuario_id, habito_id, fecha),
+    INDEX idx_habito_user_fecha (usuario_id, fecha),
+    FOREIGN KEY (habito_id) REFERENCES HabitosConfig(id) ON DELETE CASCADE
+);
+
+-- =========================================================================
 -- CONTROL DE REVISIONES EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE)
 -- =========================================================================
 CREATE TABLE IF NOT EXISTS SyncRevisions (
