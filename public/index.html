@@ -367,6 +367,12 @@
                             </span>
                             <span class="nav-label">ITS, Residencias &amp; Work</span>
                         </button>
+                        <button type="button" class="nav-item admin-only-nav" data-view="finance" title="Finance &amp; Investments">
+                            <span class="nav-icon" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="2.2" fill="currentColor" fill-opacity="0.14"/><path d="M3 10h18"/><path d="M7 15h4"/><circle cx="16.5" cy="14.5" r="1.5" fill="currentColor"/></svg>
+                            </span>
+                            <span class="nav-label">Finance &amp; Investments</span>
+                        </button>
                         <button type="button" class="nav-item" data-view="resumen" title="Weekly Summary">
                             <span class="nav-icon" aria-hidden="true">
                                 <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 19.5h17"/><rect x="5.2" y="12.5" width="3" height="5" rx="0.7" fill="currentColor" fill-opacity="0.2"/><rect x="10.5" y="9" width="3" height="8.5" rx="0.7" fill="currentColor" fill-opacity="0.2"/><rect x="15.8" y="6" width="3" height="11.5" rx="0.7" fill="currentColor" fill-opacity="0.2"/><path d="m5.5 10 5-3 6-2.5"/></svg>
@@ -538,6 +544,19 @@
                             </div>
                             <button type="button" class="summary-action" data-go-view="habits">Go to Habits →</button>
                         </article>
+
+                        <article class="summary-card admin-only-nav">
+                            <div class="summary-card-header">
+                                <span class="summary-icon" aria-hidden="true">
+                                    <svg class="ui-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="2.2" fill="currentColor" fill-opacity="0.14"/><path d="M3 10h18"/><path d="M7 15h4"/><circle cx="16.5" cy="14.5" r="1.5" fill="currentColor"/></svg>
+                                </span>
+                                <h3>Finance &amp; Investments</h3>
+                            </div>
+                            <div class="summary-card-body" id="homeFinanceSummary">
+                                <p class="muted-text">Loading finance summary...</p>
+                            </div>
+                            <button type="button" class="summary-action" data-go-view="finance">Go to Finance &amp; Investments →</button>
+                        </article>
                     </div>
 
                     <h2 class="section-heading">All Features</h2>
@@ -599,6 +618,16 @@
                             <div>
                                 <strong>Long-Term Habits</strong>
                                 <p>Build streaks for reading, Duolingo, meditation &amp; study goals with independent reminder controls.</p>
+                            </div>
+                        </button>
+
+                        <button type="button" class="shortcut-card admin-only-nav" data-go-view="finance">
+                            <span class="shortcut-emoji" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="2.2" fill="currentColor" fill-opacity="0.14"/><path d="M3 10h18"/><path d="M7 15h4"/><circle cx="16.5" cy="14.5" r="1.5" fill="currentColor"/></svg>
+                            </span>
+                            <div>
+                                <strong>Finance &amp; Investments</strong>
+                                <p>Track total net worth and investments across GBM, Nu (13% / 6.25% / Frozen Boxes), and Mercado Pago (12%).</p>
                             </div>
                         </button>
 
@@ -1777,6 +1806,427 @@
                                 <p class="muted-text">No long-term habits configured yet.</p>
                             </div>
                         </article>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ==========================================
+                 VIEW 3D: FINANCE & INVESTMENTS (ADMIN ONLY)
+            ========================================== -->
+            <section class="app-view" id="view-finance" data-title="Finance &amp; Investments">
+                <div class="view-shell">
+                    <div class="view-header-card">
+                        <div class="view-header-main">
+                            <span class="view-header-icon" aria-hidden="true">
+                                <svg class="ui-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="2.2" fill="currentColor" fill-opacity="0.14"/><path d="M3 10h18"/><path d="M7 15h4"/><circle cx="16.5" cy="14.5" r="1.5" fill="currentColor"/></svg>
+                            </span>
+                            <div>
+                                <h2>Finance &amp; Investments</h2>
+                                <p class="view-header-subtitle">Private net worth tracker covering Cash/Bank, GBM (Variable), Nu (13% / 6.25% / Frozen Boxes), and Mercado Pago (12%).</p>
+                            </div>
+                        </div>
+                        <div class="view-header-actions finance-header-actions">
+                            <div class="finance-fx-inline">
+                                <label for="financeUsdMxnInput" class="muted-text">USD/MXN:</label>
+                                <input type="number" id="financeUsdMxnInput" class="select-compact finance-fx-input" min="1" max="200" step="0.01" value="20.00" aria-label="USD to MXN exchange rate">
+                                <button type="button" class="btn-secondary btn-small" id="btnSaveFinanceUsdRate">Save FX</button>
+                            </div>
+                            <button type="button" class="btn-secondary-pill" id="btnToggleFinanceHideAmounts" aria-pressed="false">👁️ Hide Amounts</button>
+                            <button type="button" class="btn-primary btn-small" id="btnRefreshFinance">↻ Refresh</button>
+                        </div>
+                    </div>
+
+                    <div id="financeStatusBanner" class="inline-status-banner" hidden aria-live="polite"></div>
+
+                    <!-- KPI Summary Strip -->
+                    <div class="finance-kpi-grid" id="financeKpiGrid">
+                        <article class="card finance-kpi-card is-primary">
+                            <span class="finance-kpi-label">Total Net Worth</span>
+                            <strong class="finance-kpi-value" id="finKpiNetWorth" data-no-i18n="true">$0.00</strong>
+                            <span class="muted-text finance-kpi-sub" id="finKpiNetWorthSub" data-no-i18n="true">--</span>
+                        </article>
+                        <article class="card finance-kpi-card">
+                            <span class="finance-kpi-label">Cash &amp; Bank</span>
+                            <strong class="finance-kpi-value" id="finKpiCashBank" data-no-i18n="true">$0.00</strong>
+                            <span class="muted-text finance-kpi-sub" id="finKpiCashBankPct" data-no-i18n="true">0%</span>
+                        </article>
+                        <article class="card finance-kpi-card">
+                            <span class="finance-kpi-label">Total Invested</span>
+                            <strong class="finance-kpi-value" id="finKpiTotalInvested" data-no-i18n="true">$0.00</strong>
+                            <span class="muted-text finance-kpi-sub">GBM + Nu + Mercado Pago</span>
+                        </article>
+                        <article class="card finance-kpi-card">
+                            <span class="finance-kpi-label">Estimated Yield (Day / Mo / Yr)</span>
+                            <strong class="finance-kpi-value finance-kpi-yield" id="finKpiEstimatedYield" data-no-i18n="true">$0.00 / $0.00 / $0.00</strong>
+                            <span class="muted-text finance-kpi-sub">Nu + Mercado Pago + Frozen</span>
+                        </article>
+                        <article class="card finance-kpi-card">
+                            <span class="finance-kpi-label">GBM P&amp;L ($ / %)</span>
+                            <strong class="finance-kpi-value" id="finKpiGbmPnl" data-no-i18n="true">$0.00 (0.00%)</strong>
+                            <span class="muted-text finance-kpi-sub" id="finKpiGbmRealized" data-no-i18n="true">--</span>
+                        </article>
+                    </div>
+
+                    <!-- Portfolio Distribution Bar -->
+                    <article class="card finance-dist-card">
+                        <div class="finance-dist-head">
+                            <h3>Portfolio Distribution</h3>
+                            <span class="muted-text">MXN equivalent</span>
+                        </div>
+                        <div class="finance-dist-bar" id="financeDistributionBar" aria-label="Portfolio distribution bar">
+                            <span class="finance-dist-seg is-cash" id="finDistCashSeg" style="width: 0%;"></span>
+                            <span class="finance-dist-seg is-gbm" id="finDistGbmSeg" style="width: 0%;"></span>
+                            <span class="finance-dist-seg is-nu" id="finDistNuSeg" style="width: 0%;"></span>
+                            <span class="finance-dist-seg is-mp" id="finDistMpSeg" style="width: 0%;"></span>
+                        </div>
+                        <div class="finance-dist-legend" id="financeDistributionLegend" data-no-i18n="true">
+                            <span><i class="fin-dot is-cash"></i> Cash/Bank: 0%</span>
+                            <span><i class="fin-dot is-gbm"></i> GBM: 0%</span>
+                            <span><i class="fin-dot is-nu"></i> Nu: 0%</span>
+                            <span><i class="fin-dot is-mp"></i> Mercado Pago: 0%</span>
+                        </div>
+                    </article>
+
+                    <!-- 4 Sub-Tabs -->
+                    <div class="finance-tabs" id="financeSubTabs" role="tablist" aria-label="Finance sections">
+                        <button type="button" class="finance-tab-btn active" role="tab" aria-selected="true" data-finance-tab="overview">Overview &amp; Cash</button>
+                        <button type="button" class="finance-tab-btn" role="tab" aria-selected="false" data-finance-tab="gbm">GBM (Variable)</button>
+                        <button type="button" class="finance-tab-btn" role="tab" aria-selected="false" data-finance-tab="nu">Nu (13% / 6.25% / Frozen)</button>
+                        <button type="button" class="finance-tab-btn" role="tab" aria-selected="false" data-finance-tab="mercadopago">Mercado Pago (12%)</button>
+                    </div>
+
+                    <!-- TAB 1: OVERVIEW & CASH -->
+                    <div class="finance-tab-panel" id="financeTabOverview">
+                        <div class="finance-layout-grid">
+                            <article class="card finance-panel-card">
+                                <div class="workout-card-head">
+                                    <h3>Accounts</h3>
+                                    <button type="button" class="btn-secondary btn-small" id="btnToggleFinanceAccountForm">+ New Account</button>
+                                </div>
+
+                                <div id="financeAccountFormCard" class="finance-subform-box" hidden>
+                                    <form id="financeAccountForm" autocomplete="off">
+                                        <input type="hidden" id="finAccEditId">
+                                        <div class="form-row-2">
+                                            <div class="form-group">
+                                                <label for="finAccName">Account Name:</label>
+                                                <input type="text" id="finAccName" maxlength="100" required placeholder="e.g. BBVA Débito">
+                                            </div>
+                                            <div class="form-group">
+                                                <label for="finAccPlatform">Platform:</label>
+                                                <select id="finAccPlatform">
+                                                    <option value="efectivo">Cash</option>
+                                                    <option value="banco">Bank</option>
+                                                    <option value="nu">Nu</option>
+                                                    <option value="mercadopago">Mercado Pago</option>
+                                                    <option value="gbm">GBM</option>
+                                                    <option value="otra">Other</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="form-row-2">
+                                            <div class="form-group">
+                                                <label for="finAccBalance">Balance:</label>
+                                                <input type="number" id="finAccBalance" min="0" step="0.01" value="0.00" required>
+                                            </div>
+                                            <div class="form-group">
+                                                <label for="finAccCurrency">Currency:</label>
+                                                <select id="finAccCurrency">
+                                                    <option value="MXN" selected>MXN</option>
+                                                    <option value="USD">USD</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="form-row-2">
+                                            <div class="form-group">
+                                                <label for="finAccBaseRate">Annual Rate (%):</label>
+                                                <input type="number" id="finAccBaseRate" min="0" max="100" step="0.01" value="0">
+                                            </div>
+                                            <div class="form-group">
+                                                <label for="finAccNotes">Notes (optional):</label>
+                                                <input type="text" id="finAccNotes" maxlength="250" placeholder="Optional note">
+                                            </div>
+                                        </div>
+                                        <div class="workout-form-actions">
+                                            <button type="submit" class="btn-submit" id="btnSaveFinanceAccount">Save Account</button>
+                                            <button type="button" class="btn-cancel" id="btnCancelFinanceAccount">Cancel</button>
+                                        </div>
+                                    </form>
+                                </div>
+
+                                <div id="financeAccountsList" class="finance-accounts-list">
+                                    <p class="muted-text">Loading accounts...</p>
+                                </div>
+                            </article>
+
+                            <article class="card finance-panel-card">
+                                <h3>Log Movement / Transfer</h3>
+                                <form id="financeMovementForm" autocomplete="off">
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finMovType">Type:</label>
+                                            <select id="finMovType">
+                                                <option value="ingreso">Income</option>
+                                                <option value="gasto">Expense</option>
+                                                <option value="deposito">Deposit</option>
+                                                <option value="retiro">Withdrawal</option>
+                                                <option value="transferencia">Transfer</option>
+                                                <option value="rendimiento">Yield</option>
+                                                <option value="ajuste">Adjustment</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finMovDate">Date:</label>
+                                            <input type="date" id="finMovDate" required>
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finMovSourceAcc">Account:</label>
+                                            <select id="finMovSourceAcc" required></select>
+                                        </div>
+                                        <div class="form-group" id="finMovDestGroup" hidden>
+                                            <label for="finMovDestAcc">Destination Account:</label>
+                                            <select id="finMovDestAcc"></select>
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finMovAmount">Amount:</label>
+                                            <input type="number" id="finMovAmount" step="0.01" required placeholder="0.00">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finMovCategory">Category (optional):</label>
+                                            <input type="text" id="finMovCategory" maxlength="60" placeholder="e.g. Salary, Groceries">
+                                        </div>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="finMovDesc">Description (optional):</label>
+                                        <input type="text" id="finMovDesc" maxlength="250" placeholder="Optional description">
+                                    </div>
+                                    <button type="submit" class="btn-submit" id="btnSaveFinanceMovement">Save Movement</button>
+                                </form>
+
+                                <h3 class="finance-subsection-title">Recent Movements</h3>
+                                <div id="financeMovementsList" class="finance-movements-list">
+                                    <p class="muted-text">No movements recorded yet.</p>
+                                </div>
+                            </article>
+                        </div>
+                    </div>
+
+                    <!-- TAB 2: GBM (VARIABLE) -->
+                    <div class="finance-tab-panel" id="financeTabGbm" hidden>
+                        <div class="finance-layout-grid">
+                            <article class="card finance-panel-card finance-panel-wide">
+                                <div class="workout-card-head">
+                                    <div>
+                                        <h3>GBM Positions (Manual Prices)</h3>
+                                        <span class="muted-text">Weighted average cost, unrealized/realized P&amp;L, and dividends converted to MXN.</span>
+                                    </div>
+                                    <span class="sleep-kpi-pill" id="financeGbmCashPill" data-no-i18n="true">Smart Cash: $0.00</span>
+                                </div>
+                                <div id="financeGbmPositionsList" class="finance-gbm-positions-list">
+                                    <p class="muted-text">No GBM assets yet. Record a Buy transaction to add your first ticker.</p>
+                                </div>
+                            </article>
+
+                            <article class="card finance-panel-card">
+                                <h3>Record GBM Transaction</h3>
+                                <form id="financeGbmTxForm" autocomplete="off">
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finGbmTxType">Transaction Type:</label>
+                                            <select id="finGbmTxType">
+                                                <option value="compra">Buy</option>
+                                                <option value="venta">Sell</option>
+                                                <option value="dividendo">Dividend</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finGbmTxDate">Date:</label>
+                                            <input type="date" id="finGbmTxDate" required>
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finGbmTicker">Ticker (UPPERCASE):</label>
+                                            <input type="text" id="finGbmTicker" maxlength="24" required placeholder="e.g. VOO, IVVPESO, AAPL">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finGbmAssetName">Asset Name (optional):</label>
+                                            <input type="text" id="finGbmAssetName" maxlength="120" placeholder="e.g. Vanguard S&amp;P 500 ETF">
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finGbmMarket">Market:</label>
+                                            <select id="finGbmMarket">
+                                                <option value="MX">MX</option>
+                                                <option value="USA">USA</option>
+                                                <option value="ETF">ETF</option>
+                                                <option value="FIBRA">FIBRA</option>
+                                                <option value="OTRO">Other</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finGbmCurrency">Currency:</label>
+                                            <select id="finGbmCurrency">
+                                                <option value="MXN" selected>MXN</option>
+                                                <option value="USD">USD</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finGbmQty">Shares / Quantity:</label>
+                                            <input type="number" id="finGbmQty" min="0" step="0.000001" placeholder="1.000000">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finGbmPrice">Unit Price (or Dividend):</label>
+                                            <input type="number" id="finGbmPrice" min="0" step="0.000001" required placeholder="0.00">
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finGbmFee">Commission:</label>
+                                            <input type="number" id="finGbmFee" min="0" step="0.01" value="0.00">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finGbmNotes">Notes (optional):</label>
+                                            <input type="text" id="finGbmNotes" maxlength="250" placeholder="Optional note">
+                                        </div>
+                                    </div>
+                                    <label class="switch-row">
+                                        <input type="checkbox" id="finGbmUpdatePriceChk" checked>
+                                        <span>Also update current ticker price with this unit price</span>
+                                    </label>
+                                    <button type="submit" class="btn-submit" id="btnSaveGbmTx">Save GBM Transaction</button>
+                                </form>
+                            </article>
+
+                            <article class="card finance-panel-card">
+                                <h3>GBM Transaction History</h3>
+                                <div id="financeGbmTxList" class="finance-movements-list">
+                                    <p class="muted-text">No GBM transactions yet.</p>
+                                </div>
+                            </article>
+                        </div>
+                    </div>
+
+                    <!-- TAB 3: NU (13% / 6.25% / FROZEN BOXES) -->
+                    <div class="finance-tab-panel" id="financeTabNu" hidden>
+                        <div class="finance-layout-grid">
+                            <article class="card finance-panel-card">
+                                <h3>Nu Yield Breakdown (Turbo + Base + Frozen)</h3>
+                                <div id="financeNuBreakdownBox" class="finance-yield-box">
+                                    <p class="muted-text">Loading Nu breakdown...</p>
+                                </div>
+                            </article>
+
+                            <article class="card finance-panel-card">
+                                <h3>Add Frozen Box (Cajita Congelada)</h3>
+                                <div class="habit-chip-bar" id="financeFrozenTermChips">
+                                    <span class="muted-text">Quick term:</span>
+                                    <button type="button" class="suggestion-chip" data-frozen-days="7">7d</button>
+                                    <button type="button" class="suggestion-chip" data-frozen-days="28">28d</button>
+                                    <button type="button" class="suggestion-chip" data-frozen-days="90">90d</button>
+                                    <button type="button" class="suggestion-chip" data-frozen-days="180">180d</button>
+                                    <button type="button" class="suggestion-chip" data-frozen-days="365">365d</button>
+                                </div>
+                                <form id="financeFrozenBoxForm" autocomplete="off">
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finFrozenName">Box Name:</label>
+                                            <input type="text" id="finFrozenName" maxlength="120" required placeholder="e.g. Cajita 90 días">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finFrozenAmount">Amount (MXN):</label>
+                                            <input type="number" id="finFrozenAmount" min="0.01" step="0.01" required placeholder="10000.00">
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finFrozenRate">Annual Rate (%):</label>
+                                            <input type="number" id="finFrozenRate" min="0.01" max="100" step="0.01" value="14.50" required>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finFrozenDays">Term (days, 1–1825):</label>
+                                            <input type="number" id="finFrozenDays" min="1" max="1825" step="1" value="90" required>
+                                        </div>
+                                    </div>
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finFrozenStartDate">Start Date:</label>
+                                            <input type="date" id="finFrozenStartDate" required>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finFrozenNotes">Notes (optional):</label>
+                                            <input type="text" id="finFrozenNotes" maxlength="250" placeholder="Optional note">
+                                        </div>
+                                    </div>
+                                    <label class="switch-row">
+                                        <input type="checkbox" id="finFrozenDebitLiquid">
+                                        <span>Debit amount from Nu liquid balance</span>
+                                    </label>
+                                    <button type="submit" class="btn-submit" id="btnSaveFrozenBox">Create Frozen Box</button>
+                                </form>
+                            </article>
+
+                            <article class="card finance-panel-card finance-panel-wide">
+                                <h3>Frozen Boxes</h3>
+                                <div id="financeFrozenBoxesList" class="finance-frozen-list">
+                                    <p class="muted-text">No frozen boxes recorded yet.</p>
+                                </div>
+                            </article>
+                        </div>
+                    </div>
+
+                    <!-- TAB 4: MERCADO PAGO (12% STATIC) -->
+                    <div class="finance-tab-panel" id="financeTabMercadopago" hidden>
+                        <div class="finance-layout-grid">
+                            <article class="card finance-panel-card">
+                                <h3>Mercado Pago (12% Static Annual Yield)</h3>
+                                <div id="financeMpBreakdownBox" class="finance-yield-box">
+                                    <p class="muted-text">Loading Mercado Pago summary...</p>
+                                </div>
+                                <form id="financeMpRateForm" class="finance-inline-form" autocomplete="off">
+                                    <label for="finMpRateInput">Annual Rate (%):</label>
+                                    <input type="number" id="finMpRateInput" min="0" max="100" step="0.01" value="12.00" class="select-compact">
+                                    <button type="submit" class="btn-secondary btn-small" id="btnSaveMpRate">Update Rate</button>
+                                </form>
+                            </article>
+
+                            <article class="card finance-panel-card">
+                                <h3>Quick Deposit / Withdrawal</h3>
+                                <form id="financeMpQuickMovForm" autocomplete="off">
+                                    <div class="form-row-2">
+                                        <div class="form-group">
+                                            <label for="finMpQuickType">Action:</label>
+                                            <select id="finMpQuickType">
+                                                <option value="deposito">Deposit</option>
+                                                <option value="retiro">Withdrawal</option>
+                                                <option value="rendimiento">Log Yield</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="finMpQuickAmount">Amount (MXN):</label>
+                                            <input type="number" id="finMpQuickAmount" min="0.01" step="0.01" required placeholder="0.00">
+                                        </div>
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="finMpQuickDesc">Description (optional):</label>
+                                        <input type="text" id="finMpQuickDesc" maxlength="250" placeholder="Optional description">
+                                    </div>
+                                    <button type="submit" class="btn-submit" id="btnSaveMpQuickMov">Apply</button>
+                                </form>
+
+                                <h3 class="finance-subsection-title">Mercado Pago Movements</h3>
+                                <div id="financeMpMovementsList" class="finance-movements-list">
+                                    <p class="muted-text">No Mercado Pago movements yet.</p>
+                                </div>
+                            </article>
+                        </div>
                     </div>
                 </div>
             </section>
@@ -5300,6 +5750,57 @@
                 <button type="button" class="btn-secondary" id="btnMoodReasonSaveWithoutText">Save without note</button>
                 <button type="button" class="btn-submit" id="btnMoodReasonSave">Save</button>
             </div>
+        </div>
+    </div>
+
+    <!-- Modal: Reschedule Overdue Activity (No Cascade / Preserve Others) -->
+    <div class="modal-overlay" id="agendaRescheduleModal" hidden aria-modal="true" role="dialog"
+        aria-labelledby="agendaRescheduleModalTitle">
+        <div class="modal-card modal-card-compact agenda-reschedule-modal-card">
+            <div class="modal-header">
+                <div>
+                    <h3 id="agendaRescheduleModalTitle">📅 Reschedule Activity</h3>
+                    <p class="muted-text agenda-reschedule-subtitle">
+                        Move only this activity to a free slot — other activities, meals, workouts, and habits stay untouched.
+                    </p>
+                </div>
+                <button type="button" class="modal-close-btn" id="btnCloseAgendaRescheduleModal" aria-label="Close">✕</button>
+            </div>
+
+            <div class="agenda-reschedule-context" id="agendaRescheduleItemContext" data-no-i18n="true"></div>
+
+            <div class="agenda-reschedule-presets" id="agendaReschedulePresets">
+                <button type="button" class="workout-preset-btn" data-reschedule-preset="next_free">⚡ Next free slot today</button>
+                <button type="button" class="workout-preset-btn" data-reschedule-preset="plus_15">+15 min (keep others)</button>
+                <button type="button" class="workout-preset-btn" data-reschedule-preset="plus_30">+30 min (keep others)</button>
+                <button type="button" class="workout-preset-btn" data-reschedule-preset="plus_60">+1 hour (keep others)</button>
+                <button type="button" class="workout-preset-btn" data-reschedule-preset="tomorrow_same">🌅 Tomorrow same time</button>
+            </div>
+
+            <form id="agendaRescheduleForm" autocomplete="off">
+                <div class="form-row-2">
+                    <div class="form-group">
+                        <label for="agendaRescheduleDateInput">New Date:</label>
+                        <input type="date" id="agendaRescheduleDateInput" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="agendaRescheduleTimeInput">New Time:</label>
+                        <input type="time" id="agendaRescheduleTimeInput" required>
+                    </div>
+                </div>
+
+                <p class="agenda-modal-conflict-alert" id="agendaRescheduleConflictAlert" role="alert" aria-live="polite" hidden></p>
+
+                <div class="workout-conflict-suggestions-box" id="agendaRescheduleSuggestionsBox" hidden>
+                    <strong class="workout-conflict-section-label">Free slots available:</strong>
+                    <div id="agendaRescheduleSuggestionsList" class="workout-conflict-suggestions"></div>
+                </div>
+
+                <div class="modal-actions">
+                    <button type="button" class="btn-cancel" id="btnAgendaRescheduleCancel">Cancel</button>
+                    <button type="submit" class="btn-submit" id="btnAgendaRescheduleApply">📅 Reschedule</button>
+                </div>
+            </form>
         </div>
     </div>
 

@@ -1713,7 +1713,7 @@ function updateYouTubePlatformUI() {
 // ==========================================
 // MAIN NAVIGATION & FIXED SIDEBAR
 // ==========================================
-const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'meals', 'habits', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
+const VALID_VIEWS = new Set(['inicio', 'mood', 'crisis', 'sueno', 'workout', 'meals', 'habits', 'finance', 'journal', 'english', 'agenda', 'horario', 'resumen', 'medico', 'settings', 'guia']);
 let currentUser = null;
 let sundayWatcherInterval = null;
 let reminderPollInterval = null;
@@ -2243,6 +2243,8 @@ function showView(viewName, updateHash = true, options = {}) {
         if (typeof cargarMealsVista === 'function') cargarMealsVista();
     } else if (targetView === 'habits') {
         if (typeof cargarHabitsVista === 'function') cargarHabitsVista();
+    } else if (targetView === 'finance') {
+        if (typeof cargarFinanzasVista === 'function') cargarFinanzasVista();
     } else if (targetView === 'journal') {
         updateE2eeKeyStatusUI();
         if (typeof cargarEstadoDiarioJournal === 'function') cargarEstadoDiarioJournal({ silent: true });
@@ -2487,6 +2489,7 @@ if (appShell) {
             }
             setMobileMenuOpen(false);
             cerrarAgendaModal();
+            if (typeof closeAgendaRescheduleModal === 'function') closeAgendaRescheduleModal();
             if (typeof closeAgendaDropTimeModal === 'function') closeAgendaDropTimeModal();
             if (typeof cleanupAgendaDragState === 'function') cleanupAgendaDragState();
             closeE2eeModal(null);
@@ -2956,6 +2959,48 @@ function cargarInicioResumen() {
                     p.className = 'muted-text';
                     p.textContent = tUi("Could not load today's habits.", 'No se pudieron cargar los hábitos de hoy.');
                     habitsBox.appendChild(p);
+                });
+        }
+
+        const financeBox = document.getElementById('homeFinanceSummary');
+        if (financeBox) {
+            financeBox.replaceChildren(createLoadingBanner(tUi('Loading...', 'Cargando...'), 'sm'));
+            fetch('/api/finance/summary', fetchOpts)
+                .then(res => (res.ok ? res.json() : Promise.reject(new Error('Failed to fetch finance'))))
+                .then(data => {
+                    if (!homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    financeBox.replaceChildren();
+                    const hidden = Boolean(data?.hideAmounts);
+                    const fmt = (v) => (typeof formatFinanceMoney === 'function'
+                        ? formatFinanceMoney(v, { hide: hidden })
+                        : (hidden ? '$••••••' : `$${(Number(v) || 0).toFixed(2)}`));
+                    const wrap = document.createElement('div');
+                    wrap.className = 'home-workout-meta';
+
+                    const totalP = document.createElement('p');
+                    totalP.style.margin = '0';
+                    const strongEl = document.createElement('strong');
+                    strongEl.setAttribute('data-no-i18n', 'true');
+                    strongEl.textContent = `${tUi('Net Worth', 'Patrimonio')}: ${fmt(data?.totalNetWorthMxn || 0)}`;
+                    totalP.appendChild(strongEl);
+                    wrap.appendChild(totalP);
+
+                    const splitP = document.createElement('p');
+                    splitP.className = 'muted-text';
+                    splitP.style.margin = '0';
+                    splitP.setAttribute('data-no-i18n', 'true');
+                    splitP.textContent = `${tUi('Invested', 'Invertido')}: ${fmt(data?.totalInvestedMxn || 0)} · ${tUi('Est. Yr', 'Est. Año')}: ${fmt(data?.yields?.estimatedAnnualMxn || 0)}`;
+                    wrap.appendChild(splitP);
+
+                    financeBox.appendChild(wrap);
+                })
+                .catch(err => {
+                    if (isAbortError(err) || !homeSummaryTracker.isCurrent(reqToken.seq)) return;
+                    financeBox.replaceChildren();
+                    const p = document.createElement('p');
+                    p.className = 'muted-text';
+                    p.textContent = tUi('Could not load finance summary.', 'No se pudo cargar el resumen financiero.');
+                    financeBox.appendChild(p);
                 });
         }
     }
@@ -13141,11 +13186,15 @@ function writeCachedAgendaHideCompleted(hidden) {
 }
 
 function isAgendaCompletedHiddenItem(item) {
-    return Boolean(item && getAgendaItemStatus(item) === 'done');
+    if (!item) return false;
+    const st = getAgendaItemStatus(item);
+    return st === 'done' || st === 'skipped';
 }
 
 function isRoutineCompletedHiddenEntry(entry) {
-    return Boolean(entry && String(entry.estado || '').trim().toLowerCase() === 'completado');
+    if (!entry) return false;
+    const st = String(entry.estado || '').trim().toLowerCase();
+    return st === 'completado' || st === 'omitido' || st === 'skipped';
 }
 
 let agendaHideCompletedLastHiddenCount = 0;
@@ -13159,16 +13208,85 @@ function updateAgendaCompletedToggleBtnUI(hiddenCount = agendaHideCompletedLastH
     btn.classList.toggle('active', hideDone);
     btn.setAttribute('aria-pressed', hideDone ? 'true' : 'false');
     btn.title = tUi(
-        'Hide or show completed activities in Weekly Agenda',
-        'Ocultar o mostrar actividades completadas en Agenda Semanal'
+        'Hide or show completed and skipped activities in Weekly Agenda',
+        'Ocultar o mostrar actividades completadas y omitidas en Agenda Semanal'
     );
     if (hideDone) {
         btn.textContent = agendaHideCompletedLastHiddenCount > 0
-            ? `${tUi('👁️ Show Completed', '👁️ Mostrar completadas')} (${agendaHideCompletedLastHiddenCount})`
-            : tUi('👁️ Show Completed', '👁️ Mostrar completadas');
+            ? `${tUi('👁️ Show Completed / Skipped', '👁️ Mostrar completadas / omitidas')} (${agendaHideCompletedLastHiddenCount})`
+            : tUi('👁️ Show Completed / Skipped', '👁️ Mostrar completadas / omitidas');
     } else {
-        btn.textContent = tUi('👁️‍🗨️ Hide Completed', '👁️‍🗨️ Ocultar completadas');
+        btn.textContent = tUi('👁️‍🗨️ Hide Completed / Skipped', '👁️‍🗨️ Ocultar completadas / omitidas');
     }
+}
+
+function isAgendaItemOverdue(item, nowDate = new Date(), timeZone = '') {
+    if (!item || typeof item !== 'object') return false;
+    const st = typeof getAgendaItemStatus === 'function'
+        ? getAgendaItemStatus(item)
+        : (Number(item.completada) === 1 ? 'done' : String(item.estado || 'todo').trim().toLowerCase());
+    if (st !== 'todo' || Number(item.completada) === 1) return false;
+
+    const fecha = String(item.fecha || '').trim().slice(0, 10);
+    const hora = String(item.hora || '').trim().slice(0, 5);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(hora)) {
+        return false;
+    }
+
+    const [iy, im, id] = fecha.split('-').map(Number);
+    const [ih, imin] = hora.split(':').map(Number);
+    const durMin = Number(item.duracion_min) > 0 ? Number(item.duracion_min) : 0;
+    const itemEndWallUtcMs = Date.UTC(iy, im - 1, id, ih, imin + durMin, 0);
+
+    const nowDt = nowDate instanceof Date ? nowDate : new Date(nowDate ?? Date.now());
+    if (Number.isNaN(nowDt.getTime())) return false;
+
+    let nowWallUtcMs = NaN;
+    const cleanTz = typeof timeZone === 'string' && timeZone.trim()
+        ? timeZone.trim()
+        : (typeof currentSettings !== 'undefined' && currentSettings?.timezone ? String(currentSettings.timezone).trim() : '');
+    if (cleanTz) {
+        try {
+            const parts = new Intl.DateTimeFormat('en-US', {
+                timeZone: cleanTz,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false
+            }).formatToParts(nowDt);
+            const map = {};
+            parts.forEach((p) => { map[p.type] = p.value; });
+            nowWallUtcMs = Date.UTC(
+                Number(map.year),
+                Number(map.month) - 1,
+                Number(map.day),
+                Number(map.hour) % 24,
+                Number(map.minute) || 0,
+                Number(map.second) || 0
+            );
+        } catch (_) {
+            nowWallUtcMs = NaN;
+        }
+    }
+    if (!Number.isFinite(nowWallUtcMs)) {
+        nowWallUtcMs = Date.UTC(
+            nowDt.getFullYear(),
+            nowDt.getMonth(),
+            nowDt.getDate(),
+            nowDt.getHours(),
+            nowDt.getMinutes(),
+            nowDt.getSeconds()
+        );
+    }
+
+    return nowWallUtcMs > itemEndWallUtcMs;
+}
+
+if (typeof window !== 'undefined') {
+    window.isAgendaItemOverdue = isAgendaItemOverdue;
 }
 
 const agendaState = {
@@ -13875,10 +13993,11 @@ function crearElementoActividad(item) {
     const estado = getAgendaItemStatus(item);
     const isDone = estado === 'done';
     const isSkipped = estado === 'skipped';
+    const isOverdue = isAgendaItemOverdue(item, new Date(), currentSettings?.timezone || '');
     const resolvedBloque = categoria === 'universidad' ? 'escuela' : resolvePersonalAgendaBlock(item);
 
     const row = document.createElement('div');
-    row.className = `agenda-item agenda-task-card${isDone ? ' is-done' : ''}${isSkipped ? ' is-skipped' : ''}`;
+    row.className = `agenda-item agenda-task-card${isDone ? ' is-done' : ''}${isSkipped ? ' is-skipped' : ''}${isOverdue ? ' is-overdue' : ''}`;
     row.title = tUi('Drag card to move', 'Arrastra la tarjeta para moverla');
     if (item.id !== undefined && item.id !== null) {
         row.dataset.agendaId = String(item.id);
@@ -13999,6 +14118,13 @@ function crearElementoActividad(item) {
         metaRow.appendChild(skipBadge);
     }
 
+    if (isOverdue) {
+        const overdueBadge = document.createElement('span');
+        overdueBadge.className = 'agenda-overdue-badge';
+        overdueBadge.textContent = tUi('⚠️ Overdue', '⚠️ Retrasada');
+        metaRow.appendChild(overdueBadge);
+    }
+
     const catPill = document.createElement('span');
     const classMeta = categoria === 'universidad' ? resolveAgendaItemClassLabel(item) : null;
     catPill.className = `agenda-cat-pill ${categoria === 'universidad' ? 'is-uni' : 'is-personal'}${classMeta ? ' is-class-linked' : ''}`;
@@ -14039,6 +14165,24 @@ function crearElementoActividad(item) {
             currentEndHhMm: item.endHora || '',
             compact: true
         }));
+    }
+
+    if (isOverdue && typeof currentUser !== 'undefined' && currentUser?.rol === 'admin' && item.id) {
+        const rescheduleBar = document.createElement('div');
+        rescheduleBar.className = 'agenda-overdue-action-row';
+        const reschBtn = document.createElement('button');
+        reschBtn.type = 'button';
+        reschBtn.className = 'agenda-overdue-reschedule-btn';
+        reschBtn.textContent = tUi('📅 Reschedule', '📅 Reagendar');
+        reschBtn.title = tUi('Move only this activity to a free slot without affecting other items', 'Mover solo esta actividad a un horario libre sin afectar a las demás');
+        reschBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (typeof openAgendaRescheduleModal === 'function') {
+                openAgendaRescheduleModal(item);
+            }
+        });
+        rescheduleBar.appendChild(reschBtn);
+        content.appendChild(rescheduleBar);
     }
 
     const actions = document.createElement('div');
@@ -16031,6 +16175,12 @@ function posponerAgendaItem(item, { days = null, targetDate = '', offsetMinutes 
             }
             return true;
         } catch (err) {
+            if (err?.status === 409 && err?.payload?.code === 'AGENDA_TIME_CONFLICT' && Array.isArray(err?.payload?.suggestedSlots)) {
+                if (typeof openAgendaRescheduleModal === 'function') {
+                    openAgendaRescheduleModal(item, { conflictPayload: err.payload });
+                    return false;
+                }
+            }
             showToast('err', `${tUi('Failed to postpone activity', 'Error al posponer la actividad')}: ${tServer(err.message)}`);
             return false;
         }
@@ -19466,6 +19616,9 @@ function enterAppSession(user) {
                 reminderPollInterval = setInterval(() => {
                     if (!isCurrentTabSuspended && currentUser && currentUser.rol === 'admin') {
                         cargarRecordatoriosActivos();
+                        if (typeof refreshAgendaOverdueBadgesIfChanged === 'function') {
+                            refreshAgendaOverdueBadgesIfChanged();
+                        }
                     }
                 }, 60 * 1000);
             }
@@ -27533,7 +27686,7 @@ function applyDeepLinkParamsFromUrl(searchStr = '', hashStr = '') {
 // ==========================================
 // REAL-TIME CROSS-SESSION SYNC (SSE + /api/sync/revisions)
 // ==========================================
-const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals', 'habits'];
+const REALTIME_SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals', 'habits', 'finance'];
 const lastAppliedSyncRevisions = {};
 const localSyncWriteTimestamps = {};
 const pendingSyncScopes = new Set();
@@ -27556,6 +27709,7 @@ function inferSyncScopeFromUrl(urlStr = '') {
     if (/\/api\/(get-workout|workout)/i.test(clean)) return 'workout';
     if (/\/api\/(get-meals-breaks|meals-breaks)/i.test(clean)) return 'meals';
     if (/\/api\/(get-habits-day|habits)/i.test(clean)) return 'habits';
+    if (/\/api\/finance\b/i.test(clean)) return 'finance';
     return '';
 }
 
@@ -27600,7 +27754,7 @@ function applySyncScopesToActiveView(scopesToApply) {
             .catch(() => { });
     }
 
-    if (activeViewId === 'view-inicio' && (scopeSet.has('mood') || scopeSet.has('sleep') || scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('habits') || scopeSet.has('settings'))) {
+    if (activeViewId === 'view-inicio' && (scopeSet.has('mood') || scopeSet.has('sleep') || scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('habits') || scopeSet.has('finance') || scopeSet.has('settings'))) {
         if (typeof cargarInicioResumen === 'function') cargarInicioResumen();
     } else if (activeViewId === 'view-mood' && scopeSet.has('mood')) {
         if (typeof cargarMoodsHoy === 'function') cargarMoodsHoy();
@@ -27613,6 +27767,8 @@ function applySyncScopesToActiveView(scopesToApply) {
         if (typeof cargarMealsVista === 'function') cargarMealsVista({ silent: true });
     } else if (activeViewId === 'view-habits' && (scopeSet.has('habits') || scopeSet.has('settings'))) {
         if (typeof cargarHabitsVista === 'function') cargarHabitsVista({ silent: true });
+    } else if (activeViewId === 'view-finance' && (scopeSet.has('finance') || scopeSet.has('settings'))) {
+        if (typeof cargarFinanzasVista === 'function') cargarFinanzasVista({ silent: true });
     } else if (activeViewId === 'view-crisis' && scopeSet.has('crisis')) {
         if (typeof cargarCrisisRecientes === 'function') cargarCrisisRecientes();
     } else if (activeViewId === 'view-agenda' && (scopeSet.has('agenda') || scopeSet.has('workout') || scopeSet.has('meals') || scopeSet.has('habits') || scopeSet.has('settings'))) {
@@ -32230,12 +32386,1040 @@ function initJournalDownloadHandlers() {
     });
 }
 
+// =========================================================================
+// AGENDA OVERDUE REFRESH TICK & ISOLATED RESCHEDULE MODAL (NO CASCADE)
+// =========================================================================
+let agendaRescheduleActiveItem = null;
+let agendaRescheduleInitialized = false;
+
+function refreshAgendaOverdueBadgesIfChanged() {
+    if (typeof document === 'undefined') return;
+    if (!document.getElementById('view-agenda')?.classList.contains('active')) return;
+    if (document.body?.classList.contains('agenda-dragging-active')) return;
+    if (typeof isUserEditingActiveViewOrModal === 'function' && isUserEditingActiveViewOrModal()) return;
+    const cards = document.querySelectorAll('#view-agenda .agenda-task-card[data-agenda-id]');
+    if (!cards.length || !Array.isArray(agendaState.items)) return;
+    const byId = new Map(agendaState.items.map(i => [String(i.id), i]));
+    const nowDt = new Date();
+    const tz = currentSettings?.timezone || '';
+    let changed = false;
+    cards.forEach((card) => {
+        const it = byId.get(card.dataset.agendaId);
+        if (!it) return;
+        const shouldBeOverdue = isAgendaItemOverdue(it, nowDt, tz);
+        if (card.classList.contains('is-overdue') !== shouldBeOverdue) {
+            changed = true;
+        }
+    });
+    if (changed) {
+        const snap = captureAgendaScrollSnapshot();
+        renderAgendaBoard();
+        restoreAgendaScrollSnapshot(snap);
+    }
+}
+
+function closeAgendaRescheduleModal() {
+    const modal = document.getElementById('agendaRescheduleModal');
+    if (modal) modal.hidden = true;
+    agendaRescheduleActiveItem = null;
+    const alertEl = document.getElementById('agendaRescheduleConflictAlert');
+    if (alertEl) {
+        alertEl.hidden = true;
+        alertEl.textContent = '';
+    }
+    const sugBox = document.getElementById('agendaRescheduleSuggestionsBox');
+    const sugList = document.getElementById('agendaRescheduleSuggestionsList');
+    if (sugBox) sugBox.hidden = true;
+    if (sugList) sugList.innerHTML = '';
+}
+
+function renderAgendaRescheduleSuggestions(slots = []) {
+    const sugBox = document.getElementById('agendaRescheduleSuggestionsBox');
+    const sugList = document.getElementById('agendaRescheduleSuggestionsList');
+    if (!sugBox || !sugList) return;
+    sugList.replaceChildren();
+    if (!Array.isArray(slots) || slots.length === 0) {
+        sugBox.hidden = true;
+        return;
+    }
+    slots.forEach((slot) => {
+        if (!slot || !slot.fecha || !slot.hora) return;
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'workout-preset-btn agenda-reschedule-slot-chip';
+        chip.textContent = slot.endHora
+            ? `${slot.fecha} · ${slot.hora}–${slot.endHora}`
+            : `${slot.fecha} · ${slot.hora}`;
+        chip.addEventListener('click', () => {
+            if (!agendaRescheduleActiveItem) return;
+            submitAgendaIsolatedReschedule(agendaRescheduleActiveItem, {
+                targetDate: slot.fecha,
+                targetTime: slot.hora,
+                noCascade: true
+            }, chip);
+        });
+        sugList.appendChild(chip);
+    });
+    sugBox.hidden = false;
+}
+
+function openAgendaRescheduleModal(item, { conflictPayload = null } = {}) {
+    const modal = document.getElementById('agendaRescheduleModal');
+    if (!modal || !item) return;
+    agendaRescheduleActiveItem = item;
+    const ctxEl = document.getElementById('agendaRescheduleItemContext');
+    if (ctxEl) {
+        const parsed = splitAgendaActividadClient(item.actividad, item.titulo, item.descripcion);
+        const durTxt = Number(item.duracion_min) > 0 ? ` · ${item.duracion_min} min` : '';
+        ctxEl.textContent = `${parsed.titulo || item.actividad || ''} — ${item.fecha || ''} ${String(item.hora || '').slice(0, 5)}${durTxt}`;
+    }
+    const todayStr = formatLocalDate(new Date());
+    const dateInput = document.getElementById('agendaRescheduleDateInput');
+    const timeInput = document.getElementById('agendaRescheduleTimeInput');
+    if (dateInput) dateInput.value = item.fecha && item.fecha >= todayStr ? item.fecha : todayStr;
+    if (timeInput) {
+        const now = new Date();
+        const nextMin = Math.ceil((now.getHours() * 60 + now.getMinutes() + 5) / 5) * 5;
+        timeInput.value = formatAgendaMinutesModClient(nextMin);
+    }
+
+    const alertEl = document.getElementById('agendaRescheduleConflictAlert');
+    if (conflictPayload && (conflictPayload.error || conflictPayload.message)) {
+        if (alertEl) {
+            alertEl.textContent = tServer(conflictPayload.error || conflictPayload.message);
+            alertEl.hidden = false;
+        }
+        renderAgendaRescheduleSuggestions(conflictPayload.suggestedSlots || []);
+    } else {
+        if (alertEl) {
+            alertEl.hidden = true;
+            alertEl.textContent = '';
+        }
+        renderAgendaRescheduleSuggestions([]);
+    }
+    modal.hidden = false;
+}
+
+async function submitAgendaIsolatedReschedule(item, payload, lockEl = null) {
+    if (!item || !item.id) return false;
+    const btn = lockEl || document.getElementById('btnAgendaRescheduleApply') || document.createElement('button');
+    const alertEl = document.getElementById('agendaRescheduleConflictAlert');
+    if (alertEl) {
+        alertEl.hidden = true;
+        alertEl.textContent = '';
+    }
+
+    return runWithButtonLock(btn, async () => {
+        try {
+            const respData = await submitMutationRequest({
+                url: `/api/postpone-agenda/${item.id}`,
+                method: 'PATCH',
+                scopeKey: `agenda-reschedule:${item.id}`,
+                signature: `${item.fecha || ''}:${item.hora || ''}:${JSON.stringify(payload)}`,
+                buildBody: () => payload,
+                parseJson: true
+            });
+            closeAgendaRescheduleModal();
+            cargarAgendaSemana({ preserveScroll: true });
+            if (typeof refreshOpenAgendaHeaderCalendar === 'function') refreshOpenAgendaHeaderCalendar();
+            cargarRecordatoriosActivos();
+            if (document.getElementById('view-inicio')?.classList.contains('active') && typeof cargarInicioResumen === 'function') {
+                cargarInicioResumen();
+            }
+            const nf = respData?.fecha || '';
+            const nh = respData?.hora || '';
+            showToast('ok', respData?.autoFoundFreeSlot
+                ? tUi(
+                    `Placed in next free slot (${nf} at ${nh}) without moving other items.`,
+                    `Ubicada en el siguiente hueco libre (${nf} a las ${nh}) sin mover otras actividades.`
+                )
+                : tUi(
+                    `Rescheduled to ${nf} at ${nh} without affecting other items.`,
+                    `Reagendada al ${nf} a las ${nh} sin afectar otras actividades.`
+                )
+            );
+            return true;
+        } catch (err) {
+            if (err?.status === 409 && err?.payload?.code === 'AGENDA_TIME_CONFLICT') {
+                if (alertEl) {
+                    alertEl.textContent = tServer(err.payload.error || err.payload.message || err.message);
+                    alertEl.hidden = false;
+                }
+                renderAgendaRescheduleSuggestions(err.payload.suggestedSlots || []);
+                return false;
+            }
+            const msg = `${tUi('Failed to reschedule activity', 'No se pudo reagendar la actividad')}: ${tServer(err.message)}`;
+            if (alertEl) {
+                alertEl.textContent = msg;
+                alertEl.hidden = false;
+            } else {
+                showToast('err', msg);
+            }
+            return false;
+        }
+    });
+}
+
+function initAgendaRescheduleHandlers() {
+    if (agendaRescheduleInitialized) return;
+    agendaRescheduleInitialized = true;
+    const modal = document.getElementById('agendaRescheduleModal');
+    if (!modal) return;
+
+    document.getElementById('btnCloseAgendaRescheduleModal')?.addEventListener('click', closeAgendaRescheduleModal);
+    document.getElementById('btnAgendaRescheduleCancel')?.addEventListener('click', closeAgendaRescheduleModal);
+    modal.addEventListener('click', (ev) => {
+        if (ev.target === modal) closeAgendaRescheduleModal();
+    });
+
+    modal.querySelectorAll('[data-reschedule-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            if (!agendaRescheduleActiveItem) return;
+            const preset = btn.getAttribute('data-reschedule-preset');
+            const item = agendaRescheduleActiveItem;
+            let body = { noCascade: true, findNextFreeSlot: true, fromNow: true };
+            if (preset === 'plus_15') body = { offsetMinutes: 15, fromNow: true, noCascade: true, findNextFreeSlot: true };
+            else if (preset === 'plus_30') body = { offsetMinutes: 30, fromNow: true, noCascade: true, findNextFreeSlot: true };
+            else if (preset === 'plus_60') body = { offsetMinutes: 60, fromNow: true, noCascade: true, findNextFreeSlot: true };
+            else if (preset === 'tomorrow_same') {
+                body = {
+                    targetDate: shiftYmdDateClient(formatLocalDate(new Date()), 1),
+                    targetTime: String(item.hora || '09:00').slice(0, 5),
+                    noCascade: true,
+                    findNextFreeSlot: true
+                };
+            }
+            submitAgendaIsolatedReschedule(item, body, btn);
+        });
+    });
+
+    document.getElementById('agendaRescheduleForm')?.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (!agendaRescheduleActiveItem) return;
+        const targetDate = String(document.getElementById('agendaRescheduleDateInput')?.value || '').trim();
+        const targetTime = String(document.getElementById('agendaRescheduleTimeInput')?.value || '').trim();
+        if (!targetDate || !targetTime) return;
+        submitAgendaIsolatedReschedule(agendaRescheduleActiveItem, {
+            targetDate,
+            targetTime,
+            noCascade: true
+        }, document.getElementById('btnAgendaRescheduleApply'));
+    });
+}
+
+// =========================================================================
+// MÓDULO PRIVADO: FINANZAS E INVERSIONES (#view-finance — SOLO ADMIN)
+// =========================================================================
+const financeState = {
+    activeTab: 'overview',
+    summary: null,
+    hideAmounts: false,
+    loading: false,
+    initialized: false
+};
+
+function formatFinanceMoney(amount, { hide = financeState.hideAmounts, currency = 'MXN' } = {}) {
+    if (hide) return '$••••••';
+    const num = Number(amount) || 0;
+    try {
+        return new Intl.NumberFormat(tLocale(), {
+            style: 'currency',
+            currency: currency === 'USD' ? 'USD' : 'MXN',
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        }).format(num);
+    } catch (_) {
+        return `$${num.toFixed(2)}`;
+    }
+}
+
+function setActiveFinanceTab(tabKey) {
+    const allowed = new Set(['overview', 'gbm', 'nu', 'mercadopago']);
+    const target = allowed.has(tabKey) ? tabKey : 'overview';
+    financeState.activeTab = target;
+    document.querySelectorAll('#financeSubTabs .finance-tab-btn').forEach((btn) => {
+        const active = btn.getAttribute('data-finance-tab') === target;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    const map = {
+        overview: 'financeTabOverview',
+        gbm: 'financeTabGbm',
+        nu: 'financeTabNu',
+        mercadopago: 'financeTabMercadopago'
+    };
+    Object.entries(map).forEach(([k, id]) => {
+        const panel = document.getElementById(id);
+        if (panel) panel.hidden = k !== target;
+    });
+}
+
+function updateFinanceHideAmountsUI() {
+    const btn = document.getElementById('btnToggleFinanceHideAmounts');
+    if (!btn) return;
+    const hide = Boolean(financeState.hideAmounts);
+    btn.classList.toggle('active', hide);
+    btn.setAttribute('aria-pressed', hide ? 'true' : 'false');
+    btn.textContent = hide
+        ? tUi('🙈 Show Amounts', '🙈 Mostrar montos')
+        : tUi('👁️ Hide Amounts', '👁️ Ocultar montos');
+}
+
+function renderFinanceMovementItem(mov, { allowDelete = true } = {}) {
+    const row = document.createElement('div');
+    row.className = 'finance-mov-row';
+    const left = document.createElement('div');
+    left.className = 'finance-mov-info';
+    const titleEl = document.createElement('strong');
+    titleEl.setAttribute('data-no-i18n', 'true');
+    const typeLabels = {
+        ingreso: tUi('Income', 'Ingreso'),
+        gasto: tUi('Expense', 'Gasto'),
+        deposito: tUi('Deposit', 'Depósito'),
+        retiro: tUi('Withdrawal', 'Retiro'),
+        transferencia: tUi('Transfer', 'Transferencia'),
+        rendimiento: tUi('Yield', 'Rendimiento'),
+        ajuste: tUi('Adjustment', 'Ajuste')
+    };
+    titleEl.textContent = `${typeLabels[mov.tipo] || mov.tipo}${mov.descripcion ? ` · ${mov.descripcion}` : ''}`;
+    const metaEl = document.createElement('span');
+    metaEl.className = 'muted-text';
+    metaEl.setAttribute('data-no-i18n', 'true');
+    metaEl.textContent = `${mov.fecha} · ${mov.cuenta_nombre || ''}${mov.cuenta_destino_nombre ? ` → ${mov.cuenta_destino_nombre}` : ''}${mov.categoria ? ` · ${mov.categoria}` : ''}`;
+    left.append(titleEl, metaEl);
+
+    const right = document.createElement('div');
+    right.className = 'finance-mov-right';
+    const amtEl = document.createElement('span');
+    const isOut = mov.tipo === 'gasto' || mov.tipo === 'retiro';
+    amtEl.className = `finance-mov-amount ${isOut ? 'is-neg' : 'is-pos'}`;
+    amtEl.setAttribute('data-no-i18n', 'true');
+    amtEl.textContent = `${isOut ? '-' : '+'}${formatFinanceMoney(mov.monto)}`;
+    right.appendChild(amtEl);
+
+    if (allowDelete) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'agenda-mini-btn';
+        delBtn.title = tUi('Delete & revert movement', 'Eliminar y revertir movimiento');
+        delBtn.textContent = '🗑';
+        delBtn.addEventListener('click', async () => {
+            try {
+                const res = await fetch(`/api/finance/movements/${mov.id}`, { method: 'DELETE' });
+                if (!res.ok) throw new Error(await res.text());
+                showToast('ok', tUi('Movement deleted and balance reverted.', 'Movimiento eliminado y saldo revertido.'));
+                cargarFinanzasVista({ silent: true });
+            } catch (err) {
+                showToast('err', tServer(err.message));
+            }
+        });
+        right.appendChild(delBtn);
+    }
+    row.append(left, right);
+    return row;
+}
+
+function renderFinanceSummary(data) {
+    if (!data) return;
+    financeState.summary = data;
+    financeState.hideAmounts = Boolean(data.hideAmounts);
+    updateFinanceHideAmountsUI();
+
+    const fxInput = document.getElementById('financeUsdMxnInput');
+    if (fxInput && document.activeElement !== fxInput) {
+        fxInput.value = (Number(data.usdMxnRate) || 20).toFixed(2);
+    }
+
+    const fmt = (v, cur = 'MXN') => formatFinanceMoney(v, { hide: financeState.hideAmounts, currency: cur });
+
+    const setText = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    };
+
+    setText('finKpiNetWorth', fmt(data.totalNetWorthMxn));
+    setText('finKpiNetWorthSub', `${tUi('Liquid', 'Líquido')}: ${fmt(data.totalLiquidMxn)}`);
+    setText('finKpiCashBank', fmt(data.cashBankMxn));
+    setText('finKpiCashBankPct', `${(Number(data.distribution?.cashPct) || 0).toFixed(1)}%`);
+    setText('finKpiTotalInvested', fmt(data.totalInvestedMxn));
+    setText('finKpiEstimatedYield', `${fmt(data.yields?.estimatedDailyMxn)} / ${fmt(data.yields?.estimatedMonthlyMxn)} / ${fmt(data.yields?.estimatedAnnualMxn)}`);
+
+    const uPnl = Number(data.gbm?.unrealizedPnlMxn) || 0;
+    const uPnlPct = Number(data.gbm?.unrealizedPnlPct) || 0;
+    const pnlEl = document.getElementById('finKpiGbmPnl');
+    if (pnlEl) {
+        pnlEl.textContent = `${uPnl >= 0 ? '+' : ''}${fmt(uPnl)} (${uPnlPct >= 0 ? '+' : ''}${uPnlPct.toFixed(2)}%)`;
+        pnlEl.classList.toggle('is-pos', uPnl > 0);
+        pnlEl.classList.toggle('is-neg', uPnl < 0);
+    }
+    setText('finKpiGbmRealized', `${tUi('Realized', 'Realizado')}: ${fmt(data.gbm?.realizedPnlMxn)} · ${tUi('Div', 'Div')}: ${fmt(data.gbm?.dividendsTotalMxn)}`);
+
+    // Distribution Bar
+    const dist = data.distribution || {};
+    const setW = (id, pctVal) => {
+        const seg = document.getElementById(id);
+        if (seg) seg.style.width = `${Math.max(0, Math.min(100, Number(pctVal) || 0)).toFixed(2)}%`;
+    };
+    setW('finDistCashSeg', dist.cashPct);
+    setW('finDistGbmSeg', dist.gbmPct);
+    setW('finDistNuSeg', dist.nuPct);
+    setW('finDistMpSeg', dist.mercadoPagoPct);
+    const legend = document.getElementById('financeDistributionLegend');
+    if (legend) {
+        legend.replaceChildren();
+        [
+            ['is-cash', tUi('Cash/Bank', 'Efectivo/Banco'), dist.cashPct, dist.cashMxn],
+            ['is-gbm', 'GBM', dist.gbmPct, dist.gbmMxn],
+            ['is-nu', 'Nu', dist.nuPct, dist.nuMxn],
+            ['is-mp', 'Mercado Pago', dist.mercadoPagoPct, dist.mercadoPagoMxn]
+        ].forEach(([cls, lbl, pct, val]) => {
+            const sp = document.createElement('span');
+            const dot = document.createElement('i');
+            dot.className = `fin-dot ${cls}`;
+            sp.append(dot, document.createTextNode(` ${lbl}: ${(Number(pct) || 0).toFixed(1)}% (${fmt(val)})`));
+            legend.appendChild(sp);
+        });
+    }
+
+    // Accounts list & Movement selects
+    const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    const accList = document.getElementById('financeAccountsList');
+    const srcSel = document.getElementById('finMovSourceAcc');
+    const dstSel = document.getElementById('finMovDestAcc');
+    const prevSrc = srcSel?.value || '';
+    const prevDst = dstSel?.value || '';
+    if (srcSel) srcSel.replaceChildren();
+    if (dstSel) dstSel.replaceChildren();
+    if (accList) accList.replaceChildren();
+
+    accounts.forEach((acc) => {
+        if (srcSel) {
+            const o = document.createElement('option');
+            o.value = String(acc.id);
+            o.textContent = acc.nombre;
+            srcSel.appendChild(o);
+        }
+        if (dstSel) {
+            const o = document.createElement('option');
+            o.value = String(acc.id);
+            o.textContent = acc.nombre;
+            dstSel.appendChild(o);
+        }
+        if (accList) {
+            const card = document.createElement('div');
+            card.className = 'finance-account-card';
+            const top = document.createElement('div');
+            top.className = 'finance-account-top';
+            const nameWrap = document.createElement('div');
+            const nm = document.createElement('strong');
+            nm.setAttribute('data-no-i18n', 'true');
+            nm.textContent = acc.nombre;
+            const meta = document.createElement('span');
+            meta.className = 'muted-text';
+            meta.setAttribute('data-no-i18n', 'true');
+            meta.textContent = `${acc.plataforma.toUpperCase()} · ${acc.moneda}${acc.tasa_anual > 0 ? ` · ${acc.tasa_anual}%` : ''}`;
+            nameWrap.append(nm, meta);
+            const bal = document.createElement('strong');
+            bal.className = 'finance-account-bal';
+            bal.setAttribute('data-no-i18n', 'true');
+            bal.textContent = fmt(acc.saldo, acc.moneda);
+            top.append(nameWrap, bal);
+
+            const acts = document.createElement('div');
+            acts.className = 'finance-account-actions';
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'agenda-chip-btn';
+            editBtn.textContent = tUi('Edit', 'Editar');
+            editBtn.addEventListener('click', () => {
+                document.getElementById('financeAccountFormCard').hidden = false;
+                document.getElementById('finAccEditId').value = String(acc.id);
+                document.getElementById('finAccName').value = acc.nombre;
+                document.getElementById('finAccPlatform').value = acc.plataforma;
+                document.getElementById('finAccBalance').value = Number(acc.saldo).toFixed(2);
+                document.getElementById('finAccCurrency').value = acc.moneda;
+                document.getElementById('finAccBaseRate').value = String(acc.tasa_anual || 0);
+                document.getElementById('finAccNotes').value = acc.notas || '';
+            });
+            acts.appendChild(editBtn);
+            if (!acc.clave) {
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'agenda-mini-btn';
+                delBtn.textContent = '🗑';
+                delBtn.addEventListener('click', async () => {
+                    try {
+                        const res = await fetch(`/api/finance/accounts/${acc.id}`, { method: 'DELETE' });
+                        if (!res.ok) throw new Error(await res.text());
+                        showToast('ok', tUi('Account deleted.', 'Cuenta eliminada.'));
+                        cargarFinanzasVista({ silent: true });
+                    } catch (err) {
+                        showToast('err', tServer(err.message));
+                    }
+                });
+                acts.appendChild(delBtn);
+            }
+            card.append(top, acts);
+            accList.appendChild(card);
+        }
+    });
+    if (srcSel && prevSrc) srcSel.value = prevSrc;
+    if (dstSel && prevDst) dstSel.value = prevDst;
+
+    // Movements list
+    const movList = document.getElementById('financeMovementsList');
+    const mpMovList = document.getElementById('financeMpMovementsList');
+    const allMovs = Array.isArray(data.movements) ? data.movements : [];
+    if (movList) {
+        movList.replaceChildren();
+        if (!allMovs.length) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No movements recorded yet.', 'Aún no hay movimientos registrados.');
+            movList.appendChild(p);
+        } else {
+            allMovs.slice(0, 30).forEach(m => movList.appendChild(renderFinanceMovementItem(m)));
+        }
+    }
+
+    // GBM Tab
+    setText('financeGbmCashPill', `Smart Cash: ${fmt(data.gbm?.cashMxn || 0)}`);
+    const posList = document.getElementById('financeGbmPositionsList');
+    const positions = Array.isArray(data.gbm?.positions) ? data.gbm.positions : [];
+    if (posList) {
+        posList.replaceChildren();
+        if (!positions.length) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No GBM assets yet. Record a Buy transaction to add your first ticker.', 'Aún no hay activos GBM. Registra una compra para agregar tu primer ticker.');
+            posList.appendChild(p);
+        } else {
+            positions.forEach((pos) => {
+                const row = document.createElement('div');
+                row.className = 'finance-gbm-row';
+                const info = document.createElement('div');
+                info.className = 'finance-gbm-info';
+                const title = document.createElement('strong');
+                title.setAttribute('data-no-i18n', 'true');
+                title.textContent = `${pos.ticker} (${pos.mercado} · ${pos.moneda})`;
+                const sub = document.createElement('span');
+                sub.className = 'muted-text';
+                sub.setAttribute('data-no-i18n', 'true');
+                sub.textContent = `${tUi('Shares', 'Títulos')}: ${pos.shares} · ${tUi('Avg Cost', 'Costo Prom.')}: ${fmt(pos.avgCost, pos.moneda)} · ${tUi('Value MXN', 'Valor MXN')}: ${fmt(pos.marketValueMxn)} · P&L: ${pos.unrealizedPnlMxn >= 0 ? '+' : ''}${fmt(pos.unrealizedPnlMxn)} (${pos.unrealizedPnlPct.toFixed(2)}%)`;
+                info.append(title, sub);
+
+                const priceWrap = document.createElement('div');
+                priceWrap.className = 'finance-gbm-price-edit';
+                const pInput = document.createElement('input');
+                pInput.type = 'number';
+                pInput.min = '0';
+                pInput.step = '0.000001';
+                pInput.className = 'select-compact';
+                pInput.value = String(pos.precio_actual || 0);
+                pInput.setAttribute('aria-label', `Price for ${pos.ticker}`);
+                const pBtn = document.createElement('button');
+                pBtn.type = 'button';
+                pBtn.className = 'btn-secondary btn-small';
+                pBtn.textContent = tUi('Update Price', 'Actualizar Precio');
+                pBtn.addEventListener('click', async () => {
+                    const nextPrice = Number(pInput.value);
+                    if (!Number.isFinite(nextPrice) || nextPrice < 0) return;
+                    try {
+                        const res = await fetch(`/api/finance/gbm/assets/${pos.id}/price`, {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ precio_actual: nextPrice })
+                        });
+                        if (!res.ok) throw new Error(await res.text());
+                        showToast('ok', tUi(`${pos.ticker} price updated.`, `Precio de ${pos.ticker} actualizado.`));
+                        cargarFinanzasVista({ silent: true });
+                    } catch (err) {
+                        showToast('err', tServer(err.message));
+                    }
+                });
+                priceWrap.append(pInput, pBtn);
+                row.append(info, priceWrap);
+                posList.appendChild(row);
+            });
+        }
+    }
+    const gbmTxList = document.getElementById('financeGbmTxList');
+    if (gbmTxList) {
+        gbmTxList.replaceChildren();
+        const txs = Array.isArray(data.gbm?.movements) ? data.gbm.movements : [];
+        if (!txs.length) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No GBM transactions yet.', 'Aún no hay movimientos GBM.');
+            gbmTxList.appendChild(p);
+        } else {
+            txs.slice(0, 40).forEach((tx) => {
+                const row = document.createElement('div');
+                row.className = 'finance-mov-row';
+                const left = document.createElement('div');
+                left.className = 'finance-mov-info';
+                const tEl = document.createElement('strong');
+                tEl.setAttribute('data-no-i18n', 'true');
+                tEl.textContent = `${tx.tipo.toUpperCase()} · ${tx.ticker} (${tx.cantidad} @ ${tx.precio_unitario})`;
+                const mEl = document.createElement('span');
+                mEl.className = 'muted-text';
+                mEl.setAttribute('data-no-i18n', 'true');
+                mEl.textContent = `${tx.fecha}${tx.comision > 0 ? ` · Com: ${tx.comision}` : ''}${tx.notas ? ` · ${tx.notas}` : ''}`;
+                left.append(tEl, mEl);
+                const right = document.createElement('div');
+                right.className = 'finance-mov-right';
+                const tot = document.createElement('span');
+                tot.setAttribute('data-no-i18n', 'true');
+                tot.textContent = fmt(tx.monto_total);
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'agenda-mini-btn';
+                delBtn.textContent = '🗑';
+                delBtn.addEventListener('click', async () => {
+                    try {
+                        const res = await fetch(`/api/finance/gbm/transactions/${tx.id}`, { method: 'DELETE' });
+                        if (!res.ok) throw new Error(await res.text());
+                        showToast('ok', tUi('GBM transaction deleted.', 'Movimiento GBM eliminado.'));
+                        cargarFinanzasVista({ silent: true });
+                    } catch (err) {
+                        showToast('err', tServer(err.message));
+                    }
+                });
+                right.append(tot, delBtn);
+                row.append(left, right);
+                gbmTxList.appendChild(row);
+            });
+        }
+    }
+
+    // Nu Tab
+    const nu = data.nu || {};
+    const nuBox = document.getElementById('financeNuBreakdownBox');
+    if (nuBox) {
+        nuBox.replaceChildren();
+        const capPct = (Number(nu.prefCap) || 25000) > 0
+            ? Math.min(100, ((Number(nu.tier1Balance) || 0) / (Number(nu.prefCap) || 25000)) * 100)
+            : 0;
+        const wrap = document.createElement('div');
+        wrap.className = 'finance-nu-details';
+        wrap.setAttribute('data-no-i18n', 'true');
+
+        const mkLine = (label, val) => {
+            const p = document.createElement('div');
+            p.className = 'finance-kv-row';
+            const s1 = document.createElement('span');
+            s1.textContent = label;
+            const s2 = document.createElement('strong');
+            s2.textContent = val;
+            p.append(s1, s2);
+            return p;
+        };
+
+        wrap.append(
+            mkLine(tUi('Total Nu Balance', 'Saldo Total Nu'), fmt(nu.totalNuBalance)),
+            mkLine(`${tUi('Tier 1', 'Tramo 1')} (${nu.prefRate || 13}% ≤ ${fmt(nu.prefCap || 25000)})`, fmt(nu.tier1Balance)),
+            mkLine(`${tUi('Tier 2', 'Tramo 2')} (${nu.baseRate || 6.25}% ${tUi('excess', 'excedente')})`, fmt(nu.tier2Balance)),
+            mkLine(tUi('Active Frozen Boxes', 'Cajitas Congeladas Activas'), fmt(nu.frozenTotal)),
+            mkLine(tUi('Weighted APR', 'Tasa Anual Ponderada'), `${(Number(nu.weightedAprPct) || 0).toFixed(2)}%`),
+            mkLine(tUi('Est. Daily / Monthly / Annual', 'Est. Día / Mes / Año'), `${fmt(nu.estimatedDailyYield)} / ${fmt(nu.estimatedMonthlyYield)} / ${fmt(nu.estimatedAnnualYield)}`)
+        );
+
+        const bar = document.createElement('div');
+        bar.className = 'habit-goal-bar';
+        const fill = document.createElement('div');
+        fill.className = 'habit-goal-bar-fill';
+        fill.style.width = `${capPct.toFixed(1)}%`;
+        bar.appendChild(fill);
+        wrap.appendChild(bar);
+        nuBox.appendChild(wrap);
+    }
+
+    const boxesList = document.getElementById('financeFrozenBoxesList');
+    if (boxesList) {
+        boxesList.replaceChildren();
+        const boxes = Array.isArray(data.frozenBoxes) ? data.frozenBoxes : [];
+        if (!boxes.length) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No frozen boxes recorded yet.', 'Aún no hay cajitas congeladas registradas.');
+            boxesList.appendChild(p);
+        } else {
+            boxes.forEach((box) => {
+                const card = document.createElement('div');
+                card.className = `finance-account-card is-box-${box.estado}`;
+                const top = document.createElement('div');
+                top.className = 'finance-account-top';
+                const left = document.createElement('div');
+                const nm = document.createElement('strong');
+                nm.setAttribute('data-no-i18n', 'true');
+                nm.textContent = `${box.nombre} (${box.estado.toUpperCase()})`;
+                const meta = document.createElement('span');
+                meta.className = 'muted-text';
+                meta.setAttribute('data-no-i18n', 'true');
+                meta.textContent = `${box.tasa_anual}% · ${box.plazo_dias}d · ${box.fecha_inicio} → ${box.fecha_vencimiento} · ${tUi('Term Yield', 'Rend. Plazo')}: ${fmt(box.termYield)}`;
+                left.append(nm, meta);
+                const amt = document.createElement('strong');
+                amt.setAttribute('data-no-i18n', 'true');
+                amt.textContent = fmt(box.monto);
+                top.append(left, amt);
+
+                const acts = document.createElement('div');
+                acts.className = 'finance-account-actions';
+                if (box.estado === 'activa') {
+                    const matBtn = document.createElement('button');
+                    matBtn.type = 'button';
+                    matBtn.className = 'btn-secondary btn-small';
+                    matBtn.textContent = tUi('Mature & Credit to Liquid', 'Vencer y abonar a disponible');
+                    matBtn.addEventListener('click', async () => {
+                        try {
+                            const res = await fetch(`/api/finance/frozen-boxes/${box.id}/mature`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ creditToLiquid: true })
+                            });
+                            if (!res.ok) throw new Error(await res.text());
+                            showToast('ok', tUi('Frozen box matured and credited to Nu liquid.', 'Cajita vencida y acreditada a Nu disponible.'));
+                            cargarFinanzasVista({ silent: true });
+                        } catch (err) {
+                            showToast('err', tServer(err.message));
+                        }
+                    });
+                    acts.appendChild(matBtn);
+                }
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'agenda-mini-btn';
+                delBtn.textContent = '🗑';
+                delBtn.addEventListener('click', async () => {
+                    try {
+                        const res = await fetch(`/api/finance/frozen-boxes/${box.id}`, { method: 'DELETE' });
+                        if (!res.ok) throw new Error(await res.text());
+                        showToast('ok', tUi('Frozen box deleted.', 'Cajita congelada eliminada.'));
+                        cargarFinanzasVista({ silent: true });
+                    } catch (err) {
+                        showToast('err', tServer(err.message));
+                    }
+                });
+                acts.appendChild(delBtn);
+                card.append(top, acts);
+                boxesList.appendChild(card);
+            });
+        }
+    }
+
+    // Mercado Pago Tab
+    const mp = data.mercadoPago || {};
+    const mpBox = document.getElementById('financeMpBreakdownBox');
+    const mpRateInput = document.getElementById('finMpRateInput');
+    if (mpRateInput && document.activeElement !== mpRateInput) {
+        mpRateInput.value = (Number(mp.annualRate) || 12).toFixed(2);
+    }
+    if (mpBox) {
+        mpBox.replaceChildren();
+        const wrap = document.createElement('div');
+        wrap.className = 'finance-nu-details';
+        wrap.setAttribute('data-no-i18n', 'true');
+        const mkLine = (label, val) => {
+            const p = document.createElement('div');
+            p.className = 'finance-kv-row';
+            const s1 = document.createElement('span');
+            s1.textContent = label;
+            const s2 = document.createElement('strong');
+            s2.textContent = val;
+            p.append(s1, s2);
+            return p;
+        };
+        wrap.append(
+            mkLine(tUi('Current Balance', 'Saldo Actual'), fmt(mp.balance)),
+            mkLine(tUi('Annual Static Rate', 'Tasa Anual Estática'), `${(Number(mp.annualRate) || 12).toFixed(2)}%`),
+            mkLine(tUi('Est. Daily Yield', 'Rend. Diario Est.'), fmt(mp.estimatedDailyYield)),
+            mkLine(tUi('Est. Monthly Yield', 'Rend. Mensual Est.'), fmt(mp.estimatedMonthlyYield)),
+            mkLine(tUi('Est. Annual Yield', 'Rend. Anual Est.'), fmt(mp.estimatedAnnualYield))
+        );
+        mpBox.appendChild(wrap);
+    }
+    if (mpMovList) {
+        mpMovList.replaceChildren();
+        const mpAcc = accounts.find(a => a.plataforma === 'mercadopago');
+        const mpMovs = mpAcc
+            ? allMovs.filter(m => Number(m.cuenta_id) === Number(mpAcc.id) || Number(m.cuenta_destino_id) === Number(mpAcc.id))
+            : [];
+        if (!mpMovs.length) {
+            const p = document.createElement('p');
+            p.className = 'muted-text';
+            p.textContent = tUi('No Mercado Pago movements yet.', 'Aún no hay movimientos de Mercado Pago.');
+            mpMovList.appendChild(p);
+        } else {
+            mpMovs.slice(0, 20).forEach(m => mpMovList.appendChild(renderFinanceMovementItem(m)));
+        }
+    }
+}
+
+async function cargarFinanzasVista({ silent = false } = {}) {
+    if (!currentUser || currentUser.rol !== 'admin') return;
+    if (!silent) {
+        setInlineBanner('financeStatusBanner', 'info', tUi('Loading finance summary...', 'Cargando resumen financiero...'));
+    }
+    try {
+        const res = await fetch('/api/finance/summary', { cache: 'no-store' });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        const banner = document.getElementById('financeStatusBanner');
+        if (banner) banner.hidden = true;
+        renderFinanceSummary(data);
+    } catch (err) {
+        setInlineBanner('financeStatusBanner', 'err', tServer(err.message || 'Could not load finance summary.'));
+    }
+}
+
+function initFinanceHandlers() {
+    if (financeState.initialized) return;
+    financeState.initialized = true;
+    const viewEl = document.getElementById('view-finance');
+    if (!viewEl) return;
+
+    const todayStr = formatLocalDate(new Date());
+    ['finMovDate', 'finGbmTxDate', 'finFrozenStartDate'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && !el.value) el.value = todayStr;
+    });
+
+    document.querySelectorAll('#financeSubTabs .finance-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => setActiveFinanceTab(btn.getAttribute('data-finance-tab')));
+    });
+
+    document.getElementById('btnRefreshFinance')?.addEventListener('click', () => cargarFinanzasVista());
+
+    document.getElementById('btnToggleFinanceHideAmounts')?.addEventListener('click', async () => {
+        const nextHide = !financeState.hideAmounts;
+        financeState.hideAmounts = nextHide;
+        updateFinanceHideAmountsUI();
+        if (financeState.summary) {
+            renderFinanceSummary({ ...financeState.summary, hideAmounts: nextHide });
+        }
+        try {
+            await fetch('/api/settings', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ financeHideAmounts: nextHide })
+            });
+            if (currentSettings) currentSettings.financeHideAmounts = nextHide;
+        } catch (_) {}
+    });
+
+    document.getElementById('btnSaveFinanceUsdRate')?.addEventListener('click', async () => {
+        const rate = Number(document.getElementById('financeUsdMxnInput')?.value);
+        if (!Number.isFinite(rate) || rate < 1 || rate > 200) {
+            showToast('err', tUi('USD/MXN rate must be between 1 and 200.', 'El tipo de cambio USD/MXN debe estar entre 1 y 200.'));
+            return;
+        }
+        try {
+            const res = await fetch('/api/settings', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ financeUsdMxnRate: rate })
+            });
+            if (!res.ok) throw new Error(await res.text());
+            showToast('ok', tUi('USD/MXN exchange rate updated.', 'Tipo de cambio USD/MXN actualizado.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+
+    document.getElementById('btnToggleFinanceAccountForm')?.addEventListener('click', () => {
+        const box = document.getElementById('financeAccountFormCard');
+        if (!box) return;
+        document.getElementById('finAccEditId').value = '';
+        document.getElementById('financeAccountForm')?.reset();
+        box.hidden = !box.hidden;
+    });
+    document.getElementById('btnCancelFinanceAccount')?.addEventListener('click', () => {
+        const box = document.getElementById('financeAccountFormCard');
+        if (box) box.hidden = true;
+    });
+    document.getElementById('financeAccountForm')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const editId = document.getElementById('finAccEditId')?.value || '';
+        const payload = {
+            nombre: document.getElementById('finAccName')?.value || '',
+            plataforma: document.getElementById('finAccPlatform')?.value || 'efectivo',
+            saldo: Number(document.getElementById('finAccBalance')?.value || 0),
+            moneda: document.getElementById('finAccCurrency')?.value || 'MXN',
+            tasa_anual: Number(document.getElementById('finAccBaseRate')?.value || 0),
+            notas: document.getElementById('finAccNotes')?.value || ''
+        };
+        try {
+            const res = await fetch(editId ? `/api/finance/accounts/${editId}` : '/api/finance/accounts', {
+                method: editId ? 'PUT' : 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await res.text());
+            document.getElementById('financeAccountFormCard').hidden = true;
+            showToast('ok', tUi('Account saved.', 'Cuenta guardada.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+
+    document.getElementById('finMovType')?.addEventListener('change', (ev) => {
+        const destGroup = document.getElementById('finMovDestGroup');
+        if (destGroup) destGroup.hidden = ev.target.value !== 'transferencia';
+    });
+    document.getElementById('financeMovementForm')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const tipo = document.getElementById('finMovType')?.value || 'ingreso';
+        const payload = {
+            tipo,
+            fecha: document.getElementById('finMovDate')?.value || todayStr,
+            cuenta_id: Number(document.getElementById('finMovSourceAcc')?.value || 0),
+            cuenta_destino_id: tipo === 'transferencia' ? Number(document.getElementById('finMovDestAcc')?.value || 0) : null,
+            monto: Number(document.getElementById('finMovAmount')?.value || 0),
+            categoria: document.getElementById('finMovCategory')?.value || '',
+            descripcion: document.getElementById('finMovDesc')?.value || ''
+        };
+        try {
+            const res = await fetch('/api/finance/movements', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await res.text());
+            ev.target.reset();
+            document.getElementById('finMovDate').value = todayStr;
+            document.getElementById('finMovDestGroup').hidden = true;
+            showToast('ok', tUi('Movement recorded.', 'Movimiento registrado.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+
+    document.getElementById('financeGbmTxForm')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const payload = {
+            tipo: document.getElementById('finGbmTxType')?.value || 'compra',
+            fecha: document.getElementById('finGbmTxDate')?.value || todayStr,
+            ticker: String(document.getElementById('finGbmTicker')?.value || '').trim().toUpperCase(),
+            nombre: document.getElementById('finGbmAssetName')?.value || '',
+            mercado: document.getElementById('finGbmMarket')?.value || 'MX',
+            moneda: document.getElementById('finGbmCurrency')?.value || 'MXN',
+            cantidad: Number(document.getElementById('finGbmQty')?.value || 0),
+            precio_unitario: Number(document.getElementById('finGbmPrice')?.value || 0),
+            comision: Number(document.getElementById('finGbmFee')?.value || 0),
+            notas: document.getElementById('finGbmNotes')?.value || '',
+            updateCurrentPrice: Boolean(document.getElementById('finGbmUpdatePriceChk')?.checked)
+        };
+        try {
+            const res = await fetch('/api/finance/gbm/transactions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await res.text());
+            ev.target.reset();
+            document.getElementById('finGbmTxDate').value = todayStr;
+            document.getElementById('finGbmUpdatePriceChk').checked = true;
+            showToast('ok', tUi('GBM transaction saved.', 'Movimiento GBM guardado.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+
+    document.querySelectorAll('#financeFrozenTermChips [data-frozen-days]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+            const daysEl = document.getElementById('finFrozenDays');
+            if (daysEl) daysEl.value = chip.getAttribute('data-frozen-days');
+        });
+    });
+
+    document.getElementById('financeFrozenBoxForm')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const payload = {
+            plataforma: 'nu',
+            nombre: document.getElementById('finFrozenName')?.value || '',
+            monto: Number(document.getElementById('finFrozenAmount')?.value || 0),
+            tasa_anual: Number(document.getElementById('finFrozenRate')?.value || 0),
+            plazo_dias: Number.parseInt(document.getElementById('finFrozenDays')?.value || '90', 10),
+            fecha_inicio: document.getElementById('finFrozenStartDate')?.value || todayStr,
+            notas: document.getElementById('finFrozenNotes')?.value || '',
+            debitFromLiquid: Boolean(document.getElementById('finFrozenDebitLiquid')?.checked)
+        };
+        try {
+            const res = await fetch('/api/finance/frozen-boxes', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await res.text());
+            ev.target.reset();
+            document.getElementById('finFrozenStartDate').value = todayStr;
+            showToast('ok', tUi('Frozen box created.', 'Cajita congelada creada.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+
+    document.getElementById('financeMpRateForm')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const mpAcc = financeState.summary?.accounts?.find(a => a.plataforma === 'mercadopago');
+        if (!mpAcc) return;
+        const rate = Number(document.getElementById('finMpRateInput')?.value || 12);
+        try {
+            const res = await fetch(`/api/finance/accounts/${mpAcc.id}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tasa_anual: rate })
+            });
+            if (!res.ok) throw new Error(await res.text());
+            showToast('ok', tUi('Mercado Pago rate updated.', 'Tasa de Mercado Pago actualizada.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+
+    document.getElementById('financeMpQuickMovForm')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const mpAcc = financeState.summary?.accounts?.find(a => a.plataforma === 'mercadopago');
+        if (!mpAcc) return;
+        const payload = {
+            cuenta_id: mpAcc.id,
+            tipo: document.getElementById('finMpQuickType')?.value || 'deposito',
+            monto: Number(document.getElementById('finMpQuickAmount')?.value || 0),
+            fecha: todayStr,
+            descripcion: document.getElementById('finMpQuickDesc')?.value || ''
+        };
+        try {
+            const res = await fetch('/api/finance/movements', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error(await res.text());
+            ev.target.reset();
+            showToast('ok', tUi('Mercado Pago movement saved.', 'Movimiento de Mercado Pago guardado.'));
+            cargarFinanzasVista({ silent: true });
+        } catch (err) {
+            showToast('err', tServer(err.message));
+        }
+    });
+}
+
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
         initApp();
         initStudyNotebookViewer();
+        if (typeof initAgendaRescheduleHandlers === 'function') initAgendaRescheduleHandlers();
+        if (typeof initFinanceHandlers === 'function') initFinanceHandlers();
     });
 } else {
     initApp();
     initStudyNotebookViewer();
+    if (typeof initAgendaRescheduleHandlers === 'function') initAgendaRescheduleHandlers();
+    if (typeof initFinanceHandlers === 'function') initFinanceHandlers();
 }

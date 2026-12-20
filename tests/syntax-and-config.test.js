@@ -4074,7 +4074,7 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
 
         const allTextEn = [];
         const allTextEs = [];
-        const validViews = new Set(['inicio', 'mood', 'sueno', 'crisis', 'journal', 'english', 'agenda', 'horario', 'workout', 'meals', 'habits', 'resumen', 'medico', 'settings']);
+        const validViews = new Set(['inicio', 'mood', 'sueno', 'crisis', 'journal', 'english', 'agenda', 'horario', 'workout', 'meals', 'habits', 'finance', 'resumen', 'medico', 'settings']);
         for (const sec of guide.SECTIONS) {
             assert.ok(sec.id && sec.badgeEn && sec.badgeEs && Array.isArray(sec.cards) && sec.cards.length >= 2);
             allTextEn.push(sec.badgeEn);
@@ -4515,9 +4515,11 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.strictEqual(sb.__isAgendaDone({ completada: 1 }), true);
         assert.strictEqual(sb.__isAgendaDone({ estado: 'todo', completada: 0 }), false);
         assert.strictEqual(sb.__isAgendaDone({ estado: 'in_progress', completada: 0 }), false);
-        assert.strictEqual(sb.__isAgendaDone({ estado: 'skipped', completada: 0 }), false);
+        assert.strictEqual(sb.__isAgendaDone({ estado: 'skipped', completada: 0 }), true);
 
         assert.strictEqual(sb.__isRoutineDone({ estado: 'completado' }), true);
+        assert.strictEqual(sb.__isRoutineDone({ estado: 'omitido' }), true);
+        assert.strictEqual(sb.__isRoutineDone({ estado: 'skipped' }), true);
         assert.strictEqual(sb.__isRoutineDone({ estado: 'programado' }), false);
         assert.strictEqual(sb.__isRoutineDone({ estado: 'en_progreso' }), false);
 
@@ -4529,5 +4531,70 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         ]) {
             assert.ok(i18nJs.includes(pair), `Falta par EN/ES en public/i18n.js: ${pair}`);
         }
+    });
+
+    it('verifica módulo privado Finanzas (#view-finance, DECIMAL en init.sql, RBAC/SSE) y Agenda Overdue + #agendaRescheduleModal', () => {
+        const initSql = readText('init.sql');
+        const serverJs = readText('server.js');
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const styleCss = readText('public/style.css');
+        const i18nJs = readText('public/i18n.js');
+
+        // 1. 5 tablas Finanzas* en init.sql con DECIMAL estricto (sin FLOAT ni DOUBLE)
+        for (const tbl of [
+            'FinanzasCuentas',
+            'FinanzasCajitasCongeladas',
+            'FinanzasGbmActivos',
+            'FinanzasGbmMovimientos',
+            'FinanzasMovimientos'
+        ]) {
+            const match = initSql.match(new RegExp(`CREATE TABLE IF NOT EXISTS ${tbl}\\s*\\([\\s\\S]*?\\);`, 'i'));
+            assert.ok(match, `Falta tabla ${tbl} en init.sql`);
+            assert.doesNotMatch(match[0], /\b(FLOAT|DOUBLE)\b/i, `${tbl} nunca debe usar FLOAT ni DOUBLE`);
+            assert.match(match[0], /\bDECIMAL\(/i, `${tbl} debe usar DECIMAL`);
+        }
+
+        // 2. SYNC_SCOPES incluye 'finance' y CLINICAL_SYNC_SCOPES NO lo incluye
+        const syncMatch = serverJs.match(/const\s+SYNC_SCOPES\s*=\s*\[([^\]]+)\]/);
+        const clinMatch = serverJs.match(/const\s+CLINICAL_SYNC_SCOPES\s*=\s*\[([^\]]+)\]/);
+        assert.ok(syncMatch && syncMatch[1].includes("'finance'"), "SYNC_SCOPES debe incluir 'finance'");
+        assert.ok(clinMatch && !clinMatch[1].includes("'finance'"), "CLINICAL_SYNC_SCOPES NO debe incluir 'finance'");
+
+        // 3. HTML #view-finance, sidebar data-view="finance" admin-only sin emoji duplicado, #homeFinanceSummary, #agendaRescheduleModal
+        assert.ok(indexHtml.includes('id="view-finance"'));
+        assert.ok(indexHtml.includes('id="homeFinanceSummary"'));
+        assert.ok(indexHtml.includes('id="agendaRescheduleModal"'));
+        const finNav = indexHtml.match(/<button[^>]*data-view="finance"[^>]*>[\s\S]*?<\/button>/i);
+        assert.ok(finNav, 'Falta botón sidebar data-view="finance"');
+        assert.ok(finNav[0].includes('admin-only-nav'), 'Botón finance debe ser admin-only-nav');
+        const finLbl = finNav[0].match(/<span class="nav-label">([\s\S]*?)<\/span>/i);
+        assert.ok(finLbl, 'Botón finance debe tener .nav-label');
+        assert.doesNotMatch(finLbl[1], /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u, '.nav-label de finance no debe duplicar emoji');
+
+        // 4. CSS .is-overdue y estilos #view-finance
+        assert.ok(styleCss.includes('.agenda-item.is-overdue'));
+        assert.ok(styleCss.includes('.agenda-overdue-badge'));
+        assert.ok(styleCss.includes('.finance-kpi-grid'));
+
+        // 5. VM check de isAgendaItemOverdue en frontend.js
+        const stStart = frontendJs.indexOf('function getAgendaItemStatus(');
+        const stEnd = frontendJs.indexOf('\nfunction ', stStart + 25);
+        const ovStart = frontendJs.indexOf('function isAgendaItemOverdue(');
+        const ovEnd = frontendJs.indexOf('\nif (typeof window', ovStart);
+        assert.ok(ovStart > 0 && ovEnd > ovStart, 'Debe existir isAgendaItemOverdue en frontend.js');
+        const sb = { currentSettings: { timezone: 'America/Monterrey' } };
+        vm.runInNewContext(`${frontendJs.slice(stStart, stEnd)}\n${frontendJs.slice(ovStart, ovEnd)}\nthis.__isOverdue = isAgendaItemOverdue;`, sb);
+        const nowProbe = new Date('2026-12-20T18:00:00Z'); // 12:00 en America/Monterrey (UTC-6)
+        assert.strictEqual(sb.__isOverdue({ fecha: '2026-12-20', hora: '10:00', duracion_min: 30, estado: 'todo' }, nowProbe, 'America/Monterrey'), true);
+        assert.strictEqual(sb.__isOverdue({ fecha: '2026-12-20', hora: '11:45', duracion_min: 30, estado: 'todo' }, nowProbe, 'America/Monterrey'), false);
+        assert.strictEqual(sb.__isOverdue({ fecha: '2026-12-20', hora: '10:00', duracion_min: 30, estado: 'done' }, nowProbe, 'America/Monterrey'), false);
+        assert.strictEqual(sb.__isOverdue({ fecha: '2026-12-20', hora: '10:00', duracion_min: 30, estado: 'skipped' }, nowProbe, 'America/Monterrey'), false);
+        assert.strictEqual(sb.__isOverdue({ fecha: '2026-12-20', hora: '10:00', duracion_min: 30, estado: 'in_progress' }, nowProbe, 'America/Monterrey'), false);
+
+        // 6. Pares EN/ES clave en public/i18n.js
+        assert.ok(i18nJs.includes("['Finance & Investments', 'Finanzas e Inversiones']"));
+        assert.ok(i18nJs.includes("['⚠️ Overdue', '⚠️ Retrasada']"));
+        assert.ok(i18nJs.includes("['📅 Reschedule', '📅 Reagendar']"));
     });
 });

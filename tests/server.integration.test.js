@@ -62,6 +62,16 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
     let habitConfigIdSeq = 1;
     const habitLogInserts = [];
     let habitLogIdSeq = 1;
+    const financeAccounts = [];
+    let financeAccountIdSeq = 1;
+    const financeFrozenBoxes = [];
+    let financeFrozenBoxIdSeq = 1;
+    const financeGbmAssets = [];
+    let financeGbmAssetIdSeq = 1;
+    const financeGbmMovements = [];
+    let financeGbmMovIdSeq = 1;
+    const financeMovements = [];
+    let financeMovIdSeq = 1;
     const syncRevisions = {
         mood: 1,
         sleep: 1,
@@ -73,7 +83,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         journal: 1,
         workout: 1,
         meals: 1,
-        habits: 1
+        habits: 1,
+        finance: 1
     };
     const userSettingsMap = new Map();
     const reminderStatesMap = new Map();
@@ -1125,6 +1136,287 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     const rows = habitLogInserts
                         .filter((r) => r.usuario_id === uid)
                         .sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                // --- Finanzas e Inversiones mock handlers ---
+                if (normalized.startsWith('INSERT INTO FinanzasCuentas')) {
+                    const hasNullClave = normalized.includes('VALUES (?, NULL,');
+                    const row = hasNullClave
+                        ? {
+                            id: financeAccountIdSeq++,
+                            usuario_id: Number(params[0]) || 1,
+                            clave: null,
+                            nombre: params[1],
+                            plataforma: params[2],
+                            saldo: String(params[3]),
+                            tasa_anual: String(params[4]),
+                            tasa_preferencial: params[5] !== null && params[5] !== undefined ? String(params[5]) : null,
+                            tope_preferencial: params[6] !== null && params[6] !== undefined ? String(params[6]) : null,
+                            moneda: params[7] || 'MXN',
+                            notas: params[8] ?? null,
+                            activo: 1
+                        }
+                        : {
+                            id: financeAccountIdSeq++,
+                            usuario_id: Number(params[0]) || 1,
+                            clave: params[1] ?? null,
+                            nombre: params[2],
+                            plataforma: params[3],
+                            saldo: String(params[4]),
+                            tasa_anual: String(params[5]),
+                            tasa_preferencial: params[6] !== null && params[6] !== undefined ? String(params[6]) : null,
+                            tope_preferencial: params[7] !== null && params[7] !== undefined ? String(params[7]) : null,
+                            moneda: params[8] || 'MXN',
+                            notas: null,
+                            activo: 1
+                        };
+                    financeAccounts.push(row);
+                    return finish(null, { insertId: row.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?')) {
+                    const [saldo, id, uid] = params;
+                    const row = financeAccounts.find((a) => a.id === Number(id) && a.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.saldo = String(saldo);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasCuentas SET activo = 0 WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const row = financeAccounts.find((a) => a.id === Number(id) && a.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.activo = 0;
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasCuentas SET nombre = ?')) {
+                    const id = Number(params[8]);
+                    const uid = Number(params[9]);
+                    const row = financeAccounts.find((a) => a.id === id && a.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.nombre = params[0];
+                    row.plataforma = params[1];
+                    row.saldo = String(params[2]);
+                    row.tasa_anual = String(params[3]);
+                    row.tasa_preferencial = params[4] !== null && params[4] !== undefined ? String(params[4]) : null;
+                    row.tope_preferencial = params[5] !== null && params[5] !== undefined ? String(params[5]) : null;
+                    row.moneda = params[6] || 'MXN';
+                    row.notas = params[7] ?? null;
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM FinanzasCuentas')) {
+                    if (normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                        const [id, uid] = params;
+                        const needActive = normalized.includes('activo = 1');
+                        const row = financeAccounts.find((a) => a.id === Number(id) && a.usuario_id === Number(uid) && (!needActive || Number(a.activo) === 1));
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    const uid = Number(params[0]);
+                    const needActive = normalized.includes('activo = 1');
+                    const rows = financeAccounts
+                        .filter((a) => a.usuario_id === uid && (!needActive || Number(a.activo) === 1))
+                        .sort((a, b) => a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO FinanzasCajitasCongeladas')) {
+                    const row = {
+                        id: financeFrozenBoxIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        plataforma: params[1] || 'nu',
+                        nombre: params[2],
+                        monto: String(params[3]),
+                        tasa_anual: String(params[4]),
+                        plazo_dias: Number(params[5]),
+                        fecha_inicio: params[6],
+                        fecha_vencimiento: params[7],
+                        estado: 'activa',
+                        notas: params[8] ?? null
+                    };
+                    financeFrozenBoxes.push(row);
+                    return finish(null, { insertId: row.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith("UPDATE FinanzasCajitasCongeladas SET estado = 'vencida' WHERE id = ? AND usuario_id = ?")) {
+                    const [id, uid] = params;
+                    const row = financeFrozenBoxes.find((b) => b.id === Number(id) && b.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.estado = 'vencida';
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasCajitasCongeladas SET nombre = ?')) {
+                    const id = Number(params[8]);
+                    const uid = Number(params[9]);
+                    const row = financeFrozenBoxes.find((b) => b.id === id && b.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.nombre = params[0];
+                    row.monto = String(params[1]);
+                    row.tasa_anual = String(params[2]);
+                    row.plazo_dias = Number(params[3]);
+                    row.fecha_inicio = params[4];
+                    row.fecha_vencimiento = params[5];
+                    row.estado = params[6];
+                    row.notas = params[7] ?? null;
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM FinanzasCajitasCongeladas WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = financeFrozenBoxes.findIndex((b) => b.id === Number(id) && b.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    financeFrozenBoxes.splice(idx, 1);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM FinanzasCajitasCongeladas')) {
+                    if (normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                        const [id, uid] = params;
+                        const row = financeFrozenBoxes.find((b) => b.id === Number(id) && b.usuario_id === Number(uid));
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    const uid = Number(params[0]);
+                    const rows = financeFrozenBoxes
+                        .filter((b) => b.usuario_id === uid)
+                        .sort((a, b) => String(a.fecha_vencimiento).localeCompare(String(b.fecha_vencimiento)) || a.id - b.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO FinanzasGbmActivos')) {
+                    const row = {
+                        id: financeGbmAssetIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        ticker: String(params[1] || '').toUpperCase(),
+                        nombre: params[2] ?? null,
+                        mercado: params[3] || 'MX',
+                        moneda: params[4] || 'MXN',
+                        precio_actual: String(params[5] ?? '0'),
+                        tipo_cambio_usd: String(params[6] ?? '1')
+                    };
+                    financeGbmAssets.push(row);
+                    return finish(null, { insertId: row.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasGbmActivos SET precio_actual = ?, tipo_cambio_usd = ? WHERE id = ? AND usuario_id = ?')) {
+                    const [price, fx, id, uid] = params;
+                    const row = financeGbmAssets.find((a) => a.id === Number(id) && a.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.precio_actual = String(price);
+                    row.tipo_cambio_usd = String(fx);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasGbmActivos SET precio_actual = ? WHERE id = ? AND usuario_id = ?')) {
+                    const [price, id, uid] = params;
+                    const row = financeGbmAssets.find((a) => a.id === Number(id) && a.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.precio_actual = String(price);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM FinanzasGbmActivos')) {
+                    if (normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                        const [id, uid] = params;
+                        const row = financeGbmAssets.find((a) => a.id === Number(id) && a.usuario_id === Number(uid));
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    if (normalized.includes('WHERE usuario_id = ? AND ticker = ?')) {
+                        const [uid, ticker] = params;
+                        const row = financeGbmAssets.find((a) => a.usuario_id === Number(uid) && a.ticker === String(ticker || '').toUpperCase());
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    const uid = Number(params[0]);
+                    const rows = financeGbmAssets
+                        .filter((a) => a.usuario_id === uid)
+                        .sort((a, b) => String(a.ticker).localeCompare(String(b.ticker)));
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO FinanzasGbmMovimientos')) {
+                    const row = {
+                        id: financeGbmMovIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        activo_id: Number(params[1]),
+                        tipo: params[2],
+                        fecha: params[3],
+                        cantidad: String(params[4]),
+                        precio_unitario: String(params[5]),
+                        comision: String(params[6]),
+                        monto_total: String(params[7]),
+                        notas: params[8] ?? null
+                    };
+                    financeGbmMovements.push(row);
+                    return finish(null, { insertId: row.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM FinanzasGbmMovimientos WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = financeGbmMovements.findIndex((m) => m.id === Number(id) && m.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    financeGbmMovements.splice(idx, 1);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM FinanzasGbmMovimientos')) {
+                    if (normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                        const [id, uid] = params;
+                        const row = financeGbmMovements.find((m) => m.id === Number(id) && m.usuario_id === Number(uid));
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    if (normalized.includes('WHERE usuario_id = ? AND activo_id = ? AND id <> ?')) {
+                        const [uid, assetId, exclId] = params;
+                        const rows = financeGbmMovements.filter((m) => m.usuario_id === Number(uid) && m.activo_id === Number(assetId) && m.id !== Number(exclId));
+                        return finish(null, rows.map((r) => ({ ...r })));
+                    }
+                    if (normalized.includes('WHERE usuario_id = ? AND activo_id = ?')) {
+                        const [uid, assetId] = params;
+                        const rows = financeGbmMovements.filter((m) => m.usuario_id === Number(uid) && m.activo_id === Number(assetId));
+                        return finish(null, rows.map((r) => ({ ...r })));
+                    }
+                    const uid = Number(params[0]);
+                    const rows = financeGbmMovements
+                        .filter((m) => m.usuario_id === uid)
+                        .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || b.id - a.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO FinanzasMovimientos')) {
+                    const row = {
+                        id: financeMovIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        cuenta_id: Number(params[1]),
+                        cuenta_destino_id: params[2] ? Number(params[2]) : null,
+                        tipo: params[3],
+                        monto: String(params[4]),
+                        fecha: params[5],
+                        categoria: params[6] ?? null,
+                        descripcion: params[7] ?? null
+                    };
+                    financeMovements.push(row);
+                    return finish(null, { insertId: row.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM FinanzasMovimientos WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = financeMovements.findIndex((m) => m.id === Number(id) && m.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    financeMovements.splice(idx, 1);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM FinanzasMovimientos')) {
+                    if (normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                        const [id, uid] = params;
+                        const row = financeMovements.find((m) => m.id === Number(id) && m.usuario_id === Number(uid));
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    const uid = Number(params[0]);
+                    const rows = financeMovements
+                        .filter((m) => m.usuario_id === uid)
+                        .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || b.id - a.id);
                     return finish(null, rows.map((r) => ({ ...r })));
                 }
 
@@ -9917,6 +10209,11 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         mealBreakInserts,
         habitConfigInserts,
         habitLogInserts,
+        financeAccounts,
+        financeFrozenBoxes,
+        financeGbmAssets,
+        financeGbmMovements,
+        financeMovements,
         userSettingsMap,
         reminderStatesMap,
         ROOT,
