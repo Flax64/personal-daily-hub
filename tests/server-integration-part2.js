@@ -12,6 +12,11 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         mealBreakInserts,
         habitConfigInserts,
         habitLogInserts,
+        financeAccounts,
+        financeFrozenBoxes,
+        financeGbmAssets,
+        financeGbmMovements,
+        financeMovements,
         userSettingsMap,
         reminderStatesMap,
         ROOT,
@@ -5638,5 +5643,313 @@ module.exports = function registerServerIntegrationPart2(ctx) {
                 userSettingsMap.delete(1);
             }
         }
+    });
+
+    it('Finanzas e Inversiones (#view-finance): RBAC 403, Nu 13%/6.25%/congeladas, Mercado Pago 12%, GBM costo promedio/sobreventa y reversión atómica', async () => {
+        const srv = require(path.join(ROOT, 'server.js'));
+
+        // 1. Helpers puros Nu (20k, 40k, cajita congelada 10k @ 14.5% x 90d)
+        const nu20k = srv.computeNuYieldBreakdown({ liquidBalance: 20000, prefRate: 13, prefCap: 25000, baseRate: 6.25 });
+        assert.strictEqual(nu20k.tier1Balance, 20000);
+        assert.strictEqual(nu20k.tier2Balance, 0);
+        assert.strictEqual(nu20k.estimatedAnnualYield, 2600);
+
+        const nu40k = srv.computeNuYieldBreakdown({ liquidBalance: 40000, prefRate: 13, prefCap: 25000, baseRate: 6.25 });
+        assert.strictEqual(nu40k.tier1Balance, 25000);
+        assert.strictEqual(nu40k.tier2Balance, 15000);
+        assert.strictEqual(nu40k.estimatedAnnualYield, 4187.5);
+
+        const nuWithBox = srv.computeNuYieldBreakdown({
+            liquidBalance: 25000,
+            prefRate: 13,
+            prefCap: 25000,
+            baseRate: 6.25,
+            frozenBoxes: [{
+                id: 1,
+                nombre: 'Cajita 90d',
+                monto: 10000,
+                tasa_anual: 14.5,
+                plazo_dias: 90,
+                fecha_inicio: '2026-12-01',
+                fecha_vencimiento: '2027-03-01',
+                estado: 'activa'
+            }],
+            referenceDate: '2026-12-01'
+        });
+        assert.strictEqual(nuWithBox.frozenTotal, 10000);
+        assert.strictEqual(nuWithBox.totalNuBalance, 35000);
+        assert.strictEqual(nuWithBox.frozenBoxes[0].termYield, 357.53);
+
+        // 2. RBAC estricto: psiquiatra recibe 403 en todos los endpoints /api/finance/* y no ve finance en sync/revisions
+        const psychEndpoints = [
+            { method: 'GET', reqPath: '/api/finance/summary' },
+            { method: 'POST', reqPath: '/api/finance/accounts', body: { nombre: 'Test', plataforma: 'efectivo', saldo: 100 } },
+            { method: 'PUT', reqPath: '/api/finance/accounts/1', body: { saldo: 500 } },
+            { method: 'DELETE', reqPath: '/api/finance/accounts/1' },
+            { method: 'POST', reqPath: '/api/finance/movements', body: { cuenta_id: 1, tipo: 'ingreso', monto: 100 } },
+            { method: 'DELETE', reqPath: '/api/finance/movements/1' },
+            { method: 'POST', reqPath: '/api/finance/frozen-boxes', body: { nombre: 'X', monto: 1000, tasa_anual: 14, plazo_dias: 30 } },
+            { method: 'PUT', reqPath: '/api/finance/frozen-boxes/1', body: { nombre: 'Y' } },
+            { method: 'POST', reqPath: '/api/finance/frozen-boxes/1/mature', body: {} },
+            { method: 'DELETE', reqPath: '/api/finance/frozen-boxes/1' },
+            { method: 'POST', reqPath: '/api/finance/gbm/transactions', body: { ticker: 'VOO', tipo: 'compra', cantidad: 1, precio_unitario: 100 } },
+            { method: 'PATCH', reqPath: '/api/finance/gbm/assets/1/price', body: { precio_actual: 120 } },
+            { method: 'DELETE', reqPath: '/api/finance/gbm/transactions/1' }
+        ];
+        for (const ep of psychEndpoints) {
+            const r = await request({ port, method: ep.method, reqPath: ep.reqPath, headers: { Cookie: medicoCookie }, body: ep.body || null });
+            assert.strictEqual(r.status, 403, `Psiquiatra debe recibir 403 en ${ep.method} ${ep.reqPath}`);
+        }
+        const psychRevs = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: medicoCookie } })).body).revisions;
+        assert.strictEqual(psychRevs.finance, undefined, 'Psiquiatra no debe ver scope finance en /api/sync/revisions');
+
+        const revBefore = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+        assert.strictEqual(typeof revBefore.finance, 'number');
+
+        // Limpiar estado de prueba previo
+        financeAccounts.length = 0;
+        financeFrozenBoxes.length = 0;
+        financeGbmAssets.length = 0;
+        financeGbmMovements.length = 0;
+        financeMovements.length = 0;
+
+        // 3. Auto-siembra de cuentas base en GET /api/finance/summary
+        const initRes = await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } });
+        assert.strictEqual(initRes.status, 200);
+        const initSum = JSON.parse(initRes.body);
+        assert.strictEqual(initSum.accounts.length, 4);
+        const cashAcc = initSum.accounts.find((a) => a.clave === 'cash');
+        const nuAcc = initSum.accounts.find((a) => a.clave === 'nu_liquido');
+        const mpAcc = initSum.accounts.find((a) => a.clave === 'mercadopago');
+        assert.ok(cashAcc && nuAcc && mpAcc);
+
+        // 4. Nu cajita congelada 10,000 @ 14.5% x 90d + vencimiento atómico hacia Nu líquido
+        const boxRes = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/frozen-boxes',
+            headers: { Cookie: adminCookie },
+            body: { plataforma: 'nu', nombre: 'Cajita 90d Test', monto: 10000, tasa_anual: 14.5, plazo_dias: 90, fecha_inicio: '2026-12-01' }
+        });
+        assert.strictEqual(boxRes.status, 201);
+        const boxId = JSON.parse(boxRes.body).box.id;
+        const matureRes = await request({
+            port,
+            method: 'POST',
+            reqPath: `/api/finance/frozen-boxes/${boxId}/mature`,
+            headers: { Cookie: adminCookie },
+            body: { creditToLiquid: true }
+        });
+        assert.strictEqual(matureRes.status, 200);
+        const matureJson = JSON.parse(matureRes.body);
+        assert.strictEqual(matureJson.termYield, 357.53);
+        assert.strictEqual(matureJson.totalCredited, 10357.53);
+
+        // 5. Mercado Pago 12%: depósito 5000, retiro 1000 -> saldo 4000 y rendimientos exactos
+        const mpDep = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/movements',
+            headers: { Cookie: adminCookie },
+            body: { cuenta_id: mpAcc.id, tipo: 'deposito', monto: 5000, fecha: '2026-12-10', descripcion: 'Dep MP' }
+        });
+        assert.strictEqual(mpDep.status, 201);
+        const mpWit = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/movements',
+            headers: { Cookie: adminCookie },
+            body: { cuenta_id: mpAcc.id, tipo: 'retiro', monto: 1000, fecha: '2026-12-11', descripcion: 'Ret MP' }
+        });
+        assert.strictEqual(mpWit.status, 201);
+
+        // 6. GBM variable: compras múltiples (costo promedio), venta parcial (P&L realizado), dividendo, actualización precio y rechazo 400 en sobreventa
+        const buy1 = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/gbm/transactions',
+            headers: { Cookie: adminCookie },
+            body: { ticker: 'VOO', tipo: 'compra', mercado: 'ETF', moneda: 'MXN', cantidad: 2, precio_unitario: 100, fecha: '2026-12-01' }
+        });
+        assert.strictEqual(buy1.status, 201);
+        const vooId = JSON.parse(buy1.body).asset.id;
+
+        const buy2 = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/gbm/transactions',
+            headers: { Cookie: adminCookie },
+            body: { ticker: 'VOO', tipo: 'compra', cantidad: 2, precio_unitario: 140, fecha: '2026-12-05' }
+        });
+        assert.strictEqual(buy2.status, 201); // 4 títulos @ 120 avg cost
+
+        const sell1 = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/gbm/transactions',
+            headers: { Cookie: adminCookie },
+            body: { ticker: 'VOO', tipo: 'venta', cantidad: 1, precio_unitario: 150, fecha: '2026-12-08' }
+        });
+        assert.strictEqual(sell1.status, 201); // 3 títulos @ 120 avg, realized P&L = +30
+
+        const overSell = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/gbm/transactions',
+            headers: { Cookie: adminCookie },
+            body: { ticker: 'VOO', tipo: 'venta', cantidad: 10, precio_unitario: 150, fecha: '2026-12-09' }
+        });
+        assert.strictEqual(overSell.status, 400, 'Sobreventa GBM debe rechazarse con HTTP 400');
+
+        const divRes = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/gbm/transactions',
+            headers: { Cookie: adminCookie },
+            body: { ticker: 'VOO', tipo: 'dividendo', cantidad: 3, precio_unitario: 5, monto_total: 15, fecha: '2026-12-10' }
+        });
+        assert.strictEqual(divRes.status, 201);
+
+        const priceRes = await request({
+            port,
+            method: 'PATCH',
+            reqPath: `/api/finance/gbm/assets/${vooId}/price`,
+            headers: { Cookie: adminCookie },
+            body: { precio_actual: 160 }
+        });
+        assert.strictEqual(priceRes.status, 200);
+
+        // 7. Transferencia + reversión atómica al eliminar movimiento
+        const incCash = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/movements',
+            headers: { Cookie: adminCookie },
+            body: { cuenta_id: cashAcc.id, tipo: 'ingreso', monto: 2000, fecha: '2026-12-12' }
+        });
+        assert.strictEqual(incCash.status, 201);
+        const trRes = await request({
+            port,
+            method: 'POST',
+            reqPath: '/api/finance/movements',
+            headers: { Cookie: adminCookie },
+            body: { cuenta_id: cashAcc.id, cuenta_destino_id: mpAcc.id, tipo: 'transferencia', monto: 500, fecha: '2026-12-13' }
+        });
+        assert.strictEqual(trRes.status, 201);
+        const trId = JSON.parse(trRes.body).movement.id;
+
+        const sumMid = JSON.parse((await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } })).body);
+        assert.strictEqual(sumMid.cashBankMxn, 1500);
+        assert.strictEqual(sumMid.mercadoPago.balance, 4500);
+        assert.strictEqual(sumMid.mercadoPago.estimatedAnnualYield, 540);
+        assert.strictEqual(sumMid.mercadoPago.estimatedMonthlyYield, 45);
+        assert.strictEqual(sumMid.mercadoPago.estimatedDailyYield, 1.48);
+        assert.strictEqual(sumMid.gbm.marketValueMxn, 480);
+        assert.strictEqual(sumMid.gbm.costBasisMxn, 360);
+        assert.strictEqual(sumMid.gbm.unrealizedPnlMxn, 120);
+        assert.strictEqual(sumMid.gbm.realizedPnlMxn, 30);
+        assert.strictEqual(sumMid.gbm.dividendsTotalMxn, 15);
+        assert.strictEqual(sumMid.totalNetWorthMxn, 16837.53); // 1500 + 10357.53 + 4500 + 480
+
+        const delTr = await request({
+            port,
+            method: 'DELETE',
+            reqPath: `/api/finance/movements/${trId}`,
+            headers: { Cookie: adminCookie }
+        });
+        assert.strictEqual(delTr.status, 200);
+        const sumAfterRev = JSON.parse((await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } })).body);
+        assert.strictEqual(sumAfterRev.cashBankMxn, 2000);
+        assert.strictEqual(sumAfterRev.mercadoPago.balance, 4000);
+
+        const revAfter = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
+        assert.ok(revAfter.finance > revBefore.finance, 'La revisión SSE finance debe incrementarse tras escrituras');
+    });
+
+    it('Agenda Overdue / Retrasada y reagendamiento aislado sin afectar ni mover otras actividades', async () => {
+        const tz = 'America/Monterrey';
+        const dTest = '2028-03-15';
+        const mkAg = async (key, payload) => {
+            const r = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': key },
+                body: { fecha: dTest, bloque: 'tarde', categoria: 'personal', tipo: 'tarea', ...payload }
+            });
+            assert.strictEqual(r.status, 201);
+            return JSON.parse(r.body).item.id;
+        };
+
+        const idA = await mkAg('overdue-A', { hora: '10:00', bloque: 'manana', duracion_min: 30, titulo: 'Overdue Task A', estado: 'todo' });
+        const idFuture = await mkAg('overdue-Fut', { hora: '21:00', bloque: 'noche', duracion_min: 30, titulo: 'Future Task', estado: 'todo' });
+        const idDone = await mkAg('overdue-Done', { hora: '09:00', bloque: 'manana', duracion_min: 30, titulo: 'Done Task', estado: 'done' });
+        const idSkip = await mkAg('overdue-Skip', { hora: '09:30', bloque: 'manana', duracion_min: 30, titulo: 'Skipped Task', estado: 'skipped' });
+        const idInProg = await mkAg('overdue-InProg', { hora: '11:00', bloque: 'manana', duracion_min: 30, titulo: 'InProg Task', estado: 'in_progress' });
+        const idB = await mkAg('overdue-B', { hora: '16:00', duracion_min: 30, titulo: 'Block B', estado: 'todo' });
+        const idC = await mkAg('overdue-C', { hora: '17:00', duracion_min: 30, titulo: 'Block C', estado: 'todo' });
+
+        // 1. Verificar isOverdue en GET /api/get-agenda usando simulatedNow=12:00
+        const listRes = await request({
+            port,
+            reqPath: `/api/get-agenda?begin=${dTest}&end=${dTest}&simulatedNow=${encodeURIComponent(`${dTest}T12:00:00`)}`,
+            headers: { Cookie: adminCookie }
+        });
+        assert.strictEqual(listRes.status, 200);
+        const list = JSON.parse(listRes.body);
+        const byId = new Map(list.map((i) => [Number(i.id), i]));
+        assert.strictEqual(byId.get(idA).isOverdue, true, 'Actividad todo vencida debe tener isOverdue: true');
+        assert.strictEqual(byId.get(idFuture).isOverdue, false);
+        assert.strictEqual(byId.get(idDone).isOverdue, false);
+        assert.strictEqual(byId.get(idSkip).isOverdue, false);
+        assert.strictEqual(byId.get(idInProg).isOverdue, false);
+
+        // 2. Reagendar A a 16:15 (choca con B 16:00-16:30) con noCascade: true -> 409 AGENDA_TIME_CONFLICT con suggestedSlots y B/C intactas
+        const conflictRes = await request({
+            port,
+            method: 'PATCH',
+            reqPath: `/api/postpone-agenda/${idA}`,
+            headers: { Cookie: adminCookie },
+            body: { targetDate: dTest, targetTime: '16:15', noCascade: true, simulatedNow: `${dTest}T12:00:00` }
+        });
+        assert.strictEqual(conflictRes.status, 409);
+        const conflictJson = JSON.parse(conflictRes.body);
+        assert.strictEqual(conflictJson.code, 'AGENDA_TIME_CONFLICT');
+        assert.ok(Array.isArray(conflictJson.suggestedSlots) && conflictJson.suggestedSlots.length >= 1);
+        assert.strictEqual(agendaInserts.find((x) => x.id === idB).hora, '16:00');
+        assert.strictEqual(agendaInserts.find((x) => x.id === idC).hora, '17:00');
+
+        // 3. Reagendar A con noCascade: true + findNextFreeSlot: true -> hueco libre tras B (16:30), cascadedCount === 0, B y C intactas
+        const autoRes = await request({
+            port,
+            method: 'PATCH',
+            reqPath: `/api/postpone-agenda/${idA}`,
+            headers: { Cookie: adminCookie },
+            body: { targetDate: dTest, targetTime: '16:15', noCascade: true, findNextFreeSlot: true, simulatedNow: `${dTest}T12:00:00` }
+        });
+        assert.strictEqual(autoRes.status, 200);
+        const autoJson = JSON.parse(autoRes.body);
+        assert.strictEqual(autoJson.autoFoundFreeSlot, true);
+        assert.strictEqual(autoJson.cascadedCount, 0);
+        assert.ok(autoJson.hora === '16:30' || autoJson.hora === '16:35', `Se esperaba hueco libre 16:30/16:35, recibido ${autoJson.hora}`);
+        assert.strictEqual(agendaInserts.find((x) => x.id === idB).hora, '16:00');
+        assert.strictEqual(agendaInserts.find((x) => x.id === idC).hora, '17:00');
+
+        // 4. Reagendar A a 18:00 libre -> 200, isOverdue: false, B y C intactas
+        const freeRes = await request({
+            port,
+            method: 'PATCH',
+            reqPath: `/api/postpone-agenda/${idA}`,
+            headers: { Cookie: adminCookie },
+            body: { targetDate: dTest, targetTime: '18:00', noCascade: true, simulatedNow: `${dTest}T12:00:00` }
+        });
+        assert.strictEqual(freeRes.status, 200);
+        const freeJson = JSON.parse(freeRes.body);
+        assert.strictEqual(freeJson.hora, '18:00');
+        assert.strictEqual(freeJson.cascadedCount, 0);
+        assert.strictEqual(freeJson.item.isOverdue, false);
+        assert.strictEqual(agendaInserts.find((x) => x.id === idB).hora, '16:00');
+        assert.strictEqual(agendaInserts.find((x) => x.id === idC).hora, '17:00');
+        assert.strictEqual(tz, 'America/Monterrey');
     });
 };

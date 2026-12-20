@@ -295,6 +295,87 @@ CREATE TABLE IF NOT EXISTS RegistrosHabitos (
 );
 
 -- =========================================================================
+-- MÓDULO PRIVADO DE FINANZAS E INVERSIONES (FINANCE) — SOLO ADMIN
+-- Precisión estricta DECIMAL (nunca FLOAT/DOUBLE).
+-- =========================================================================
+CREATE TABLE IF NOT EXISTS FinanzasCuentas (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    clave VARCHAR(40) NULL,
+    nombre VARCHAR(100) NOT NULL,
+    plataforma ENUM('efectivo','banco','nu','mercadopago','gbm','otra') NOT NULL DEFAULT 'efectivo',
+    saldo DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+    tasa_anual DECIMAL(6, 3) NOT NULL DEFAULT 0.000,
+    tasa_preferencial DECIMAL(6, 3) NULL DEFAULT NULL,
+    tope_preferencial DECIMAL(14, 2) NULL DEFAULT NULL,
+    moneda VARCHAR(10) NOT NULL DEFAULT 'MXN',
+    notas VARCHAR(250) NULL,
+    activo TINYINT(1) NOT NULL DEFAULT 1,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_fin_cuentas_user (usuario_id, plataforma, activo)
+);
+
+CREATE TABLE IF NOT EXISTS FinanzasCajitasCongeladas (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    plataforma ENUM('nu','mercadopago','gbm','otra') NOT NULL DEFAULT 'nu',
+    nombre VARCHAR(120) NOT NULL,
+    monto DECIMAL(14, 2) NOT NULL,
+    tasa_anual DECIMAL(6, 3) NOT NULL,
+    plazo_dias INT NOT NULL,
+    fecha_inicio DATE NOT NULL,
+    fecha_vencimiento DATE NOT NULL,
+    estado ENUM('activa','vencida','retirada') NOT NULL DEFAULT 'activa',
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_fin_congeladas_user (usuario_id, plataforma, estado)
+);
+
+CREATE TABLE IF NOT EXISTS FinanzasGbmActivos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    ticker VARCHAR(24) NOT NULL,
+    nombre VARCHAR(120) NULL,
+    mercado ENUM('MX','USA','ETF','FIBRA','OTRO') NOT NULL DEFAULT 'MX',
+    moneda ENUM('MXN','USD') NOT NULL DEFAULT 'MXN',
+    precio_actual DECIMAL(16, 6) NOT NULL DEFAULT 0.000000,
+    tipo_cambio_usd DECIMAL(12, 4) NOT NULL DEFAULT 1.0000,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_fin_gbm_user_ticker (usuario_id, ticker)
+);
+
+CREATE TABLE IF NOT EXISTS FinanzasGbmMovimientos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    activo_id INT NOT NULL,
+    tipo ENUM('compra','venta','dividendo') NOT NULL,
+    fecha DATE NOT NULL,
+    cantidad DECIMAL(16, 6) NOT NULL DEFAULT 0.000000,
+    precio_unitario DECIMAL(16, 6) NOT NULL DEFAULT 0.000000,
+    comision DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+    monto_total DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_fin_gbm_mov_user (usuario_id, activo_id, fecha)
+);
+
+CREATE TABLE IF NOT EXISTS FinanzasMovimientos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    cuenta_id INT NOT NULL,
+    cuenta_destino_id INT NULL DEFAULT NULL,
+    tipo ENUM('ingreso','gasto','deposito','retiro','transferencia','rendimiento','ajuste') NOT NULL,
+    monto DECIMAL(14, 2) NOT NULL,
+    fecha DATE NOT NULL,
+    categoria VARCHAR(60) NULL,
+    descripcion VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_fin_mov_user_fecha (usuario_id, fecha)
+);
+
+-- =========================================================================
 -- CONTROL DE REVISIONES EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE)
 -- =========================================================================
 CREATE TABLE IF NOT EXISTS SyncRevisions (

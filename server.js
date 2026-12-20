@@ -614,6 +614,78 @@ function inicializarTablasSeguridad() {
             UNIQUE KEY uq_habito_fecha (usuario_id, habito_id, fecha),
             INDEX idx_habito_user_fecha (usuario_id, fecha)
         )`,
+        `CREATE TABLE IF NOT EXISTS FinanzasCuentas (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            clave VARCHAR(40) NULL,
+            nombre VARCHAR(100) NOT NULL,
+            plataforma ENUM('efectivo','banco','nu','mercadopago','gbm','otra') NOT NULL DEFAULT 'efectivo',
+            saldo DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+            tasa_anual DECIMAL(6, 3) NOT NULL DEFAULT 0.000,
+            tasa_preferencial DECIMAL(6, 3) NULL DEFAULT NULL,
+            tope_preferencial DECIMAL(14, 2) NULL DEFAULT NULL,
+            moneda VARCHAR(10) NOT NULL DEFAULT 'MXN',
+            notas VARCHAR(250) NULL,
+            activo TINYINT(1) NOT NULL DEFAULT 1,
+            creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_fin_cuentas_user (usuario_id, plataforma, activo)
+        )`,
+        `CREATE TABLE IF NOT EXISTS FinanzasCajitasCongeladas (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            plataforma ENUM('nu','mercadopago','gbm','otra') NOT NULL DEFAULT 'nu',
+            nombre VARCHAR(120) NOT NULL,
+            monto DECIMAL(14, 2) NOT NULL,
+            tasa_anual DECIMAL(6, 3) NOT NULL,
+            plazo_dias INT NOT NULL,
+            fecha_inicio DATE NOT NULL,
+            fecha_vencimiento DATE NOT NULL,
+            estado ENUM('activa','vencida','retirada') NOT NULL DEFAULT 'activa',
+            notas VARCHAR(250) NULL,
+            creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX idx_fin_congeladas_user (usuario_id, plataforma, estado)
+        )`,
+        `CREATE TABLE IF NOT EXISTS FinanzasGbmActivos (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            ticker VARCHAR(24) NOT NULL,
+            nombre VARCHAR(120) NULL,
+            mercado ENUM('MX','USA','ETF','FIBRA','OTRO') NOT NULL DEFAULT 'MX',
+            moneda ENUM('MXN','USD') NOT NULL DEFAULT 'MXN',
+            precio_actual DECIMAL(16, 6) NOT NULL DEFAULT 0.000000,
+            tipo_cambio_usd DECIMAL(12, 4) NOT NULL DEFAULT 1.0000,
+            actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_fin_gbm_user_ticker (usuario_id, ticker)
+        )`,
+        `CREATE TABLE IF NOT EXISTS FinanzasGbmMovimientos (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            activo_id INT NOT NULL,
+            tipo ENUM('compra','venta','dividendo') NOT NULL,
+            fecha DATE NOT NULL,
+            cantidad DECIMAL(16, 6) NOT NULL DEFAULT 0.000000,
+            precio_unitario DECIMAL(16, 6) NOT NULL DEFAULT 0.000000,
+            comision DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+            monto_total DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+            notas VARCHAR(250) NULL,
+            creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_fin_gbm_mov_user (usuario_id, activo_id, fecha)
+        )`,
+        `CREATE TABLE IF NOT EXISTS FinanzasMovimientos (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            usuario_id INT NOT NULL DEFAULT 1,
+            cuenta_id INT NOT NULL,
+            cuenta_destino_id INT NULL DEFAULT NULL,
+            tipo ENUM('ingreso','gasto','deposito','retiro','transferencia','rendimiento','ajuste') NOT NULL,
+            monto DECIMAL(14, 2) NOT NULL,
+            fecha DATE NOT NULL,
+            categoria VARCHAR(60) NULL,
+            descripcion VARCHAR(250) NULL,
+            creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_fin_mov_user_fecha (usuario_id, fecha)
+        )`,
         `CREATE TABLE IF NOT EXISTS SyncRevisions (
             scope VARCHAR(40) PRIMARY KEY,
             revision BIGINT NOT NULL DEFAULT 1,
@@ -5103,7 +5175,7 @@ function findAgendaTimeConflict(candidate, existingItems = []) {
     return { conflict: false, conflictingItem: null };
 }
 
-function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
+function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en', extra = {}) {
     const src = String(conflictingItem?.conflictSource || '').trim().toLowerCase();
     const catKey = src === 'meal'
         ? 'agenda.cat.meal'
@@ -5113,7 +5185,9 @@ function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
                 ? 'agenda.cat.nap'
                 : (src === 'workout'
                     ? 'agenda.cat.workout'
-                    : (conflictingItem?.categoria === 'universidad' ? 'agenda.cat.universidad' : 'agenda.cat.personal'))));
+                    : (src === 'habit'
+                        ? 'agenda.cat.habit'
+                        : (conflictingItem?.categoria === 'universidad' ? 'agenda.cat.universidad' : 'agenda.cat.personal')))));
     const catLabel = tServer(uiLang, catKey);
     const splitTitle = splitAgendaTitleAndDescription(conflictingItem?.actividad || '');
     const cleanAct = splitTitle.titulo || conflictingItem?.actividad || tServer(uiLang, 'agenda.default_task_name');
@@ -5142,7 +5216,8 @@ function buildAgendaConflictResponsePayload(conflictingItem, uiLang = 'en') {
             endHora: conflictingItem?.endHora ?? null,
             categoria: conflictingItem?.categoria || 'personal',
             ...(src ? { conflictSource: src } : {})
-        }
+        },
+        ...(extra && typeof extra === 'object' ? extra : {})
     };
 }
 
@@ -6629,7 +6704,148 @@ async function queryAgendaWindowRows(queryFn, minDateIso, maxDateIso) {
     return Array.isArray(rows) ? rows : [];
 }
 
-function enrichAgendaRow(row) {
+function isAgendaItemOverdue(item, nowDate = new Date(), timeZone = 'America/Monterrey') {
+    if (!item || typeof item !== 'object') return false;
+    const rawEst = normalizeAgendaStatusInput(item.estado);
+    const st = rawEst || (Number(item.completada) === 1 ? 'done' : 'todo');
+    if (st !== 'todo' || Number(item.completada) === 1) return false;
+
+    const fecha = item.fecha instanceof Date
+        ? item.fecha.toISOString().slice(0, 10)
+        : String(item.fecha || '').trim().slice(0, 10);
+    const hora = String(item.hora || '').trim().slice(0, 5);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(hora)) {
+        return false;
+    }
+    const tz = validateTimeZoneName(timeZone, 'America/Monterrey') || 'America/Monterrey';
+    const startMs = zonedDateTimeToUtcMs(fecha, hora, tz, 0);
+    if (!Number.isFinite(startMs)) return false;
+    const durMin = Number(item.duracion_min) > 0 ? Number(item.duracion_min) : 0;
+    const endMs = startMs + durMin * 60000;
+    const nowMs = (nowDate instanceof Date ? nowDate : new Date(nowDate ?? Date.now())).getTime();
+    if (!Number.isFinite(nowMs)) return false;
+    return nowMs > endMs;
+}
+
+function computeNextFreeAgendaSlots({
+    startFecha,
+    startMin,
+    durationMin = null,
+    count = 3,
+    agendaItems = [],
+    workoutItems = [],
+    mealBreakItems = [],
+    habitItems = [],
+    excludeAgendaId = null
+} = {}) {
+    const cleanStartFecha = String(startFecha || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanStartFecha)) return [];
+    const baseDayMs = parseAgendaYmdUtcMs(cleanStartFecha);
+    if (!Number.isFinite(baseDayMs)) return [];
+
+    const hasExplicitDur = Number.isInteger(Number(durationMin)) && Number(durationMin) > 0;
+    const slotLen = hasExplicitDur ? Number(durationMin) : 1;
+    const maxCount = Math.max(1, Math.min(10, Number(count) || 3));
+    const stepBetweenSuggestions = Math.max(30, slotLen);
+
+    const resolveEndAbs = (conflictItem, fallbackFecha) => {
+        const cFecha = String(conflictItem?.fecha || fallbackFecha || cleanStartFecha).trim().slice(0, 10);
+        const cDayMs = parseAgendaYmdUtcMs(cFecha);
+        const dayDiff = Number.isFinite(cDayMs) ? Math.round((cDayMs - baseDayMs) / 86400000) : 0;
+        const cHora = String(conflictItem?.hora || '').trim().slice(0, 5);
+        const cStart = hhmmToMinutes(cHora);
+        const cDur = Number.isInteger(Number(conflictItem?.duracion_min)) && Number(conflictItem.duracion_min) > 0
+            ? Number(conflictItem.duracion_min)
+            : 1;
+        return (dayDiff * 1440) + cStart + cDur;
+    };
+
+    const probeAbs = (absMin) => {
+        const safeAbs = Math.max(0, Math.round(absMin));
+        const dayCarry = Math.floor(safeAbs / 1440);
+        const candFecha = dayCarry === 0 ? cleanStartFecha : shiftAgendaYmdDaysServer(cleanStartFecha, dayCarry);
+        const candMin = ((safeAbs % 1440) + 1440) % 1440;
+        const check = findWorkoutAndAgendaConflicts({
+            fecha: candFecha,
+            startMin: candMin,
+            durationMin: slotLen,
+            agendaItems,
+            workoutItems,
+            mealBreakItems,
+            habitItems,
+            excludeAgendaId
+        });
+        if (!check.conflict) {
+            return {
+                free: true,
+                absMin: safeAbs,
+                slot: {
+                    fecha: candFecha,
+                    hora: formatClockMinutesModServer(candMin),
+                    endHora: hasExplicitDur ? formatClockMinutesModServer(candMin + slotLen) : null,
+                    duracionMin: hasExplicitDur ? slotLen : null
+                }
+            };
+        }
+        const allConflicts = [
+            ...check.agendaConflicts,
+            ...check.workoutConflicts,
+            ...check.mealBreakConflicts,
+            ...check.habitConflicts
+        ];
+        const maxConflictEndAbs = allConflicts.reduce(
+            (mx, ci) => Math.max(mx, resolveEndAbs(ci, candFecha)),
+            safeAbs + 1
+        );
+        return { free: false, absMin: safeAbs, maxConflictEndAbs };
+    };
+
+    const suggestions = [];
+    const seenKeys = new Set();
+    let cursorAbs = Math.max(0, Math.round(Number(startMin) || 0));
+    const maxAbs = 2880;
+    let guard = 0;
+
+    while (suggestions.length < maxCount && cursorAbs < maxAbs && guard < 200) {
+        guard += 1;
+        const direct = probeAbs(cursorAbs);
+        if (direct.free) {
+            const key = `${direct.slot.fecha}T${direct.slot.hora}`;
+            if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                suggestions.push(direct.slot);
+            }
+            cursorAbs += stepBetweenSuggestions;
+            continue;
+        }
+        const endAbs = direct.maxConflictEndAbs;
+        const buffered = probeAbs(endAbs + 5);
+        if (buffered.free && (endAbs + 5) < maxAbs) {
+            const key = `${buffered.slot.fecha}T${buffered.slot.hora}`;
+            if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                suggestions.push(buffered.slot);
+            }
+            cursorAbs = endAbs + 5 + stepBetweenSuggestions;
+            continue;
+        }
+        const tight = probeAbs(endAbs);
+        if (tight.free && endAbs < maxAbs) {
+            const key = `${tight.slot.fecha}T${tight.slot.hora}`;
+            if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                suggestions.push(tight.slot);
+            }
+            cursorAbs = endAbs + stepBetweenSuggestions;
+            continue;
+        }
+        cursorAbs = Math.max(cursorAbs + 5, buffered.maxConflictEndAbs || (endAbs + 5));
+    }
+
+    return suggestions;
+}
+
+function enrichAgendaRow(row, opts = null) {
     if (!row || typeof row !== 'object') return row;
     const { titulo, descripcion } = splitAgendaTitleAndDescription(row.actividad, row.titulo, row.descripcion);
     const isUni = (row.categoria || 'personal') === 'universidad';
@@ -6643,7 +6859,9 @@ function enrichAgendaRow(row) {
     const endHora = durMin && mHora
         ? formatClockMinutesModServer(Number(mHora[1]) * 60 + Number(mHora[2]) + durMin)
         : null;
-    return {
+    const evalNow = opts && opts.nowDate ? opts.nowDate : new Date();
+    const evalTz = (opts && opts.timeZone) ? opts.timeZone : (process.env.TZ || 'America/Monterrey');
+    const enrichedObj = {
         ...row,
         duracion_min: durMin,
         duracion_original_min: durOriginalMin,
@@ -6659,6 +6877,8 @@ function enrichAgendaRow(row) {
         titulo,
         descripcion
     };
+    enrichedObj.isOverdue = isAgendaItemOverdue(enrichedObj, evalNow, evalTz);
+    return enrichedObj;
 }
 
 function parseActionTimestampInTz(raw, timeZone = 'America/Monterrey') {
@@ -8234,7 +8454,11 @@ app.get('/api/get-agenda', apiReadLimiter.middleware, requireAdmin, (req, res) =
             console.error(err);
             return res.status(500).send('Error querying agenda from database.');
         }
-        const localMapped = Array.isArray(result) ? result.map(enrichAgendaRow) : [];
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const tz = settings?.timezone || 'America/Monterrey';
+        const evalNow = resolveActionNowDate(req.query, tz);
+        const enrichOpts = { nowDate: evalNow, timeZone: tz };
+        const localMapped = Array.isArray(result) ? result.map(r => enrichAgendaRow(r, enrichOpts)) : [];
         const merged = await mergeLocalRowsWithDriveRam(
             'agenda',
             localMapped,
@@ -8275,7 +8499,7 @@ app.get('/api/get-agenda', apiReadLimiter.middleware, requireAdmin, (req, res) =
 
         const enriched = merged.map(row => {
             const sid = row && row.serie_id ? String(row.serie_id).trim() : '';
-            if (!sid) return enrichAgendaRow({ ...row, followingCount: 0 });
+            if (!sid) return enrichAgendaRow({ ...row, followingCount: 0 }, enrichOpts);
             const peers = seriesPeersMap.get(sid) || merged.filter(m => String(m?.serie_id || '').trim() === sid);
             const itemFecha = row.fecha instanceof Date ? row.fecha.toISOString().slice(0, 10) : String(row.fecha || '').slice(0, 10);
             const itemHora = String(row.hora || '').trim().slice(0, 5);
@@ -8289,7 +8513,7 @@ app.get('/api/get-agenda', apiReadLimiter.middleware, requireAdmin, (req, res) =
                 }
                 return acc;
             }, 0);
-            return enrichAgendaRow({ ...row, followingCount });
+            return enrichAgendaRow({ ...row, followingCount }, enrichOpts);
         });
 
         res.json(enriched);
@@ -9744,13 +9968,26 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
     const rawTargetDate = body.targetDate !== undefined && body.targetDate !== null
         ? String(body.targetDate).trim()
         : '';
+    const rawTargetTime = body.targetTime !== undefined && body.targetTime !== null
+        ? String(body.targetTime).trim()
+        : (body.hora !== undefined && body.hora !== null ? String(body.hora).trim() : '');
+    const reqNoCascade = Boolean(body.noCascade || body.preserveOthers);
+    const reqFindNextFreeSlot = Boolean(body.findNextFreeSlot);
 
     let validTargetDate = '';
+    let validTargetTime = '';
+    if (rawTargetTime !== '') {
+        if (!/^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.test(rawTargetTime)) {
+            return res.status(400).send('targetTime must use HH:MM format (00:00 - 23:59).');
+        }
+        validTargetTime = rawTargetTime.slice(0, 5);
+    }
     if (hasOffsetMinutes) {
         if (!Number.isInteger(offsetMinutesNum) || offsetMinutesNum < 1 || offsetMinutesNum > 4320) {
             return res.status(400).send('offsetMinutes must be an integer between 1 and 4320.');
         }
-    } else if (rawTargetDate) {
+    }
+    if (rawTargetDate) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(rawTargetDate)) {
             return res.status(400).send('targetDate must use YYYY-MM-DD format.');
         }
@@ -9760,8 +9997,10 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             return res.status(400).send('Invalid calendar targetDate.');
         }
         validTargetDate = rawTargetDate;
-    } else if (!Number.isInteger(daysNum) || daysNum === 0 || Math.abs(daysNum) > 365) {
-        return res.status(400).send('Specify postponement days (non-zero integer -365..365), offsetMinutes (1..4320), or targetDate (YYYY-MM-DD).');
+    }
+    const hasValidDays = hasDays && Number.isInteger(daysNum) && daysNum !== 0 && Math.abs(daysNum) <= 365;
+    if (!hasOffsetMinutes && !validTargetDate && !validTargetTime && !reqFindNextFreeSlot && !hasValidDays) {
+        return res.status(400).send('Specify postponement days (non-zero integer -365..365), offsetMinutes (1..4320), targetDate (YYYY-MM-DD), targetTime (HH:MM), or findNextFreeSlot.');
     }
 
     try {
@@ -9795,6 +10034,158 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
         const nextEnProgresoDesde = nextEstado === 'in_progress'
             ? serializeAgendaDateTime(currentRow.en_progreso_desde)
             : null;
+        const actionNow = resolveActionNowDate(body, settings.timezone);
+        const itemWasOverdue = isAgendaItemOverdue(currentRow, actionNow, settings.timezone);
+        const isolatedMode = Boolean(reqNoCascade || reqFindNextFreeSlot || validTargetTime || (itemWasOverdue && body.noCascade !== false));
+
+        if (isolatedMode) {
+            let desiredFecha = origFecha;
+            let desiredHora = origHora;
+            if (validTargetTime) {
+                desiredFecha = validTargetDate || (hasValidDays ? shiftAgendaYmdDaysServer(origFecha, daysNum) : origFecha);
+                desiredHora = validTargetTime;
+            } else if (hasOffsetMinutes) {
+                const computed = computePostponedAgendaDateTime({
+                    currentFecha: origFecha,
+                    currentHora: origHora,
+                    offsetMinutes: offsetMinutesNum,
+                    nowDate: actionNow,
+                    timeZone: settings.timezone,
+                    categoria: currentRow.categoria,
+                    fromNow: body.fromNow !== undefined ? Boolean(body.fromNow) : null
+                });
+                desiredFecha = computed.fecha;
+                desiredHora = computed.hora;
+            } else if (validTargetDate || hasValidDays) {
+                desiredFecha = validTargetDate || shiftAgendaYmdDaysServer(origFecha, daysNum);
+                desiredHora = origHora;
+            } else {
+                const localNow = getLocalNowParts(settings.timezone, actionNow);
+                const roundedMin = roundUpMinutesToNext5(hhmmToMinutes(localNow.hhmm));
+                const dayCarry = Math.floor(roundedMin / 1440);
+                desiredFecha = dayCarry > 0 ? shiftAgendaYmdDaysServer(localNow.dateStr, dayCarry) : localNow.dateStr;
+                desiredHora = formatClockMinutesModServer(roundedMin % 1440);
+            }
+
+            const isoRes = await withMySqlTransaction(db, async (queryTx) => {
+                const maxWin = shiftAgendaYmdDaysServer(desiredFecha, 2);
+                const windowRows = await queryAgendaWindowRows(queryTx, desiredFecha, maxWin);
+                const effectiveWorkouts = await queryEffectiveWorkoutWindow(queryTx, req.user.id, desiredFecha, maxWin, settings);
+                const effectiveMealBreaks = await queryEffectiveMealBreakWindow(queryTx, req.user.id, desiredFecha, maxWin, settings);
+                const effectiveHabits = await queryEffectiveHabitWindow(queryTx, req.user.id, desiredFecha, maxWin, settings).catch(() => []);
+
+                const crossCheck = findWorkoutAndAgendaConflicts({
+                    fecha: desiredFecha,
+                    startMin: hhmmToMinutes(desiredHora),
+                    durationMin: currentRow.duracion_min,
+                    agendaItems: windowRows,
+                    workoutItems: effectiveWorkouts,
+                    mealBreakItems: effectiveMealBreaks,
+                    habitItems: effectiveHabits,
+                    excludeAgendaId: id
+                });
+
+                let finalFecha = desiredFecha;
+                let finalHora = desiredHora;
+                let autoFoundFreeSlot = false;
+
+                if (crossCheck.conflict) {
+                    const firstConflict = crossCheck.agendaConflicts[0]
+                        || crossCheck.workoutConflicts[0]
+                        || crossCheck.mealBreakConflicts[0]
+                        || crossCheck.habitConflicts[0];
+                    if (reqFindNextFreeSlot) {
+                        const freeList = computeNextFreeAgendaSlots({
+                            startFecha: desiredFecha,
+                            startMin: hhmmToMinutes(desiredHora),
+                            durationMin: currentRow.duracion_min,
+                            count: 1,
+                            agendaItems: windowRows,
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks,
+                            habitItems: effectiveHabits,
+                            excludeAgendaId: id
+                        });
+                        if (freeList.length === 0) {
+                            return { conflictItem: firstConflict, suggestedSlots: [] };
+                        }
+                        finalFecha = freeList[0].fecha;
+                        finalHora = freeList[0].hora;
+                        autoFoundFreeSlot = true;
+                    } else {
+                        const suggestedSlots = computeNextFreeAgendaSlots({
+                            startFecha: desiredFecha,
+                            startMin: hhmmToMinutes(desiredHora),
+                            durationMin: currentRow.duracion_min,
+                            count: 3,
+                            agendaItems: windowRows,
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks,
+                            habitItems: effectiveHabits,
+                            excludeAgendaId: id
+                        });
+                        return { conflictItem: firstConflict, suggestedSlots };
+                    }
+                }
+
+                const finalBloque = computePostponedAgendaBlock(finalHora, currentRow.categoria);
+                await queryTx(
+                    'UPDATE RegistrosAgenda SET fecha = ?, bloque = ?, hora = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                    [finalFecha, finalBloque, finalHora, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+                );
+                await clearAgendaReminders(queryTx, id, { userId: req.user.id });
+
+                return {
+                    conflictItem: null,
+                    finalFecha,
+                    finalHora,
+                    finalBloque,
+                    autoFoundFreeSlot
+                };
+            });
+
+            if (isoRes.conflictItem) {
+                return res.status(409).json(
+                    buildAgendaConflictResponsePayload(isoRes.conflictItem, uiLang, {
+                        suggestedSlots: isoRes.suggestedSlots || []
+                    })
+                );
+            }
+
+            const updatedIsoItem = enrichAgendaRow({
+                ...currentRow,
+                fecha: isoRes.finalFecha,
+                hora: isoRes.finalHora,
+                bloque: isoRes.finalBloque,
+                estado: nextEstado,
+                completada: nextCompletada,
+                en_progreso_desde: nextEnProgresoDesde
+            }, { nowDate: actionNow, timeZone: settings.timezone });
+            bumpSyncRevision('agenda');
+            const isoMsg = isoRes.autoFoundFreeSlot
+                ? tServer(uiLang, 'agenda.rescheduled_free_slot', { fecha: isoRes.finalFecha, hora: isoRes.finalHora })
+                : tServer(uiLang, 'agenda.rescheduled_no_cascade', { fecha: isoRes.finalFecha, hora: isoRes.finalHora });
+            return res.json({
+                ok: true,
+                message: isoMsg,
+                id,
+                previousFecha: origFecha,
+                previousHora: origHora,
+                fecha: isoRes.finalFecha,
+                newFecha: isoRes.finalFecha,
+                hora: isoRes.finalHora,
+                newHora: isoRes.finalHora,
+                crossedMidnight: Boolean(isoRes.finalFecha && origFecha && isoRes.finalFecha > origFecha),
+                bloque: isoRes.finalBloque,
+                estado: nextEstado,
+                completada: nextCompletada,
+                noCascade: true,
+                autoFoundFreeSlot: Boolean(isoRes.autoFoundFreeSlot),
+                cascadedCount: 0,
+                cascadedItems: [],
+                item: updatedIsoItem
+            });
+        }
 
         let newFecha = validTargetDate;
         let newHora = origHora;
@@ -9802,7 +10193,6 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
         let cascadedItems = [];
 
         if (hasOffsetMinutes) {
-            const actionNow = resolveActionNowDate(body, settings.timezone);
             const computed = computePostponedAgendaDateTime({
                 currentFecha: origFecha,
                 currentHora: origHora,
@@ -14938,6 +15328,1325 @@ app.post('/api/habits/:habitoId/reopen', apiWriteLimiter.middleware, requireAdmi
     }
 });
 
+// =========================================================================
+// MÓDULO PRIVADO: FINANZAS E INVERSIONES (FINANCE) — SOLO ADMIN
+// Precisión estricta DECIMAL(14,2) / DECIMAL(16,6) + RBAC requireAdmin
+// =========================================================================
+const FINANCE_PLATFORMS = new Set(['efectivo', 'banco', 'nu', 'mercadopago', 'gbm', 'otra']);
+const FINANCE_FROZEN_PLATFORMS = new Set(['nu', 'mercadopago', 'gbm', 'otra']);
+const FINANCE_FROZEN_STATES = new Set(['activa', 'vencida', 'retirada']);
+const FINANCE_GBM_MARKETS = new Set(['MX', 'USA', 'ETF', 'FIBRA', 'OTRO']);
+const FINANCE_CURRENCIES = new Set(['MXN', 'USD']);
+const FINANCE_GBM_TX_TYPES = new Set(['compra', 'venta', 'dividendo']);
+const FINANCE_MOV_TYPES = new Set(['ingreso', 'gasto', 'deposito', 'retiro', 'transferencia', 'rendimiento', 'ajuste']);
+const FINANCE_BASE_ACCOUNT_KEYS = new Set(['cash', 'nu_liquido', 'mercadopago', 'gbm_cash']);
+
+const FINANCE_BASE_ACCOUNTS_TEMPLATE = [
+    {
+        clave: 'cash',
+        nombre: 'Efectivo / Banco',
+        plataforma: 'efectivo',
+        saldo: '0.00',
+        tasa_anual: '0.000',
+        tasa_preferencial: null,
+        tope_preferencial: null,
+        moneda: 'MXN'
+    },
+    {
+        clave: 'nu_liquido',
+        nombre: 'Nu (Disponible + Turbo)',
+        plataforma: 'nu',
+        saldo: '0.00',
+        tasa_anual: '6.250',
+        tasa_preferencial: '13.000',
+        tope_preferencial: '25000.00',
+        moneda: 'MXN'
+    },
+    {
+        clave: 'mercadopago',
+        nombre: 'Mercado Pago',
+        plataforma: 'mercadopago',
+        saldo: '0.00',
+        tasa_anual: '12.000',
+        tasa_preferencial: null,
+        tope_preferencial: null,
+        moneda: 'MXN'
+    },
+    {
+        clave: 'gbm_cash',
+        nombre: 'GBM Efectivo / Smart Cash',
+        plataforma: 'gbm',
+        saldo: '0.00',
+        tasa_anual: '0.000',
+        tasa_preferencial: null,
+        tope_preferencial: null,
+        moneda: 'MXN'
+    }
+];
+
+function roundMoney2(v) {
+    return Math.round(((Number(v) || 0) + Number.EPSILON) * 100) / 100;
+}
+
+function roundDec4(v) {
+    return Math.round(((Number(v) || 0) + Number.EPSILON) * 10000) / 10000;
+}
+
+function roundDec6(v) {
+    return Math.round(((Number(v) || 0) + Number.EPSILON) * 1000000) / 1000000;
+}
+
+function formatFinanceDateYmd(rawVal, fallbackYmd = '') {
+    if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) {
+        return rawVal.toISOString().slice(0, 10);
+    }
+    const clean = String(rawVal || '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+    return fallbackYmd;
+}
+
+function computeNuYieldBreakdown({
+    liquidBalance = 0,
+    prefRate = 13,
+    prefCap = 25000,
+    baseRate = 6.25,
+    frozenBoxes = [],
+    referenceDate = null
+} = {}) {
+    const safeLiquid = roundMoney2(Math.max(0, Number(liquidBalance) || 0));
+    const safePrefCap = roundMoney2(Math.max(0, Number.isFinite(Number(prefCap)) ? Number(prefCap) : 25000));
+    const safePrefRate = Number.isFinite(Number(prefRate)) ? Number(prefRate) : 13;
+    const safeBaseRate = Number.isFinite(Number(baseRate)) ? Number(baseRate) : 6.25;
+
+    const tier1Balance = roundMoney2(Math.min(safeLiquid, safePrefCap));
+    const tier2Balance = roundMoney2(Math.max(0, safeLiquid - safePrefCap));
+    const tier1AnnualRaw = tier1Balance * (safePrefRate / 100);
+    const tier2AnnualRaw = tier2Balance * (safeBaseRate / 100);
+
+    const refYmd = formatFinanceDateYmd(referenceDate, new Date().toISOString().slice(0, 10));
+    const refMs = Date.parse(`${refYmd}T00:00:00Z`);
+
+    let frozenTotalRaw = 0;
+    let frozenAnnualRaw = 0;
+    const enrichedActiveBoxes = [];
+
+    for (const box of (Array.isArray(frozenBoxes) ? frozenBoxes : [])) {
+        if (!box || typeof box !== 'object') continue;
+        const estado = String(box.estado || 'activa').trim().toLowerCase();
+        if (estado !== 'activa') continue;
+        const monto = roundMoney2(Math.max(0, Number(box.monto) || 0));
+        const tasa = Number(box.tasa_anual) || 0;
+        const plazoDias = Math.max(1, Number.parseInt(box.plazo_dias, 10) || 1);
+        const annualRaw = monto * (tasa / 100);
+        const startYmd = formatFinanceDateYmd(box.fecha_inicio, refYmd);
+        const fallbackVenc = shiftAgendaYmdDaysServer(startYmd, plazoDias);
+        const vencYmd = formatFinanceDateYmd(box.fecha_vencimiento, fallbackVenc);
+        const vencMs = Date.parse(`${vencYmd}T00:00:00Z`);
+        const daysRemaining = (Number.isFinite(vencMs) && Number.isFinite(refMs))
+            ? Math.max(0, Math.round((vencMs - refMs) / 86400000))
+            : plazoDias;
+
+        frozenTotalRaw += monto;
+        frozenAnnualRaw += annualRaw;
+
+        enrichedActiveBoxes.push({
+            ...box,
+            monto,
+            tasa_anual: roundDec4(tasa),
+            plazo_dias: plazoDias,
+            fecha_inicio: startYmd,
+            fecha_vencimiento: vencYmd,
+            estado: 'activa',
+            annualInterest: roundMoney2(annualRaw),
+            dailyInterest: roundMoney2(annualRaw / 365),
+            termYield: roundMoney2(annualRaw * (plazoDias / 365)),
+            daysRemaining
+        });
+    }
+
+    const frozenTotal = roundMoney2(frozenTotalRaw);
+    const totalNuBalance = roundMoney2(safeLiquid + frozenTotal);
+    const totalAnnualRaw = tier1AnnualRaw + tier2AnnualRaw + frozenAnnualRaw;
+
+    return {
+        liquidBalance: safeLiquid,
+        prefRate: roundDec4(safePrefRate),
+        prefCap: safePrefCap,
+        baseRate: roundDec4(safeBaseRate),
+        totalNuBalance,
+        tier1Balance,
+        tier2Balance,
+        tier1AnnualYield: roundMoney2(tier1AnnualRaw),
+        tier2AnnualYield: roundMoney2(tier2AnnualRaw),
+        frozenTotal,
+        frozenAnnualYield: roundMoney2(frozenAnnualRaw),
+        frozenBoxes: enrichedActiveBoxes,
+        estimatedDailyYield: roundMoney2(totalAnnualRaw / 365),
+        estimatedMonthlyYield: roundMoney2(totalAnnualRaw / 12),
+        estimatedAnnualYield: roundMoney2(totalAnnualRaw),
+        weightedAprPct: totalNuBalance > 0 ? roundDec4((totalAnnualRaw / totalNuBalance) * 100) : 0
+    };
+}
+
+function computeMercadoPagoYield({ balance = 0, annualRate = 12 } = {}) {
+    const safeBalance = roundMoney2(Math.max(0, Number(balance) || 0));
+    const safeRate = Number.isFinite(Number(annualRate)) ? Number(annualRate) : 12;
+    const annualRaw = safeBalance * (safeRate / 100);
+    return {
+        balance: safeBalance,
+        annualRate: roundDec4(safeRate),
+        estimatedDailyYield: roundMoney2(annualRaw / 365),
+        estimatedMonthlyYield: roundMoney2(annualRaw / 12),
+        estimatedAnnualYield: roundMoney2(annualRaw)
+    };
+}
+
+function computeGbmPortfolioSummary({ assets = [], movements = [], usdMxnRate = 20 } = {}) {
+    const safeUsdRate = Number(usdMxnRate) > 0 ? Number(usdMxnRate) : 20;
+    const sortedMovs = (Array.isArray(movements) ? movements : []).slice().sort((a, b) => {
+        const fa = formatFinanceDateYmd(a?.fecha, '');
+        const fb = formatFinanceDateYmd(b?.fecha, '');
+        if (fa !== fb) return fa.localeCompare(fb);
+        return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+    });
+
+    let totalMarketValueMxn = 0;
+    let totalCostBasisMxn = 0;
+    let totalUnrealizedPnlMxn = 0;
+    let totalRealizedPnlMxn = 0;
+    let totalDividendsMxn = 0;
+    const positions = [];
+
+    for (const asset of (Array.isArray(assets) ? assets : [])) {
+        if (!asset || typeof asset !== 'object') continue;
+        const assetId = Number(asset.id);
+        let shares = 0;
+        let costBasisNative = 0;
+        let realizedPnlNative = 0;
+        let dividendsNative = 0;
+
+        for (const m of sortedMovs) {
+            if (!m || Number(m.activo_id) !== assetId) continue;
+            const tipo = String(m.tipo || '').trim().toLowerCase();
+            const qty = Math.max(0, Number(m.cantidad) || 0);
+            const price = Math.max(0, Number(m.precio_unitario) || 0);
+            const fee = Math.max(0, Number(m.comision) || 0);
+
+            if (tipo === 'compra') {
+                costBasisNative += (qty * price) + fee;
+                shares += qty;
+            } else if (tipo === 'venta') {
+                const avgAtSell = shares > 1e-9 ? (costBasisNative / shares) : 0;
+                const soldQty = Math.min(shares, qty);
+                const costOfSold = soldQty * avgAtSell;
+                const proceeds = (qty * price) - fee;
+                realizedPnlNative += (proceeds - costOfSold);
+                shares = Math.max(0, shares - soldQty);
+                costBasisNative = shares > 1e-9 ? Math.max(0, costBasisNative - costOfSold) : 0;
+                if (shares <= 1e-9) {
+                    shares = 0;
+                    costBasisNative = 0;
+                }
+            } else if (tipo === 'dividendo') {
+                const explicitTotal = Number(m.monto_total);
+                const divAmt = Number.isFinite(explicitTotal) && explicitTotal > 0
+                    ? explicitTotal
+                    : Math.max(0, (qty > 0 && price > 0 ? qty * price : price) - fee);
+                dividendsNative += divAmt;
+            }
+        }
+
+        const currency = String(asset.moneda || 'MXN').toUpperCase() === 'USD' ? 'USD' : 'MXN';
+        const storedFx = Number(asset.tipo_cambio_usd);
+        const fxRate = currency === 'USD'
+            ? (Number.isFinite(storedFx) && storedFx > 0 && Math.abs(storedFx - 1) > 1e-6 ? storedFx : safeUsdRate)
+            : 1;
+        const currentPrice = Math.max(0, Number(asset.precio_actual) || 0);
+        const avgCost = shares > 0 ? roundDec6(costBasisNative / shares) : 0;
+        const marketValueRaw = shares * currentPrice;
+        const unrealizedPnlRaw = marketValueRaw - costBasisNative;
+        const unrealizedPnlPct = costBasisNative > 0 ? roundDec4((unrealizedPnlRaw / costBasisNative) * 100) : 0;
+
+        const mvMxn = roundMoney2(marketValueRaw * fxRate);
+        const cbMxn = roundMoney2(costBasisNative * fxRate);
+        const uPnlMxn = roundMoney2(unrealizedPnlRaw * fxRate);
+        const rPnlMxn = roundMoney2(realizedPnlNative * fxRate);
+        const divMxn = roundMoney2(dividendsNative * fxRate);
+
+        totalMarketValueMxn += mvMxn;
+        totalCostBasisMxn += cbMxn;
+        totalUnrealizedPnlMxn += uPnlMxn;
+        totalRealizedPnlMxn += rPnlMxn;
+        totalDividendsMxn += divMxn;
+
+        positions.push({
+            id: assetId,
+            ticker: String(asset.ticker || '').toUpperCase(),
+            nombre: asset.nombre ? String(asset.nombre) : '',
+            mercado: String(asset.mercado || 'MX').toUpperCase(),
+            moneda: currency,
+            shares: roundDec6(shares),
+            avgCost,
+            precio_actual: roundDec6(currentPrice),
+            tipo_cambio_usd: roundDec4(fxRate),
+            marketValue: roundMoney2(marketValueRaw),
+            costBasis: roundMoney2(costBasisNative),
+            unrealizedPnl: roundMoney2(unrealizedPnlRaw),
+            unrealizedPnlPct,
+            realizedPnl: roundMoney2(realizedPnlNative),
+            dividendsTotal: roundMoney2(dividendsNative),
+            marketValueMxn: mvMxn,
+            costBasisMxn: cbMxn,
+            unrealizedPnlMxn: uPnlMxn,
+            realizedPnlMxn: rPnlMxn,
+            dividendsTotalMxn: divMxn
+        });
+    }
+
+    const mvTot = roundMoney2(totalMarketValueMxn);
+    const cbTot = roundMoney2(totalCostBasisMxn);
+    const uPnlTot = roundMoney2(totalUnrealizedPnlMxn);
+    const rPnlTot = roundMoney2(totalRealizedPnlMxn);
+    const divTot = roundMoney2(totalDividendsMxn);
+    const uPnlPctTot = cbTot > 0 ? roundDec4((uPnlTot / cbTot) * 100) : 0;
+
+    return {
+        usdMxnRate: roundDec4(safeUsdRate),
+        marketValueMxn: mvTot,
+        marketValue: mvTot,
+        costBasisMxn: cbTot,
+        costBasis: cbTot,
+        unrealizedPnlMxn: uPnlTot,
+        unrealizedPnl: uPnlTot,
+        unrealizedPnlPct: uPnlPctTot,
+        realizedPnlMxn: rPnlTot,
+        realizedPnl: rPnlTot,
+        dividendsTotalMxn: divTot,
+        dividendsTotal: divTot,
+        totalReturnMxn: roundMoney2(uPnlTot + rPnlTot + divTot),
+        positions
+    };
+}
+
+function normalizeFinanceAccountRow(row) {
+    if (!row || typeof row !== 'object') return row;
+    return {
+        id: Number(row.id),
+        usuario_id: Number(row.usuario_id) || 1,
+        clave: row.clave ? String(row.clave) : null,
+        nombre: String(row.nombre || ''),
+        plataforma: String(row.plataforma || 'efectivo').toLowerCase(),
+        saldo: roundMoney2(row.saldo),
+        tasa_anual: roundDec4(row.tasa_anual),
+        tasa_preferencial: row.tasa_preferencial !== null && row.tasa_preferencial !== undefined ? roundDec4(row.tasa_preferencial) : null,
+        tope_preferencial: row.tope_preferencial !== null && row.tope_preferencial !== undefined ? roundMoney2(row.tope_preferencial) : null,
+        moneda: String(row.moneda || 'MXN').toUpperCase() === 'USD' ? 'USD' : 'MXN',
+        notas: row.notas ? String(row.notas) : null,
+        activo: Number(row.activo) === 0 ? 0 : 1
+    };
+}
+
+async function ensureDefaultFinanceAccounts(queryFn, userId) {
+    const uid = Number(userId) || 1;
+    const rows = await queryFn(
+        `SELECT id, usuario_id, clave, nombre, plataforma, saldo, tasa_anual,
+                tasa_preferencial, tope_preferencial, moneda, notas, activo
+         FROM FinanzasCuentas
+         WHERE usuario_id = ?
+         ORDER BY id ASC`,
+        [uid]
+    );
+    const list = Array.isArray(rows) ? rows : [];
+    const existingKeys = new Set(list.map(r => (r && r.clave ? String(r.clave) : '')).filter(Boolean));
+    for (const tpl of FINANCE_BASE_ACCOUNTS_TEMPLATE) {
+        if (existingKeys.has(tpl.clave)) continue;
+        await queryFn(
+            `INSERT INTO FinanzasCuentas
+                (usuario_id, clave, nombre, plataforma, saldo, tasa_anual, tasa_preferencial, tope_preferencial, moneda, notas, activo)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)`,
+            [uid, tpl.clave, tpl.nombre, tpl.plataforma, tpl.saldo, tpl.tasa_anual, tpl.tasa_preferencial, tpl.tope_preferencial, tpl.moneda]
+        );
+    }
+    const refreshed = await queryFn(
+        `SELECT id, usuario_id, clave, nombre, plataforma, saldo, tasa_anual,
+                tasa_preferencial, tope_preferencial, moneda, notas, activo
+         FROM FinanzasCuentas
+         WHERE usuario_id = ? AND activo = 1
+         ORDER BY id ASC`,
+        [uid]
+    );
+    return (Array.isArray(refreshed) ? refreshed : []).map(normalizeFinanceAccountRow);
+}
+
+function computeAvailableSharesForAsset(movements = [], assetId) {
+    const targetId = Number(assetId);
+    const sorted = (Array.isArray(movements) ? movements : [])
+        .filter(m => m && Number(m.activo_id) === targetId)
+        .sort((a, b) => {
+            const fa = formatFinanceDateYmd(a?.fecha, '');
+            const fb = formatFinanceDateYmd(b?.fecha, '');
+            if (fa !== fb) return fa.localeCompare(fb);
+            return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+        });
+    let shares = 0;
+    let minShares = 0;
+    for (const m of sorted) {
+        const tipo = String(m.tipo || '').trim().toLowerCase();
+        const qty = Math.max(0, Number(m.cantidad) || 0);
+        if (tipo === 'compra') shares += qty;
+        else if (tipo === 'venta') shares -= qty;
+        if (shares < minShares) minShares = shares;
+    }
+    return { shares: roundDec6(Math.max(0, shares)), minShares };
+}
+
+function parseFinanceIdParam(raw) {
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+app.get('/api/finance/summary', apiReadLimiter.middleware, requireAdmin, async (req, res) => {
+    try {
+        const uid = req.user.id;
+        const settings = await loadUserSettings(uid).catch(() => getDefaultUserSettings());
+        const usdMxnRate = Number.isFinite(Number(settings?.financeUsdMxnRate)) && Number(settings.financeUsdMxnRate) >= 1
+            ? roundDec4(settings.financeUsdMxnRate)
+            : 20;
+        const hideAmounts = Boolean(settings?.financeHideAmounts);
+        const todayYmd = getLocalNowParts(settings?.timezone || 'America/Monterrey', new Date()).dateStr;
+
+        const accounts = await ensureDefaultFinanceAccounts(dbQueryAsync, uid);
+        const [frozenRows, gbmAssetRows, gbmMovRows, movRows] = await Promise.all([
+            dbQueryAsync(
+                `SELECT id, usuario_id, plataforma, nombre, monto, tasa_anual, plazo_dias,
+                        DATE_FORMAT(fecha_inicio, '%Y-%m-%d') AS fecha_inicio,
+                        DATE_FORMAT(fecha_vencimiento, '%Y-%m-%d') AS fecha_vencimiento,
+                        estado, notas
+                 FROM FinanzasCajitasCongeladas
+                 WHERE usuario_id = ?
+                 ORDER BY fecha_vencimiento ASC, id ASC`,
+                [uid]
+            ),
+            dbQueryAsync(
+                `SELECT id, usuario_id, ticker, nombre, mercado, moneda, precio_actual, tipo_cambio_usd
+                 FROM FinanzasGbmActivos
+                 WHERE usuario_id = ?
+                 ORDER BY ticker ASC`,
+                [uid]
+            ),
+            dbQueryAsync(
+                `SELECT id, usuario_id, activo_id, tipo, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha,
+                        cantidad, precio_unitario, comision, monto_total, notas
+                 FROM FinanzasGbmMovimientos
+                 WHERE usuario_id = ?
+                 ORDER BY fecha DESC, id DESC`,
+                [uid]
+            ),
+            dbQueryAsync(
+                `SELECT id, usuario_id, cuenta_id, cuenta_destino_id, tipo, monto,
+                        DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, categoria, descripcion
+                 FROM FinanzasMovimientos
+                 WHERE usuario_id = ?
+                 ORDER BY fecha DESC, id DESC
+                 LIMIT 100`,
+                [uid]
+            )
+        ]);
+
+        const toMxn = (amt, currency) => (String(currency || 'MXN').toUpperCase() === 'USD' ? (Number(amt) || 0) * usdMxnRate : (Number(amt) || 0));
+
+        const cashBankMxn = roundMoney2(accounts
+            .filter(a => ['efectivo', 'banco', 'otra'].includes(a.plataforma))
+            .reduce((acc, a) => acc + toMxn(a.saldo, a.moneda), 0));
+
+        const nuAccounts = accounts.filter(a => a.plataforma === 'nu');
+        const nuLiquidMxn = roundMoney2(nuAccounts.reduce((acc, a) => acc + toMxn(a.saldo, a.moneda), 0));
+        const primaryNu = nuAccounts.find(a => a.clave === 'nu_liquido') || nuAccounts[0] || null;
+        const nuPrefRate = primaryNu && primaryNu.tasa_preferencial !== null ? primaryNu.tasa_preferencial : 13;
+        const nuPrefCap = primaryNu && primaryNu.tope_preferencial !== null ? primaryNu.tope_preferencial : 25000;
+        const nuBaseRate = primaryNu ? primaryNu.tasa_anual : 6.25;
+
+        const allFrozen = (Array.isArray(frozenRows) ? frozenRows : []).map(b => ({
+            ...b,
+            id: Number(b.id),
+            monto: roundMoney2(b.monto),
+            tasa_anual: roundDec4(b.tasa_anual),
+            plazo_dias: Number.parseInt(b.plazo_dias, 10) || 1,
+            fecha_inicio: formatFinanceDateYmd(b.fecha_inicio, todayYmd),
+            fecha_vencimiento: formatFinanceDateYmd(b.fecha_vencimiento, todayYmd),
+            estado: String(b.estado || 'activa').toLowerCase()
+        }));
+
+        const nuFrozenBoxes = allFrozen.filter(b => b.plataforma === 'nu');
+        const nu = computeNuYieldBreakdown({
+            liquidBalance: nuLiquidMxn,
+            prefRate: nuPrefRate,
+            prefCap: nuPrefCap,
+            baseRate: nuBaseRate,
+            frozenBoxes: nuFrozenBoxes,
+            referenceDate: todayYmd
+        });
+        const nuBoxEnrichedMap = new Map(nu.frozenBoxes.map(b => [Number(b.id), b]));
+        const frozenBoxesOut = allFrozen.map(b => {
+            if (nuBoxEnrichedMap.has(b.id)) return nuBoxEnrichedMap.get(b.id);
+            const annualRaw = b.monto * (b.tasa_anual / 100);
+            const vencMs = Date.parse(`${b.fecha_vencimiento}T00:00:00Z`);
+            const refMs = Date.parse(`${todayYmd}T00:00:00Z`);
+            return {
+                ...b,
+                annualInterest: roundMoney2(annualRaw),
+                dailyInterest: roundMoney2(annualRaw / 365),
+                termYield: roundMoney2(annualRaw * (b.plazo_dias / 365)),
+                daysRemaining: b.estado === 'activa' && Number.isFinite(vencMs) && Number.isFinite(refMs)
+                    ? Math.max(0, Math.round((vencMs - refMs) / 86400000))
+                    : 0
+            };
+        });
+
+        const mpAccounts = accounts.filter(a => a.plataforma === 'mercadopago');
+        const mpLiquidMxn = roundMoney2(mpAccounts.reduce((acc, a) => acc + toMxn(a.saldo, a.moneda), 0));
+        const primaryMp = mpAccounts.find(a => a.clave === 'mercadopago') || mpAccounts[0] || null;
+        const mpRate = primaryMp ? primaryMp.tasa_anual : 12;
+        const mercadoPago = computeMercadoPagoYield({ balance: mpLiquidMxn, annualRate: mpRate });
+
+        const mpFrozenActive = allFrozen.filter(b => b.plataforma === 'mercadopago' && b.estado === 'activa');
+        const mpFrozenMxn = roundMoney2(mpFrozenActive.reduce((acc, b) => acc + b.monto, 0));
+        const otherFrozenActive = allFrozen.filter(b => b.plataforma !== 'nu' && b.estado === 'activa');
+        const otherFrozenMxn = roundMoney2(otherFrozenActive.reduce((acc, b) => acc + b.monto, 0));
+        const otherFrozenAnnualRaw = otherFrozenActive.reduce((acc, b) => acc + (b.monto * (b.tasa_anual / 100)), 0);
+
+        const gbmCashMxn = roundMoney2(accounts
+            .filter(a => a.plataforma === 'gbm')
+            .reduce((acc, a) => acc + toMxn(a.saldo, a.moneda), 0));
+        const gbmAssetsNorm = (Array.isArray(gbmAssetRows) ? gbmAssetRows : []).map(a => ({
+            ...a,
+            id: Number(a.id),
+            precio_actual: roundDec6(a.precio_actual),
+            tipo_cambio_usd: roundDec4(a.tipo_cambio_usd)
+        }));
+        const gbmMovsNorm = (Array.isArray(gbmMovRows) ? gbmMovRows : []).map(m => ({
+            ...m,
+            id: Number(m.id),
+            activo_id: Number(m.activo_id),
+            fecha: formatFinanceDateYmd(m.fecha, todayYmd),
+            cantidad: roundDec6(m.cantidad),
+            precio_unitario: roundDec6(m.precio_unitario),
+            comision: roundMoney2(m.comision),
+            monto_total: roundMoney2(m.monto_total)
+        }));
+        const gbmSummary = computeGbmPortfolioSummary({
+            assets: gbmAssetsNorm,
+            movements: gbmMovsNorm,
+            usdMxnRate
+        });
+        const totalGbmMxn = roundMoney2(gbmCashMxn + gbmSummary.marketValueMxn);
+
+        const totalLiquidMxn = roundMoney2(cashBankMxn + nu.liquidBalance + mercadoPago.balance + gbmCashMxn);
+        const totalInvestedMxn = roundMoney2(totalGbmMxn + nu.totalNuBalance + mercadoPago.balance + otherFrozenMxn);
+        const totalNetWorthMxn = roundMoney2(cashBankMxn + totalInvestedMxn);
+
+        const pct = (val) => (totalNetWorthMxn > 0 ? roundDec4((val / totalNetWorthMxn) * 100) : 0);
+        const mpTotalMxn = roundMoney2(mercadoPago.balance + mpFrozenMxn);
+
+        const estimatedAnnualMxn = roundMoney2(nu.estimatedAnnualYield + mercadoPago.estimatedAnnualYield + otherFrozenAnnualRaw);
+        const estimatedMonthlyMxn = roundMoney2(estimatedAnnualMxn / 12);
+        const estimatedDailyMxn = roundMoney2(estimatedAnnualMxn / 365);
+
+        const accountNameMap = new Map(accounts.map(a => [a.id, a.nombre]));
+        const assetTickerMap = new Map(gbmAssetsNorm.map(a => [a.id, a.ticker]));
+
+        const movements = (Array.isArray(movRows) ? movRows : []).map(m => ({
+            ...m,
+            id: Number(m.id),
+            cuenta_id: Number(m.cuenta_id),
+            cuenta_destino_id: m.cuenta_destino_id ? Number(m.cuenta_destino_id) : null,
+            cuenta_nombre: accountNameMap.get(Number(m.cuenta_id)) || '',
+            cuenta_destino_nombre: m.cuenta_destino_id ? (accountNameMap.get(Number(m.cuenta_destino_id)) || '') : '',
+            monto: roundMoney2(m.monto),
+            fecha: formatFinanceDateYmd(m.fecha, todayYmd)
+        }));
+
+        const gbmMovements = gbmMovsNorm.map(m => ({
+            ...m,
+            ticker: assetTickerMap.get(m.activo_id) || ''
+        }));
+
+        return res.json({
+            ok: true,
+            usdMxnRate,
+            hideAmounts,
+            totalNetWorthMxn,
+            totalLiquidMxn,
+            totalInvestedMxn,
+            cashBankMxn,
+            distribution: {
+                cashMxn: cashBankMxn,
+                gbmMxn: totalGbmMxn,
+                nuMxn: nu.totalNuBalance,
+                mercadoPagoMxn: mpTotalMxn,
+                cashPct: pct(cashBankMxn),
+                gbmPct: pct(totalGbmMxn),
+                nuPct: pct(nu.totalNuBalance),
+                mercadoPagoPct: pct(mpTotalMxn)
+            },
+            yields: {
+                estimatedDailyMxn,
+                estimatedMonthlyMxn,
+                estimatedAnnualMxn
+            },
+            nu,
+            mercadoPago,
+            gbm: {
+                ...gbmSummary,
+                cashMxn: gbmCashMxn,
+                totalGbmMxn,
+                assets: gbmAssetsNorm,
+                movements: gbmMovements
+            },
+            accounts,
+            frozenBoxes: frozenBoxesOut,
+            movements
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error loading finance summary.');
+    }
+});
+
+app.post('/api/finance/accounts', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const body = req.body || {};
+        const nombre = String(body.nombre || '').trim().slice(0, 100);
+        if (!nombre) return res.status(400).send('Account name (nombre) is required.');
+        const plataforma = String(body.plataforma || 'efectivo').trim().toLowerCase();
+        if (!FINANCE_PLATFORMS.has(plataforma)) return res.status(400).send('Invalid platform.');
+        const saldo = body.saldo === undefined || body.saldo === '' ? 0 : Number(body.saldo);
+        if (!Number.isFinite(saldo) || saldo < 0) return res.status(400).send('Balance (saldo) must be a non-negative number.');
+        const tasaAnual = body.tasa_anual === undefined || body.tasa_anual === '' ? 0 : Number(body.tasa_anual);
+        if (!Number.isFinite(tasaAnual) || tasaAnual < 0 || tasaAnual > 100) return res.status(400).send('Annual rate must be between 0 and 100.');
+        const tasaPref = (body.tasa_preferencial === undefined || body.tasa_preferencial === null || body.tasa_preferencial === '') ? null : Number(body.tasa_preferencial);
+        if (tasaPref !== null && (!Number.isFinite(tasaPref) || tasaPref < 0 || tasaPref > 100)) return res.status(400).send('Preferential rate must be between 0 and 100.');
+        const topePref = (body.tope_preferencial === undefined || body.tope_preferencial === null || body.tope_preferencial === '') ? null : Number(body.tope_preferencial);
+        if (topePref !== null && (!Number.isFinite(topePref) || topePref < 0)) return res.status(400).send('Preferential cap must be non-negative.');
+        const moneda = String(body.moneda || 'MXN').trim().toUpperCase();
+        if (!FINANCE_CURRENCIES.has(moneda)) return res.status(400).send('Currency must be MXN or USD.');
+        const notas = body.notas ? String(body.notas).trim().slice(0, 250) : null;
+
+        const ins = await dbQueryAsync(
+            `INSERT INTO FinanzasCuentas
+                (usuario_id, clave, nombre, plataforma, saldo, tasa_anual, tasa_preferencial, tope_preferencial, moneda, notas, activo)
+             VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+            [req.user.id, nombre, plataforma, roundMoney2(saldo).toFixed(2), roundDec4(tasaAnual).toFixed(3), tasaPref !== null ? roundDec4(tasaPref).toFixed(3) : null, topePref !== null ? roundMoney2(topePref).toFixed(2) : null, moneda, notas]
+        );
+        bumpSyncRevision('finance');
+        return res.status(201).json({
+            ok: true,
+            account: normalizeFinanceAccountRow({
+                id: ins.insertId,
+                usuario_id: req.user.id,
+                clave: null,
+                nombre,
+                plataforma,
+                saldo: roundMoney2(saldo),
+                tasa_anual: roundDec4(tasaAnual),
+                tasa_preferencial: tasaPref,
+                tope_preferencial: topePref,
+                moneda,
+                notas,
+                activo: 1
+            })
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error creating finance account.');
+    }
+});
+
+app.put('/api/finance/accounts/:id', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid account ID.');
+    try {
+        const rows = await dbQueryAsync(
+            `SELECT id, usuario_id, clave, nombre, plataforma, saldo, tasa_anual, tasa_preferencial, tope_preferencial, moneda, notas, activo
+             FROM FinanzasCuentas WHERE id = ? AND usuario_id = ? AND activo = 1 LIMIT 1`,
+            [id, req.user.id]
+        );
+        if (!Array.isArray(rows) || rows.length === 0) return res.status(404).send('Account not found.');
+        const cur = normalizeFinanceAccountRow(rows[0]);
+        const body = req.body || {};
+        const nombre = body.nombre !== undefined ? String(body.nombre || '').trim().slice(0, 100) : cur.nombre;
+        if (!nombre) return res.status(400).send('Account name (nombre) is required.');
+        const plataforma = body.plataforma !== undefined ? String(body.plataforma || '').trim().toLowerCase() : cur.plataforma;
+        if (!FINANCE_PLATFORMS.has(plataforma)) return res.status(400).send('Invalid platform.');
+        const saldo = body.saldo !== undefined && body.saldo !== '' ? Number(body.saldo) : cur.saldo;
+        if (!Number.isFinite(saldo) || saldo < 0) return res.status(400).send('Balance (saldo) must be non-negative.');
+        const tasaAnual = body.tasa_anual !== undefined && body.tasa_anual !== '' ? Number(body.tasa_anual) : cur.tasa_anual;
+        if (!Number.isFinite(tasaAnual) || tasaAnual < 0 || tasaAnual > 100) return res.status(400).send('Annual rate must be between 0 and 100.');
+        const tasaPref = body.tasa_preferencial !== undefined
+            ? (body.tasa_preferencial === null || body.tasa_preferencial === '' ? null : Number(body.tasa_preferencial))
+            : cur.tasa_preferencial;
+        if (tasaPref !== null && (!Number.isFinite(tasaPref) || tasaPref < 0 || tasaPref > 100)) return res.status(400).send('Preferential rate must be between 0 and 100.');
+        const topePref = body.tope_preferencial !== undefined
+            ? (body.tope_preferencial === null || body.tope_preferencial === '' ? null : Number(body.tope_preferencial))
+            : cur.tope_preferencial;
+        if (topePref !== null && (!Number.isFinite(topePref) || topePref < 0)) return res.status(400).send('Preferential cap must be non-negative.');
+        const moneda = body.moneda !== undefined ? String(body.moneda || 'MXN').trim().toUpperCase() : cur.moneda;
+        if (!FINANCE_CURRENCIES.has(moneda)) return res.status(400).send('Currency must be MXN or USD.');
+        const notas = body.notas !== undefined ? (body.notas ? String(body.notas).trim().slice(0, 250) : null) : cur.notas;
+
+        await dbQueryAsync(
+            `UPDATE FinanzasCuentas
+             SET nombre = ?, plataforma = ?, saldo = ?, tasa_anual = ?, tasa_preferencial = ?, tope_preferencial = ?, moneda = ?, notas = ?
+             WHERE id = ? AND usuario_id = ?`,
+            [nombre, plataforma, roundMoney2(saldo).toFixed(2), roundDec4(tasaAnual).toFixed(3), tasaPref !== null ? roundDec4(tasaPref).toFixed(3) : null, topePref !== null ? roundMoney2(topePref).toFixed(2) : null, moneda, notas, id, req.user.id]
+        );
+        bumpSyncRevision('finance');
+        return res.json({
+            ok: true,
+            account: normalizeFinanceAccountRow({
+                ...cur,
+                nombre,
+                plataforma,
+                saldo: roundMoney2(saldo),
+                tasa_anual: roundDec4(tasaAnual),
+                tasa_preferencial: tasaPref,
+                tope_preferencial: topePref,
+                moneda,
+                notas
+            })
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error updating finance account.');
+    }
+});
+
+app.delete('/api/finance/accounts/:id', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid account ID.');
+    try {
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const rows = await dbQueryAsync(
+            'SELECT id, clave FROM FinanzasCuentas WHERE id = ? AND usuario_id = ? AND activo = 1 LIMIT 1',
+            [id, req.user.id]
+        );
+        if (!Array.isArray(rows) || rows.length === 0) return res.status(404).send('Account not found.');
+        if (rows[0].clave && FINANCE_BASE_ACCOUNT_KEYS.has(String(rows[0].clave))) {
+            return res.status(400).send(tServer(uiLang, 'finance.error_base_account_delete'));
+        }
+        await dbQueryAsync('UPDATE FinanzasCuentas SET activo = 0 WHERE id = ? AND usuario_id = ?', [id, req.user.id]);
+        bumpSyncRevision('finance');
+        return res.json({ ok: true, id });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error deleting finance account.');
+    }
+});
+
+app.post('/api/finance/movements', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const body = req.body || {};
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const todayYmd = getLocalNowParts(settings?.timezone || 'America/Monterrey', new Date()).dateStr;
+
+        const cuentaId = parseFinanceIdParam(body.cuenta_id);
+        if (!cuentaId) return res.status(400).send('Valid account ID (cuenta_id) is required.');
+        const tipo = String(body.tipo || '').trim().toLowerCase();
+        if (!FINANCE_MOV_TYPES.has(tipo)) return res.status(400).send('Invalid movement type (tipo).');
+        const montoRaw = Number(body.monto);
+        if (!Number.isFinite(montoRaw) || montoRaw === 0 || (tipo !== 'ajuste' && montoRaw < 0)) {
+            return res.status(400).send('Amount (monto) must be a positive number.');
+        }
+        const monto = roundMoney2(montoRaw);
+        const fecha = body.fecha ? formatFinanceDateYmd(body.fecha, '') : todayYmd;
+        if (!fecha) return res.status(400).send('Date (fecha) must use YYYY-MM-DD format.');
+        const cuentaDestinoId = tipo === 'transferencia' ? parseFinanceIdParam(body.cuenta_destino_id) : null;
+        if (tipo === 'transferencia' && (!cuentaDestinoId || cuentaDestinoId === cuentaId)) {
+            return res.status(400).send('Transfer requires a different destination account (cuenta_destino_id).');
+        }
+        const categoria = body.categoria ? String(body.categoria).trim().slice(0, 60) : null;
+        const descripcion = body.descripcion ? String(body.descripcion).trim().slice(0, 250) : null;
+
+        const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            const srcRows = await queryTx(
+                'SELECT id, saldo FROM FinanzasCuentas WHERE id = ? AND usuario_id = ? AND activo = 1 LIMIT 1',
+                [cuentaId, req.user.id]
+            );
+            if (!Array.isArray(srcRows) || srcRows.length === 0) {
+                return { status: 404, error: 'Source account not found.' };
+            }
+            const srcSaldo = roundMoney2(srcRows[0].saldo);
+            let dstSaldo = 0;
+            if (tipo === 'transferencia') {
+                const dstRows = await queryTx(
+                    'SELECT id, saldo FROM FinanzasCuentas WHERE id = ? AND usuario_id = ? AND activo = 1 LIMIT 1',
+                    [cuentaDestinoId, req.user.id]
+                );
+                if (!Array.isArray(dstRows) || dstRows.length === 0) {
+                    return { status: 404, error: 'Destination account not found.' };
+                }
+                dstSaldo = roundMoney2(dstRows[0].saldo);
+            }
+
+            let nextSrcSaldo = srcSaldo;
+            if (tipo === 'ingreso' || tipo === 'deposito' || tipo === 'rendimiento') {
+                nextSrcSaldo = roundMoney2(srcSaldo + monto);
+            } else if (tipo === 'gasto' || tipo === 'retiro' || tipo === 'transferencia') {
+                if (srcSaldo + 1e-6 < monto) {
+                    return { status: 400, error: tServer(uiLang, 'finance.error_insufficient_funds') };
+                }
+                nextSrcSaldo = roundMoney2(srcSaldo - monto);
+            } else if (tipo === 'ajuste') {
+                nextSrcSaldo = roundMoney2(srcSaldo + monto);
+                if (nextSrcSaldo < -1e-6) {
+                    return { status: 400, error: tServer(uiLang, 'finance.error_insufficient_funds') };
+                }
+                nextSrcSaldo = Math.max(0, nextSrcSaldo);
+            }
+
+            await queryTx('UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?', [nextSrcSaldo.toFixed(2), cuentaId, req.user.id]);
+            if (tipo === 'transferencia') {
+                const nextDstSaldo = roundMoney2(dstSaldo + monto);
+                await queryTx('UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?', [nextDstSaldo.toFixed(2), cuentaDestinoId, req.user.id]);
+            }
+
+            const ins = await queryTx(
+                `INSERT INTO FinanzasMovimientos
+                    (usuario_id, cuenta_id, cuenta_destino_id, tipo, monto, fecha, categoria, descripcion)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [req.user.id, cuentaId, cuentaDestinoId, tipo, monto.toFixed(2), fecha, categoria, descripcion]
+            );
+            return {
+                status: 201,
+                movement: {
+                    id: ins.insertId,
+                    usuario_id: req.user.id,
+                    cuenta_id: cuentaId,
+                    cuenta_destino_id: cuentaDestinoId,
+                    tipo,
+                    monto,
+                    fecha,
+                    categoria,
+                    descripcion
+                },
+                newSourceBalance: nextSrcSaldo
+            };
+        });
+
+        if (txOutcome.error) return res.status(txOutcome.status).send(txOutcome.error);
+        bumpSyncRevision('finance');
+        return res.status(201).json({ ok: true, ...txOutcome });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error recording finance movement.');
+    }
+});
+
+app.delete('/api/finance/movements/:id', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid movement ID.');
+    try {
+        const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            const rows = await queryTx(
+                `SELECT id, cuenta_id, cuenta_destino_id, tipo, monto
+                 FROM FinanzasMovimientos WHERE id = ? AND usuario_id = ? LIMIT 1`,
+                [id, req.user.id]
+            );
+            if (!Array.isArray(rows) || rows.length === 0) {
+                return { status: 404, error: 'Movement not found.' };
+            }
+            const mov = rows[0];
+            const monto = roundMoney2(mov.monto);
+            const tipo = String(mov.tipo || '').toLowerCase();
+            const srcRows = await queryTx(
+                'SELECT id, saldo FROM FinanzasCuentas WHERE id = ? AND usuario_id = ? LIMIT 1',
+                [mov.cuenta_id, req.user.id]
+            );
+            if (Array.isArray(srcRows) && srcRows.length > 0) {
+                const curSrc = roundMoney2(srcRows[0].saldo);
+                let revSrc = curSrc;
+                if (tipo === 'ingreso' || tipo === 'deposito' || tipo === 'rendimiento' || tipo === 'ajuste') {
+                    revSrc = roundMoney2(Math.max(0, curSrc - monto));
+                } else if (tipo === 'gasto' || tipo === 'retiro' || tipo === 'transferencia') {
+                    revSrc = roundMoney2(curSrc + monto);
+                }
+                await queryTx('UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?', [revSrc.toFixed(2), mov.cuenta_id, req.user.id]);
+            }
+            if (tipo === 'transferencia' && mov.cuenta_destino_id) {
+                const dstRows = await queryTx(
+                    'SELECT id, saldo FROM FinanzasCuentas WHERE id = ? AND usuario_id = ? LIMIT 1',
+                    [mov.cuenta_destino_id, req.user.id]
+                );
+                if (Array.isArray(dstRows) && dstRows.length > 0) {
+                    const revDst = roundMoney2(Math.max(0, roundMoney2(dstRows[0].saldo) - monto));
+                    await queryTx('UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?', [revDst.toFixed(2), mov.cuenta_destino_id, req.user.id]);
+                }
+            }
+            await queryTx('DELETE FROM FinanzasMovimientos WHERE id = ? AND usuario_id = ?', [id, req.user.id]);
+            return { status: 200, id };
+        });
+        if (txOutcome.error) return res.status(txOutcome.status).send(txOutcome.error);
+        bumpSyncRevision('finance');
+        return res.json({ ok: true, id });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error deleting finance movement.');
+    }
+});
+
+app.post('/api/finance/frozen-boxes', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const body = req.body || {};
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const todayYmd = getLocalNowParts(settings?.timezone || 'America/Monterrey', new Date()).dateStr;
+
+        const plataforma = String(body.plataforma || 'nu').trim().toLowerCase();
+        if (!FINANCE_FROZEN_PLATFORMS.has(plataforma)) return res.status(400).send('Invalid frozen box platform.');
+        const nombre = String(body.nombre || '').trim().slice(0, 120);
+        if (!nombre) return res.status(400).send('Frozen box name (nombre) is required.');
+        const monto = Number(body.monto);
+        if (!Number.isFinite(monto) || monto <= 0) return res.status(400).send('Amount (monto) must be greater than 0.');
+        const tasaAnual = Number(body.tasa_anual);
+        if (!Number.isFinite(tasaAnual) || tasaAnual <= 0 || tasaAnual > 100) return res.status(400).send('Annual rate must be between 0.001 and 100.');
+        const plazoDias = Number.parseInt(body.plazo_dias, 10);
+        if (!Number.isInteger(plazoDias) || plazoDias < 1 || plazoDias > 1825) return res.status(400).send('Term days (plazo_dias) must be between 1 and 1825.');
+        const fechaInicio = body.fecha_inicio ? formatFinanceDateYmd(body.fecha_inicio, '') : todayYmd;
+        if (!fechaInicio) return res.status(400).send('Start date must use YYYY-MM-DD format.');
+        const fechaVenc = body.fecha_vencimiento
+            ? formatFinanceDateYmd(body.fecha_vencimiento, '')
+            : shiftAgendaYmdDaysServer(fechaInicio, plazoDias);
+        if (!fechaVenc) return res.status(400).send('Maturity date must use YYYY-MM-DD format.');
+        const notas = body.notas ? String(body.notas).trim().slice(0, 250) : null;
+        const debitFromLiquid = body.debitFromLiquid === true;
+        const debitFromAccountId = body.debitFromAccountId ? parseFinanceIdParam(body.debitFromAccountId) : null;
+
+        const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            if (debitFromLiquid || debitFromAccountId) {
+                const accounts = await ensureDefaultFinanceAccounts(queryTx, req.user.id);
+                const srcAcc = debitFromAccountId
+                    ? accounts.find(a => a.id === debitFromAccountId)
+                    : accounts.find(a => a.clave === (plataforma === 'mercadopago' ? 'mercadopago' : 'nu_liquido'));
+                if (!srcAcc) return { status: 404, error: 'Source account not found.' };
+                if (srcAcc.saldo + 1e-6 < roundMoney2(monto)) {
+                    return { status: 400, error: tServer(uiLang, 'finance.error_insufficient_funds') };
+                }
+                const nextSaldo = roundMoney2(srcAcc.saldo - roundMoney2(monto));
+                await queryTx('UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?', [nextSaldo.toFixed(2), srcAcc.id, req.user.id]);
+            }
+            const ins = await queryTx(
+                `INSERT INTO FinanzasCajitasCongeladas
+                    (usuario_id, plataforma, nombre, monto, tasa_anual, plazo_dias, fecha_inicio, fecha_vencimiento, estado, notas)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'activa', ?)`,
+                [req.user.id, plataforma, nombre, roundMoney2(monto).toFixed(2), roundDec4(tasaAnual).toFixed(3), plazoDias, fechaInicio, fechaVenc, notas]
+            );
+            return {
+                status: 201,
+                box: {
+                    id: ins.insertId,
+                    usuario_id: req.user.id,
+                    plataforma,
+                    nombre,
+                    monto: roundMoney2(monto),
+                    tasa_anual: roundDec4(tasaAnual),
+                    plazo_dias: plazoDias,
+                    fecha_inicio: fechaInicio,
+                    fecha_vencimiento: fechaVenc,
+                    estado: 'activa',
+                    notas,
+                    annualInterest: roundMoney2(monto * (tasaAnual / 100)),
+                    dailyInterest: roundMoney2((monto * (tasaAnual / 100)) / 365),
+                    termYield: roundMoney2(monto * (tasaAnual / 100) * (plazoDias / 365))
+                }
+            };
+        });
+        if (txOutcome.error) return res.status(txOutcome.status).send(txOutcome.error);
+        bumpSyncRevision('finance');
+        return res.status(201).json({ ok: true, box: txOutcome.box });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error creating frozen box.');
+    }
+});
+
+app.put('/api/finance/frozen-boxes/:id', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid frozen box ID.');
+    try {
+        const rows = await dbQueryAsync(
+            `SELECT id, plataforma, nombre, monto, tasa_anual, plazo_dias,
+                    DATE_FORMAT(fecha_inicio, '%Y-%m-%d') AS fecha_inicio,
+                    DATE_FORMAT(fecha_vencimiento, '%Y-%m-%d') AS fecha_vencimiento,
+                    estado, notas
+             FROM FinanzasCajitasCongeladas WHERE id = ? AND usuario_id = ? LIMIT 1`,
+            [id, req.user.id]
+        );
+        if (!Array.isArray(rows) || rows.length === 0) return res.status(404).send('Frozen box not found.');
+        const cur = rows[0];
+        const body = req.body || {};
+        const nombre = body.nombre !== undefined ? String(body.nombre || '').trim().slice(0, 120) : cur.nombre;
+        if (!nombre) return res.status(400).send('Frozen box name is required.');
+        const monto = body.monto !== undefined && body.monto !== '' ? Number(body.monto) : Number(cur.monto);
+        if (!Number.isFinite(monto) || monto <= 0) return res.status(400).send('Amount must be greater than 0.');
+        const tasaAnual = body.tasa_anual !== undefined && body.tasa_anual !== '' ? Number(body.tasa_anual) : Number(cur.tasa_anual);
+        if (!Number.isFinite(tasaAnual) || tasaAnual <= 0 || tasaAnual > 100) return res.status(400).send('Annual rate must be between 0.001 and 100.');
+        const plazoDias = body.plazo_dias !== undefined && body.plazo_dias !== '' ? Number.parseInt(body.plazo_dias, 10) : Number.parseInt(cur.plazo_dias, 10);
+        if (!Number.isInteger(plazoDias) || plazoDias < 1 || plazoDias > 1825) return res.status(400).send('Term days must be between 1 and 1825.');
+        const fechaInicio = body.fecha_inicio !== undefined ? formatFinanceDateYmd(body.fecha_inicio, '') : formatFinanceDateYmd(cur.fecha_inicio, '');
+        const fechaVenc = body.fecha_vencimiento !== undefined
+            ? formatFinanceDateYmd(body.fecha_vencimiento, '')
+            : shiftAgendaYmdDaysServer(fechaInicio, plazoDias);
+        const estado = body.estado !== undefined ? String(body.estado || '').trim().toLowerCase() : String(cur.estado || 'activa').toLowerCase();
+        if (!FINANCE_FROZEN_STATES.has(estado)) return res.status(400).send('Invalid frozen box status.');
+        const notas = body.notas !== undefined ? (body.notas ? String(body.notas).trim().slice(0, 250) : null) : cur.notas;
+
+        await dbQueryAsync(
+            `UPDATE FinanzasCajitasCongeladas
+             SET nombre = ?, monto = ?, tasa_anual = ?, plazo_dias = ?, fecha_inicio = ?, fecha_vencimiento = ?, estado = ?, notas = ?
+             WHERE id = ? AND usuario_id = ?`,
+            [nombre, roundMoney2(monto).toFixed(2), roundDec4(tasaAnual).toFixed(3), plazoDias, fechaInicio, fechaVenc, estado, notas, id, req.user.id]
+        );
+        bumpSyncRevision('finance');
+        return res.json({
+            ok: true,
+            box: {
+                id,
+                plataforma: cur.plataforma,
+                nombre,
+                monto: roundMoney2(monto),
+                tasa_anual: roundDec4(tasaAnual),
+                plazo_dias: plazoDias,
+                fecha_inicio: fechaInicio,
+                fecha_vencimiento: fechaVenc,
+                estado,
+                notas
+            }
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error updating frozen box.');
+    }
+});
+
+app.post('/api/finance/frozen-boxes/:id/mature', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid frozen box ID.');
+    try {
+        const body = req.body || {};
+        const creditToLiquid = body.creditToLiquid !== false;
+        const targetAccountId = body.targetAccountId ? parseFinanceIdParam(body.targetAccountId) : null;
+        const customYield = body.rendimiento_real !== undefined && body.rendimiento_real !== '' ? Number(body.rendimiento_real) : null;
+        if (customYield !== null && (!Number.isFinite(customYield) || customYield < 0)) {
+            return res.status(400).send('Real yield must be non-negative.');
+        }
+
+        const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            const rows = await queryTx(
+                `SELECT id, plataforma, nombre, monto, tasa_anual, plazo_dias,
+                        DATE_FORMAT(fecha_inicio, '%Y-%m-%d') AS fecha_inicio,
+                        DATE_FORMAT(fecha_vencimiento, '%Y-%m-%d') AS fecha_vencimiento,
+                        estado, notas
+                 FROM FinanzasCajitasCongeladas WHERE id = ? AND usuario_id = ? LIMIT 1`,
+                [id, req.user.id]
+            );
+            if (!Array.isArray(rows) || rows.length === 0) return { status: 404, error: 'Frozen box not found.' };
+            const box = rows[0];
+            if (String(box.estado || '').toLowerCase() !== 'activa') {
+                return { status: 400, error: 'Only active frozen boxes can be matured.' };
+            }
+            const principal = roundMoney2(box.monto);
+            const termYield = customYield !== null
+                ? roundMoney2(customYield)
+                : roundMoney2(principal * (Number(box.tasa_anual) / 100) * (Number(box.plazo_dias) / 365));
+            const totalCredited = creditToLiquid ? roundMoney2(principal + termYield) : 0;
+
+            await queryTx(
+                "UPDATE FinanzasCajitasCongeladas SET estado = 'vencida' WHERE id = ? AND usuario_id = ?",
+                [id, req.user.id]
+            );
+
+            let creditedAccountId = null;
+            if (creditToLiquid) {
+                const accounts = await ensureDefaultFinanceAccounts(queryTx, req.user.id);
+                const fallbackKey = box.plataforma === 'mercadopago' ? 'mercadopago' : 'nu_liquido';
+                const dstAcc = targetAccountId
+                    ? accounts.find(a => a.id === targetAccountId)
+                    : (accounts.find(a => a.clave === fallbackKey) || accounts.find(a => a.plataforma === box.plataforma));
+                if (dstAcc) {
+                    creditedAccountId = dstAcc.id;
+                    const nextSaldo = roundMoney2(dstAcc.saldo + totalCredited);
+                    await queryTx(
+                        'UPDATE FinanzasCuentas SET saldo = ? WHERE id = ? AND usuario_id = ?',
+                        [nextSaldo.toFixed(2), dstAcc.id, req.user.id]
+                    );
+                }
+            }
+
+            return {
+                status: 200,
+                box: {
+                    ...box,
+                    id,
+                    monto: principal,
+                    tasa_anual: roundDec4(box.tasa_anual),
+                    plazo_dias: Number.parseInt(box.plazo_dias, 10) || 1,
+                    estado: 'vencida'
+                },
+                principal,
+                termYield,
+                totalCredited,
+                creditedAccountId
+            };
+        });
+
+        if (txOutcome.error) return res.status(txOutcome.status).send(txOutcome.error);
+        bumpSyncRevision('finance');
+        return res.json({ ok: true, ...txOutcome });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error maturing frozen box.');
+    }
+});
+
+app.delete('/api/finance/frozen-boxes/:id', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid frozen box ID.');
+    try {
+        const result = await dbQueryAsync('DELETE FROM FinanzasCajitasCongeladas WHERE id = ? AND usuario_id = ?', [id, req.user.id]);
+        if (!result || Number(result.affectedRows) === 0) return res.status(404).send('Frozen box not found.');
+        bumpSyncRevision('finance');
+        return res.json({ ok: true, id });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error deleting frozen box.');
+    }
+});
+
+app.post('/api/finance/gbm/transactions', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, preventDuplicateSubmit({ dedupeWindowMs: 0 }), async (req, res) => {
+    try {
+        const body = req.body || {};
+        const settings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
+        const uiLang = resolveRequestUiLang({ settings, req });
+        const todayYmd = getLocalNowParts(settings?.timezone || 'America/Monterrey', new Date()).dateStr;
+        const defaultUsdRate = Number.isFinite(Number(settings?.financeUsdMxnRate)) && Number(settings.financeUsdMxnRate) >= 1
+            ? roundDec4(settings.financeUsdMxnRate)
+            : 20;
+
+        const tipo = String(body.tipo || '').trim().toLowerCase();
+        if (!FINANCE_GBM_TX_TYPES.has(tipo)) return res.status(400).send('Invalid GBM transaction type (compra, venta, dividendo).');
+        const fecha = body.fecha ? formatFinanceDateYmd(body.fecha, '') : todayYmd;
+        if (!fecha) return res.status(400).send('Date (fecha) must use YYYY-MM-DD format.');
+        const cantidad = body.cantidad === undefined || body.cantidad === '' ? 0 : Number(body.cantidad);
+        const precioUnitario = body.precio_unitario === undefined || body.precio_unitario === '' ? 0 : Number(body.precio_unitario);
+        const comision = body.comision === undefined || body.comision === '' ? 0 : Number(body.comision);
+        if (!Number.isFinite(cantidad) || cantidad < 0 || (tipo !== 'dividendo' && cantidad <= 0)) {
+            return res.status(400).send('Quantity (cantidad) must be greater than 0.');
+        }
+        if (!Number.isFinite(precioUnitario) || precioUnitario < 0) {
+            return res.status(400).send('Unit price (precio_unitario) must be non-negative.');
+        }
+        if (!Number.isFinite(comision) || comision < 0) {
+            return res.status(400).send('Commission (comision) must be non-negative.');
+        }
+        const notas = body.notas ? String(body.notas).trim().slice(0, 250) : null;
+
+        const rawTicker = String(body.ticker || '').trim().toUpperCase();
+        const reqActivoId = body.activo_id ? parseFinanceIdParam(body.activo_id) : null;
+        if (!reqActivoId && (!rawTicker || !/^[A-Z0-9._-]{1,24}$/.test(rawTicker))) {
+            return res.status(400).send('Provide a valid activo_id or uppercase ticker (e.g. VOO, IVVPESO, AAPL).');
+        }
+
+        const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            let asset = null;
+            if (reqActivoId) {
+                const aRows = await queryTx(
+                    'SELECT id, ticker, nombre, mercado, moneda, precio_actual, tipo_cambio_usd FROM FinanzasGbmActivos WHERE id = ? AND usuario_id = ? LIMIT 1',
+                    [reqActivoId, req.user.id]
+                );
+                if (Array.isArray(aRows) && aRows.length > 0) asset = aRows[0];
+                else return { status: 404, error: 'GBM asset not found.' };
+            } else {
+                const aRows = await queryTx(
+                    'SELECT id, ticker, nombre, mercado, moneda, precio_actual, tipo_cambio_usd FROM FinanzasGbmActivos WHERE usuario_id = ? AND ticker = ? LIMIT 1',
+                    [req.user.id, rawTicker]
+                );
+                if (Array.isArray(aRows) && aRows.length > 0) {
+                    asset = aRows[0];
+                } else {
+                    const mercado = FINANCE_GBM_MARKETS.has(String(body.mercado || 'MX').toUpperCase())
+                        ? String(body.mercado || 'MX').toUpperCase()
+                        : 'MX';
+                    const moneda = FINANCE_CURRENCIES.has(String(body.moneda || 'MXN').toUpperCase())
+                        ? String(body.moneda || 'MXN').toUpperCase()
+                        : 'MXN';
+                    const tc = moneda === 'USD'
+                        ? (Number(body.tipo_cambio_usd) > 0 ? roundDec4(body.tipo_cambio_usd) : defaultUsdRate)
+                        : 1;
+                    const initPrice = tipo === 'dividendo' ? 0 : roundDec6(precioUnitario);
+                    const nombre = body.nombre ? String(body.nombre).trim().slice(0, 120) : rawTicker;
+                    const insAsset = await queryTx(
+                        `INSERT INTO FinanzasGbmActivos (usuario_id, ticker, nombre, mercado, moneda, precio_actual, tipo_cambio_usd)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                        [req.user.id, rawTicker, nombre, mercado, moneda, initPrice.toFixed(6), tc.toFixed(4)]
+                    );
+                    asset = {
+                        id: insAsset.insertId,
+                        ticker: rawTicker,
+                        nombre,
+                        mercado,
+                        moneda,
+                        precio_actual: initPrice,
+                        tipo_cambio_usd: tc
+                    };
+                }
+            }
+
+            const assetId = Number(asset.id);
+            const existingMovs = await queryTx(
+                `SELECT id, activo_id, tipo, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, cantidad, precio_unitario, comision, monto_total
+                 FROM FinanzasGbmMovimientos WHERE usuario_id = ? AND activo_id = ?`,
+                [req.user.id, assetId]
+            );
+            const { shares: availableShares } = computeAvailableSharesForAsset(existingMovs, assetId);
+            if (tipo === 'venta' && cantidad > availableShares + 1e-9) {
+                return {
+                    status: 400,
+                    error: tServer(uiLang, 'finance.error_insufficient_shares', { available: roundDec6(availableShares) })
+                };
+            }
+
+            let montoTotal = 0;
+            if (tipo === 'compra') {
+                montoTotal = roundMoney2((cantidad * precioUnitario) + comision);
+            } else if (tipo === 'venta') {
+                montoTotal = roundMoney2((cantidad * precioUnitario) - comision);
+            } else {
+                const expTotal = body.monto_total !== undefined && body.monto_total !== '' ? Number(body.monto_total) : NaN;
+                montoTotal = Number.isFinite(expTotal) && expTotal > 0
+                    ? roundMoney2(expTotal)
+                    : roundMoney2((cantidad > 0 && precioUnitario > 0 ? cantidad * precioUnitario : precioUnitario) - comision);
+            }
+
+            const insMov = await queryTx(
+                `INSERT INTO FinanzasGbmMovimientos
+                    (usuario_id, activo_id, tipo, fecha, cantidad, precio_unitario, comision, monto_total, notas)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [req.user.id, assetId, tipo, fecha, roundDec6(cantidad).toFixed(6), roundDec6(precioUnitario).toFixed(6), roundMoney2(comision).toFixed(2), montoTotal.toFixed(2), notas]
+            );
+
+            if ((body.updateCurrentPrice === true || (Number(asset.precio_actual) <= 0 && tipo !== 'dividendo')) && precioUnitario > 0) {
+                await queryTx(
+                    'UPDATE FinanzasGbmActivos SET precio_actual = ? WHERE id = ? AND usuario_id = ?',
+                    [roundDec6(precioUnitario).toFixed(6), assetId, req.user.id]
+                );
+                asset.precio_actual = roundDec6(precioUnitario);
+            }
+
+            return {
+                status: 201,
+                asset: {
+                    ...asset,
+                    id: assetId,
+                    precio_actual: roundDec6(asset.precio_actual),
+                    tipo_cambio_usd: roundDec4(asset.tipo_cambio_usd)
+                },
+                transaction: {
+                    id: insMov.insertId,
+                    usuario_id: req.user.id,
+                    activo_id: assetId,
+                    ticker: asset.ticker,
+                    tipo,
+                    fecha,
+                    cantidad: roundDec6(cantidad),
+                    precio_unitario: roundDec6(precioUnitario),
+                    comision: roundMoney2(comision),
+                    monto_total: montoTotal,
+                    notas
+                }
+            };
+        });
+
+        if (txOutcome.error) return res.status(txOutcome.status).send(txOutcome.error);
+        bumpSyncRevision('finance');
+        return res.status(201).json({ ok: true, asset: txOutcome.asset, transaction: txOutcome.transaction });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error recording GBM transaction.');
+    }
+});
+
+app.patch('/api/finance/gbm/assets/:id/price', apiWriteLimiter.middleware, requireAdmin, requireNonEmptyBody, async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid GBM asset ID.');
+    try {
+        const body = req.body || {};
+        const precioActual = Number(body.precio_actual ?? body.price);
+        if (!Number.isFinite(precioActual) || precioActual < 0) {
+            return res.status(400).send('Current price (precio_actual) must be a non-negative number.');
+        }
+        const hasFx = body.tipo_cambio_usd !== undefined && body.tipo_cambio_usd !== null && body.tipo_cambio_usd !== '';
+        const fxVal = hasFx ? Number(body.tipo_cambio_usd) : null;
+        if (hasFx && (!Number.isFinite(fxVal) || fxVal < 1 || fxVal > 200)) {
+            return res.status(400).send('USD/MXN rate (tipo_cambio_usd) must be between 1 and 200.');
+        }
+
+        const result = hasFx
+            ? await dbQueryAsync(
+                'UPDATE FinanzasGbmActivos SET precio_actual = ?, tipo_cambio_usd = ? WHERE id = ? AND usuario_id = ?',
+                [roundDec6(precioActual).toFixed(6), roundDec4(fxVal).toFixed(4), id, req.user.id]
+            )
+            : await dbQueryAsync(
+                'UPDATE FinanzasGbmActivos SET precio_actual = ? WHERE id = ? AND usuario_id = ?',
+                [roundDec6(precioActual).toFixed(6), id, req.user.id]
+            );
+        if (!result || Number(result.affectedRows) === 0) return res.status(404).send('GBM asset not found.');
+        bumpSyncRevision('finance');
+        return res.json({
+            ok: true,
+            id,
+            precio_actual: roundDec6(precioActual),
+            ...(hasFx ? { tipo_cambio_usd: roundDec4(fxVal) } : {})
+        });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error updating GBM asset price.');
+    }
+});
+
+app.delete('/api/finance/gbm/transactions/:id', apiWriteLimiter.middleware, requireAdmin, async (req, res) => {
+    const id = parseFinanceIdParam(req.params.id);
+    if (!id) return res.status(400).send('Invalid GBM transaction ID.');
+    try {
+        const txOutcome = await withMySqlTransaction(db, async (queryTx) => {
+            const rows = await queryTx(
+                'SELECT id, activo_id, tipo, cantidad FROM FinanzasGbmMovimientos WHERE id = ? AND usuario_id = ? LIMIT 1',
+                [id, req.user.id]
+            );
+            if (!Array.isArray(rows) || rows.length === 0) return { status: 404, error: 'GBM transaction not found.' };
+            const target = rows[0];
+            const remaining = await queryTx(
+                `SELECT id, activo_id, tipo, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, cantidad
+                 FROM FinanzasGbmMovimientos WHERE usuario_id = ? AND activo_id = ? AND id <> ?`,
+                [req.user.id, target.activo_id, id]
+            );
+            const { minShares } = computeAvailableSharesForAsset(remaining, target.activo_id);
+            if (minShares < -1e-9) {
+                return { status: 400, error: 'Cannot delete this purchase because later sales exceed remaining shares.' };
+            }
+            await queryTx('DELETE FROM FinanzasGbmMovimientos WHERE id = ? AND usuario_id = ?', [id, req.user.id]);
+            return { status: 200, id };
+        });
+        if (txOutcome.error) return res.status(txOutcome.status).send(txOutcome.error);
+        bumpSyncRevision('finance');
+        return res.json({ ok: true, id });
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send('Error deleting GBM transaction.');
+    }
+});
+
 // ==========================================
 // CONFIGURACIÓN PERSONAL, RECORDATORIOS Y NOTIFICACIONES MÓVILES
 // ==========================================
@@ -16906,6 +18615,8 @@ function getDefaultUserSettings() {
         habitRemindersEnabled: false,
         habitRemindersPaused: false,
         habitEndingLeadMinutes: 5,
+        financeUsdMxnRate: 20,
+        financeHideAmounts: false,
         preferredStudyLanguage: 'en_ko',
         geminiModel: 'gemini-2.5-flash',
         geminiApiKey: '',
@@ -17013,6 +18724,10 @@ function sanitizeSettingsForClient(settings = {}, userId = 1) {
         habitEndingLeadMinutes: Number.isInteger(Number(rest.habitEndingLeadMinutes))
             ? Math.max(0, Math.min(60, Number(rest.habitEndingLeadMinutes)))
             : 5,
+        financeUsdMxnRate: (Number.isFinite(Number(rest.financeUsdMxnRate)) && Number(rest.financeUsdMxnRate) >= 1 && Number(rest.financeUsdMxnRate) <= 200)
+            ? Number(Number(rest.financeUsdMxnRate).toFixed(4))
+            : 20,
+        financeHideAmounts: Boolean(rest.financeHideAmounts),
         sleepCheckinIntervalMinutes: normalizeSleepCheckinIntervalMinutes(rest.sleepCheckinIntervalMinutes, 5),
         sleepCheckinMaxUnanswered: normalizeSleepCheckinMaxUnanswered(rest.sleepCheckinMaxUnanswered, 2),
         uiLanguage: normalizeUiLang(rest.uiLanguage, 'en'),
@@ -17091,6 +18806,10 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
     next.agendaEndingLeadMinutes = normalizeAgendaEndingLeadMinutes(base.agendaEndingLeadMinutes, 5);
     next.autoPostponeOverdueTodoEnabled = base.autoPostponeOverdueTodoEnabled !== false;
     next.mandatoryMealsConfigured = Boolean(base.mandatoryMealsConfigured);
+    next.financeHideAmounts = Boolean(base.financeHideAmounts);
+    next.financeUsdMxnRate = (Number.isFinite(Number(base.financeUsdMxnRate)) && Number(base.financeUsdMxnRate) >= 1 && Number(base.financeUsdMxnRate) <= 200)
+        ? Number(Number(base.financeUsdMxnRate).toFixed(4))
+        : 20;
 
     if (input.uiLanguage !== undefined) {
         if (!isValidStrictUiLang(input.uiLanguage)) {
@@ -17149,7 +18868,8 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
         'mealRemindersPaused',
         'mandatoryMealsConfigured',
         'habitRemindersEnabled',
-        'habitRemindersPaused'
+        'habitRemindersPaused',
+        'financeHideAmounts'
     ];
     for (const key of boolKeys) {
         if (input[key] !== undefined) {
@@ -17443,6 +19163,20 @@ function validateUserSettingsPayload(input = {}, base = getDefaultUserSettings()
             }
         } else {
             next.habitEndingLeadMinutes = parsedHLead;
+        }
+    }
+
+    if (input.financeUsdMxnRate !== undefined) {
+        const rawFx = input.financeUsdMxnRate;
+        const parsedFx = (typeof rawFx === 'boolean' || rawFx === null || String(rawFx).trim() === '')
+            ? NaN
+            : Number(rawFx);
+        if (!Number.isFinite(parsedFx) || parsedFx < 1 || parsedFx > 200) {
+            if (!options?.fromStoredConfig) {
+                return { error: 'USD/MXN exchange rate (financeUsdMxnRate) must be between 1 and 200.' };
+            }
+        } else {
+            next.financeUsdMxnRate = Number(parsedFx.toFixed(4));
         }
     }
 
@@ -29729,7 +31463,7 @@ app.get('/api/system/logs', apiReadLimiter.middleware, requireAdmin, (req, res) 
 // =========================================================================
 // SINCRONIZACIÓN EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE + SyncRevisions)
 // =========================================================================
-const SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals', 'habits'];
+const SYNC_SCOPES = ['mood', 'sleep', 'crisis', 'agenda', 'planner', 'settings', 'music', 'journal', 'workout', 'meals', 'habits', 'finance'];
 const CLINICAL_SYNC_SCOPES = ['mood', 'sleep', 'crisis'];
 const SYNC_CACHE_TTL_MS = 1500;
 const SYNC_POLL_INTERVAL_MS = 3000;
@@ -29749,7 +31483,9 @@ const syncRevisionsSnapshot = {
     music: 1,
     journal: 1,
     workout: 1,
-    meals: 1
+    meals: 1,
+    habits: 1,
+    finance: 1
 };
 let syncRevisionsCacheAt = 0;
 
@@ -30120,5 +31856,10 @@ module.exports = {
     resolveEffectiveNtfyConfig,
     getNtfyDiagnosticsSnapshot,
     buildNtfySequenceId,
-    sendPhonePushViaNtfy
+    sendPhonePushViaNtfy,
+    isAgendaItemOverdue,
+    computeNextFreeAgendaSlots,
+    computeNuYieldBreakdown,
+    computeMercadoPagoYield,
+    computeGbmPortfolioSummary
 };

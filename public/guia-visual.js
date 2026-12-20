@@ -427,6 +427,26 @@
                     targetView: 'settings',
                     tagEn: '17 MySQL tables · Tailscale TLS 1.3',
                     tagEs: '17 tablas MySQL · Tailscale TLS 1.3'
+                },
+                {
+                    icon: '💰',
+                    titleEn: 'Private Finance & Investments (Admin Only)',
+                    titleEs: 'Finanzas e Inversiones Privadas (Solo Admin)',
+                    flowEn: [
+                        '1. Track total net worth across Cash/Bank, GBM (manual prices, weighted avg cost & P&L), Nu (13% up to $25,000 + 6.25% base + frozen boxes), and Mercado Pago (12%).',
+                        '2. Use Hide Amounts for privacy, record transfers with atomic reversal on delete, and mature frozen boxes straight into Nu liquid.',
+                        '3. All /api/finance/* routes and the finance SSE scope are strictly blocked (HTTP 403) for psychiatrist accounts.'
+                    ],
+                    flowEs: [
+                        '1. Controla tu patrimonio total en Efectivo/Banco, GBM (precios manuales, costo promedio y P&L), Nu (13% hasta $25,000 + 6.25% base + cajitas congeladas) y Mercado Pago (12%).',
+                        '2. Usa Ocultar montos para privacidad, registra transferencias reversibles y vence cajitas congeladas directo a Nu disponible.',
+                        '3. Todas las rutas /api/finance/* y el scope SSE finance están bloqueados (HTTP 403) para cuentas psiquiatra.'
+                    ],
+                    keyRuleEn: 'Key rule: Strict DECIMAL(14,2) / DECIMAL(16,6) precision in MySQL — never FLOAT or DOUBLE.',
+                    keyRuleEs: 'Regla clave: Precisión estricta DECIMAL(14,2) / DECIMAL(16,6) en MySQL — nunca FLOAT ni DOUBLE.',
+                    targetView: 'finance',
+                    tagEn: 'Admin-only · DECIMAL precision',
+                    tagEs: 'Solo admin · Precisión DECIMAL'
                 }
             ]
         }
