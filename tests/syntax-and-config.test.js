@@ -4597,4 +4597,35 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(i18nJs.includes("['⚠️ Overdue', '⚠️ Retrasada']"));
         assert.ok(i18nJs.includes("['📅 Reschedule', '📅 Reagendar']"));
     });
+
+    it('reproductor integrado de YouTube (#musicEmbedPlayerBox / .music-embed-box) mantiene proporción 16:9 real y responsiva', () => {
+        const styleCss = readText('public/style.css');
+        const frontendJs = readText('public/frontend.js');
+
+        // 1. Conserva .music-embed-toolbar y .music-embed-fallback-note
+        assert.ok(styleCss.includes('.music-embed-toolbar'), 'Debe conservar .music-embed-toolbar');
+        assert.ok(styleCss.includes('.music-embed-fallback-note'), 'Debe conservar .music-embed-fallback-note');
+
+        // 2. Sin height: 220px fijo en .music-embed-box iframe; usa aspect-ratio: 16 / 9 y ancho máximo cómodo en PC
+        const embedIframeRule = styleCss.match(/\.music-embed-box\s+iframe[\s\S]*?\{([^}]*)\}/);
+        assert.ok(embedIframeRule, 'Debe existir regla para .music-embed-box iframe');
+        assert.doesNotMatch(embedIframeRule[1], /height\s*:\s*220px/i, 'No debe fijar height: 220px en .music-embed-box iframe');
+
+        const embedBoxRule = styleCss.match(/\.music-embed-box\s*\{([^}]*)\}/);
+        assert.ok(embedBoxRule, 'Debe existir regla para .music-embed-box');
+        assert.match(embedBoxRule[1], /max-width\s*:\s*820px/i, '.music-embed-box debe usar max-width: 820px en PC');
+
+        const videoFrameRule = styleCss.match(/\.music-embed-video-frame\s*\{([^}]*)\}/);
+        assert.ok(videoFrameRule, 'Debe existir regla para .music-embed-video-frame');
+        assert.match(videoFrameRule[1], /aspect-ratio\s*:\s*16\s*\/\s*9/i, '.music-embed-video-frame debe definir aspect-ratio: 16 / 9');
+
+        // 3. Reglas responsivas para tablet (<= 1024px) y celular (<= 640px)
+        assert.match(styleCss, /@media\s*\(\s*max-width\s*:\s*1024px\s*\)\s*\{[\s\S]*?\.music-embed-box\s*\{[\s\S]*?max-width\s*:\s*100%/i);
+        assert.match(styleCss, /@media\s*\(\s*max-width\s*:\s*640px\s*\)\s*\{[\s\S]*?\.music-embed-video-frame\s*\{[\s\S]*?max-height\s*:\s*none/i);
+
+        // 4. frontend.js envuelve iframe dentro de .music-embed-video-frame
+        assert.ok(frontendJs.includes("videoFrame.className = 'music-embed-video-frame';"));
+        assert.ok(frontendJs.includes('videoFrame.appendChild(iframe);'));
+        assert.ok(frontendJs.includes('embedBox.replaceChildren(videoFrame, toolbar, fallbackNode);'));
+    });
 });

@@ -11070,6 +11070,10 @@ function actualizarBarraCancionEstudio() {
             iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
             iframe.allowFullscreen = true;
 
+            const videoFrame = document.createElement('div');
+            videoFrame.className = 'music-embed-video-frame';
+            videoFrame.appendChild(iframe);
+
             const knownBlocked = song.yt_video_id && musicState.embeddableByVideoId[song.yt_video_id] === false;
             const fallbackNode = knownBlocked
                 ? buildMusicEmbedFallbackBanner(
@@ -11083,7 +11087,6 @@ function actualizarBarraCancionEstudio() {
                 : (() => {
                     const row = document.createElement('div');
                     row.className = 'music-embed-fallback-actions';
-                    row.style.marginTop = '8px';
                     const smallHint = document.createElement('small');
                     smallHint.className = 'muted-text';
                     smallHint.style.width = '100%';
@@ -11115,7 +11118,7 @@ function actualizarBarraCancionEstudio() {
                     return row;
                 })();
 
-            embedBox.replaceChildren(iframe, toolbar, fallbackNode);
+            embedBox.replaceChildren(videoFrame, toolbar, fallbackNode);
             embedBox.hidden = false;
         } else {
             embedBox.hidden = true;
