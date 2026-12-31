@@ -4518,6 +4518,19 @@
                         <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Watch YouTube" hidden>Watch YouTube</button>
                         <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Snack" hidden>Snack</button>
                         <button type="button" class="suggestion-chip" data-chip-scope="break" data-text="Power Nap" hidden>Power Nap</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="meal" data-meal-slot="breakfast" data-text="Breakfast" hidden>Breakfast</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="meal" data-meal-slot="lunch" data-text="Lunch" hidden>Lunch</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="meal" data-meal-slot="dinner" data-text="Dinner" hidden>Dinner</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="meal" data-meal-slot="extra_meal" data-text="Extra Meal / Snack" hidden>Extra Meal / Snack</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="workout" data-text="Strength / Weights" hidden>Strength / Weights</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="workout" data-text="Cardio" hidden>Cardio</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="workout" data-text="Core &amp; Back" hidden>Core &amp; Back</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="workout" data-text="Full Body" hidden>Full Body</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="habit" data-habit-preset="lectura|📚|20" data-text="Read a Book" hidden>Read a Book</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="habit" data-habit-preset="idiomas|🗣️|15" data-text="Study Duolingo" hidden>Study Duolingo</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="habit" data-habit-preset="mente|🧘|15" data-text="Meditate" hidden>Meditate</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="habit" data-habit-preset="idiomas|🗣️|20" data-text="Practice Languages" hidden>Practice Languages</button>
+                        <button type="button" class="suggestion-chip" data-chip-scope="habit" data-habit-preset="salud|💪|15" data-text="Stretch" hidden>Stretch</button>
                     </div>
                 </div>
 
@@ -4541,8 +4554,11 @@
                         <select id="agendaTipo" required title="Elige entre evento de calendario o tarea con seguimiento">
                             <option value="evento">📌 Event (Class / Appointment / Meeting)</option>
                             <option value="tarea">☑ Task (To Do / In Progress / Done)</option>
+                            <option value="meal">🍽️ Meal (Mandatory or Extra)</option>
                             <option value="break">☕ Break / Recharge (Rest / YouTube)</option>
                             <option value="nap">💤 Scheduled Nap (Counts as Break)</option>
+                            <option value="workout">🏋️ Workout (Training)</option>
+                            <option value="habit">🌱 Habit (Fixed or Flexible)</option>
                         </select>
                     </div>
                     <div class="form-group" id="agendaCategoriaGroup">
@@ -4552,6 +4568,23 @@
                             <option value="personal">👤 Personal</option>
                         </select>
                     </div>
+                </div>
+
+                <div class="form-group" id="agendaMealSlotGroup" hidden>
+                    <label for="agendaMealSlot">Meal slot:</label>
+                    <select id="agendaMealSlot">
+                        <option value="breakfast">🍳 Breakfast (Mandatory)</option>
+                        <option value="lunch">🍲 Lunch (Mandatory)</option>
+                        <option value="dinner">🍽️ Dinner (Mandatory)</option>
+                        <option value="extra_meal">🥪 Extra Meal / Snack</option>
+                    </select>
+                </div>
+
+                <div class="form-group agenda-flexible-check-group" id="agendaTaskFlexibleGroup" hidden>
+                    <label class="agenda-flexible-check-label" for="agendaTaskFlexible">
+                        <input type="checkbox" id="agendaTaskFlexible">
+                        <span>🕒 Flexible schedule (no fixed time)</span>
+                    </label>
                 </div>
 
                 <div class="form-group" id="agendaMateriaGroup" hidden>
@@ -4565,16 +4598,70 @@
                     <small class="muted-text" id="agendaMateriaHint">Links university tasks to a current class so the card badge shows the class name.</small>
                 </div>
 
-                <div class="form-row-2 agenda-form-row">
+                <div class="form-row-2 agenda-form-row" id="agendaDateTimeRow">
                     <div class="form-group">
-                        <label for="agendaFecha">Date:</label>
+                        <label for="agendaFecha" id="agendaFechaLabel">Date:</label>
                         <input type="date" id="agendaFecha" required>
                     </div>
-                    <div class="form-group">
+                    <div class="form-group" id="agendaHoraGroup">
                         <label for="agendaHora" id="agendaHoraLabel">Time:</label>
                         <div class="meal-time-input-with-now">
                             <input type="time" id="agendaHora" required>
                             <button type="button" class="btn-meal-now" id="btnAgendaUseNow" title="Set start time to current time">🕒 Now</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="agendaHabitFields" class="agenda-habit-fields" hidden>
+                    <div class="form-row-2 agenda-form-row">
+                        <div class="form-group">
+                            <label for="agendaHabitCategory">Category:</label>
+                            <select id="agendaHabitCategory">
+                                <option value="general">🌱 General</option>
+                                <option value="lectura">📖 Reading</option>
+                                <option value="idiomas">🗣️ Languages</option>
+                                <option value="salud">💪 Health</option>
+                                <option value="estudio">📚 Study</option>
+                                <option value="mente">🧘 Mind</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="agendaHabitIcon">Icon (emoji):</label>
+                            <select id="agendaHabitIcon">
+                                <option value="🌱">🌱 Plant</option>
+                                <option value="📚">📚 Books</option>
+                                <option value="🗣️">🗣️ Languages</option>
+                                <option value="🧘">🧘 Mind</option>
+                                <option value="💪">💪 Health</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group agenda-flexible-check-group">
+                        <label class="agenda-flexible-check-label" for="agendaHabitFlexible">
+                            <input type="checkbox" id="agendaHabitFlexible" checked>
+                            <span>🕒 Flexible schedule (no fixed time)</span>
+                        </label>
+                    </div>
+                    <div class="form-row-2 agenda-form-row">
+                        <div class="form-group">
+                            <label for="agendaHabitDuration">Duration (5–360 min):</label>
+                            <input type="number" id="agendaHabitDuration" min="5" max="360" step="1" value="20">
+                        </div>
+                        <div class="form-group">
+                            <label for="agendaHabitGoalDays">Goal Days (optional, e.g. 30 / 90 / 365):</label>
+                            <input type="number" id="agendaHabitGoalDays" min="1" max="3650" step="1" placeholder="Indefinite if empty">
+                        </div>
+                    </div>
+                    <div class="form-group" id="agendaHabitWeekdaysGroup">
+                        <label>Active Days:</label>
+                        <div class="agenda-weekday-picker" role="group" aria-label="Active Days">
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="1">L</button>
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="2">M</button>
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="3">Mi</button>
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="4">J</button>
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="5">V</button>
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="6">S</button>
+                            <button type="button" class="agenda-weekday-btn active" data-habit-weekday="0">D</button>
                         </div>
                     </div>
                 </div>
@@ -4633,8 +4720,8 @@
                     </div>
                 </div>
 
-                <div class="form-row-2 agenda-form-row">
-                    <div class="form-group">
+                <div class="form-row-2 agenda-form-row" id="agendaBloqueEstadoRow">
+                    <div class="form-group" id="agendaBloqueGroup">
                         <label for="agendaBloque">Time block (part of day):</label>
                         <select id="agendaBloque" required>
                             <option value="manana">☕ Morning</option>

@@ -427,9 +427,10 @@ function inicializarTablasSeguridad() {
             id INT AUTO_INCREMENT PRIMARY KEY,
             fecha DATE NOT NULL,
             bloque VARCHAR(30) NOT NULL,
-            hora TIME NOT NULL,
+            hora TIME NULL DEFAULT NULL,
             actividad VARCHAR(255) NOT NULL,
             tipo ENUM('evento', 'tarea') NOT NULL DEFAULT 'evento',
+            es_flexible TINYINT(1) NOT NULL DEFAULT 0,
             categoria ENUM('universidad', 'personal') NOT NULL DEFAULT 'personal',
             materia_id VARCHAR(60) NULL DEFAULT NULL,
             materia_nombre VARCHAR(120) NULL DEFAULT NULL,
@@ -799,6 +800,10 @@ function inicializarTablasSeguridad() {
             sql: "ALTER TABLE RegistrosAgenda ADD COLUMN tipo ENUM('evento', 'tarea') NOT NULL DEFAULT 'evento' AFTER actividad"
         },
         {
+            name: 'es_flexible',
+            sql: 'ALTER TABLE RegistrosAgenda ADD COLUMN es_flexible TINYINT(1) NOT NULL DEFAULT 0 AFTER tipo'
+        },
+        {
             name: 'categoria',
             sql: "ALTER TABLE RegistrosAgenda ADD COLUMN categoria ENUM('universidad', 'personal') NOT NULL DEFAULT 'personal' AFTER tipo"
         },
@@ -870,6 +875,14 @@ function inicializarTablasSeguridad() {
                 );
             }
         });
+    });
+
+    db.query("SHOW COLUMNS FROM RegistrosAgenda LIKE 'hora'", (errHoraCol, horaCols) => {
+        if (!errHoraCol && Array.isArray(horaCols) && horaCols[0] && String(horaCols[0].Null || '').toUpperCase() === 'NO') {
+            db.query('ALTER TABLE RegistrosAgenda MODIFY COLUMN hora TIME NULL DEFAULT NULL', (errModHora) => {
+                if (errModHora) console.error('Error permitiendo NULL en RegistrosAgenda.hora:', errModHora.message);
+            });
+        }
     });
 
     db.query(
@@ -5544,9 +5557,10 @@ function enrichMealBreakRow(row, _settings = null) {
     const hora = rawHora.slice(0, 5);
     const horaProgramada = /^\d{2}:\d{2}:\d{2}$/.test(rawHora) ? rawHora : `${hora}:00`;
     const slotClave = row.slot_clave ? String(row.slot_clave).trim().slice(0, 48) : (row.slot ? String(row.slot).trim().slice(0, 48) : null);
+    const isExtraMeal = tipo === 'meal' && isExtraMealSlot(slotClave);
     let estado = String(row.estado || 'programado').trim().toLowerCase();
     if (!MEAL_BREAK_ESTADOS_VALIDOS.has(estado)) estado = 'programado';
-    if (tipo === 'meal' && estado === 'omitido') estado = 'programado';
+    if (tipo === 'meal' && !isExtraMeal && estado === 'omitido') estado = 'programado';
     const rawMbDur = Number(row.duracion_min ?? row.duracionMin);
     const durMin = (estado === 'completado' && Number.isInteger(rawMbDur) && rawMbDur >= 1 && rawMbDur <= 720)
         ? rawMbDur
@@ -5559,7 +5573,7 @@ function enrichMealBreakRow(row, _settings = null) {
 
     const defaultTitle = tipo === 'meal' ? 'Comida' : (tipo === 'nap' ? 'Siesta' : 'Break');
     const titulo = String(row.titulo || defaultTitle).trim().slice(0, 120) || defaultTitle;
-    const isMandatoryMeal = tipo === 'meal' && MANDATORY_MEAL_SLOTS.includes(String(slotClave || '').toLowerCase());
+    const isMandatoryMeal = tipo === 'meal' && !isExtraMeal && MANDATORY_MEAL_SLOTS.includes(String(slotClave || '').toLowerCase());
     const isBreakLap = tipo === 'break' || tipo === 'nap';
 
     return {
@@ -5582,6 +5596,7 @@ function enrichMealBreakRow(row, _settings = null) {
         creado_en: serializeAgendaDateTime(row.creado_en),
         actualizado_en: serializeAgendaDateTime(row.actualizado_en),
         isMandatoryMeal,
+        isExtraMeal,
         isBreakLap,
         countsAsBreak: isBreakLap,
         isScheduledTemplate: Boolean(row.isScheduledTemplate),
@@ -6107,7 +6122,8 @@ function buildMealBreakSummaryForDate(items = [], fecha = '') {
         if (i.isCarryOverFromPreviousDay === true && (i.fechaOriginal || i.fecha) !== cleanDate) return false;
         return i.fecha === cleanDate;
     });
-    const mealItems = dayItems.filter((i) => i.tipo === 'meal');
+    const mealItems = dayItems.filter((i) => i.tipo === 'meal' && !isExtraMealSlot(i.slot_clave));
+    const extraMealItems = dayItems.filter((i) => i.tipo === 'meal' && isExtraMealSlot(i.slot_clave));
     const mealsCompleted = mealItems.filter((i) => i.estado === 'completado').length;
     const activeBreaks = dayItems.filter((i) => i.tipo === 'break' && !MEAL_BREAK_SKIPPED_STATUSES.has(i.estado) && !i.paused);
     const activeNaps = dayItems.filter((i) => i.tipo === 'nap' && !MEAL_BREAK_SKIPPED_STATUSES.has(i.estado) && !i.paused);
@@ -6118,6 +6134,8 @@ function buildMealBreakSummaryForDate(items = [], fecha = '') {
         fecha: cleanDate,
         mealsTotal: Math.max(3, mealItems.length),
         mealsCompleted,
+        extraMealsCount: extraMealItems.filter((i) => !MEAL_BREAK_SKIPPED_STATUSES.has(i.estado)).length,
+        extraMealsCompleted: extraMealItems.filter((i) => i.estado === 'completado').length,
         breaksOnlyCount: activeBreaks.length,
         napsCount: activeNaps.length,
         breaksCount: allActiveBreakLaps.length,
@@ -6346,7 +6364,8 @@ function findWorkoutAndAgendaConflicts({
                 estado: mState,
                 categoria: 'personal',
                 conflictSource: mTipo,
-                isMandatoryMeal: mTipo === 'meal',
+                isMandatoryMeal: mTipo === 'meal' && !isExtraMealSlot(m.slot_clave || m.slot),
+                isExtraMeal: mTipo === 'meal' && isExtraMealSlot(m.slot_clave || m.slot),
                 isBreakLap: mTipo !== 'meal',
                 countsAsBreak: mTipo !== 'meal',
                 isScheduledTemplate: Boolean(m.isScheduledTemplate)
@@ -6692,6 +6711,7 @@ async function queryAgendaWindowRows(queryFn, minDateIso, maxDateIso) {
         `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                 TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                 COALESCE(tipo, 'evento') AS tipo,
+                COALESCE(es_flexible, 0) AS es_flexible,
                 COALESCE(categoria, 'personal') AS categoria,
                 materia_id, materia_nombre,
                 COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -6713,17 +6733,25 @@ function isAgendaItemOverdue(item, nowDate = new Date(), timeZone = 'America/Mon
     const fecha = item.fecha instanceof Date
         ? item.fecha.toISOString().slice(0, 10)
         : String(item.fecha || '').trim().slice(0, 10);
-    const hora = String(item.hora || '').trim().slice(0, 5);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(hora)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
         return false;
     }
+    const hora = String(item.hora || '').trim().slice(0, 5);
     const tz = validateTimeZoneName(timeZone, 'America/Monterrey') || 'America/Monterrey';
+    const nowDt = nowDate instanceof Date ? nowDate : new Date(nowDate ?? Date.now());
+    const nowMs = nowDt.getTime();
+    if (!Number.isFinite(nowMs)) return false;
+
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(hora)) {
+        const isFlex = Number(item.es_flexible) === 1 || item.es_flexible === true || item.esFlexible === true;
+        if (!isFlex) return false;
+        const todayIso = getLocalNowParts(tz, nowDt).dateStr;
+        return Boolean(/^\d{4}-\d{2}-\d{2}$/.test(todayIso) && fecha < todayIso);
+    }
     const startMs = zonedDateTimeToUtcMs(fecha, hora, tz, 0);
     if (!Number.isFinite(startMs)) return false;
     const durMin = Number(item.duracion_min) > 0 ? Number(item.duracion_min) : 0;
     const endMs = startMs + durMin * 60000;
-    const nowMs = (nowDate instanceof Date ? nowDate : new Date(nowDate ?? Date.now())).getTime();
-    if (!Number.isFinite(nowMs)) return false;
     return nowMs > endMs;
 }
 
@@ -6856,13 +6884,17 @@ function enrichAgendaRow(row, opts = null) {
         ? Number(row.duracion_original_min)
         : null;
     const mHora = /^([01]\d|2[0-3]):([0-5]\d)/.exec(String(row.hora || '').trim());
+    const normHora = mHora ? `${mHora[1]}:${mHora[2]}` : null;
     const endHora = durMin && mHora
         ? formatClockMinutesModServer(Number(mHora[1]) * 60 + Number(mHora[2]) + durMin)
         : null;
+    const esFlexible = (Number(row.es_flexible) === 1 || row.es_flexible === true || row.esFlexible === true) ? 1 : 0;
     const evalNow = opts && opts.nowDate ? opts.nowDate : new Date();
     const evalTz = (opts && opts.timeZone) ? opts.timeZone : (process.env.TZ || 'America/Monterrey');
     const enrichedObj = {
         ...row,
+        hora: normHora,
+        es_flexible: esFlexible,
         duracion_min: durMin,
         duracion_original_min: durOriginalMin,
         endHora,
@@ -7005,7 +7037,7 @@ async function findCurrentlyActiveSession(userId, { queryFn = dbQueryAsync, excl
 
     const agendaRows = await queryFn(
         `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque, TIME_FORMAT(hora, '%H:%i') AS hora,
-                actividad, tipo, categoria, estado, completada, duracion_min, en_progreso_desde
+                actividad, tipo, COALESCE(es_flexible, 0) AS es_flexible, categoria, estado, completada, duracion_min, en_progreso_desde
          FROM RegistrosAgenda
          WHERE estado = 'in_progress' AND completada = 0
          ORDER BY id ASC`
@@ -8271,6 +8303,11 @@ function normalizeAgendaItemFields(body = {}) {
     const tipo = body.tipo === undefined || body.tipo === null || body.tipo === ''
         ? 'evento'
         : String(body.tipo).trim().toLowerCase();
+    const rawFlex = body.es_flexible !== undefined ? body.es_flexible : body.esFlexible;
+    const esFlexibleValid = rawFlex === undefined || rawFlex === null || rawFlex === '' ||
+        typeof rawFlex === 'boolean' || rawFlex === 0 || rawFlex === 1 ||
+        rawFlex === '0' || rawFlex === '1' || rawFlex === 'true' || rawFlex === 'false';
+    const esFlexible = rawFlex === true || rawFlex === 1 || rawFlex === '1' || rawFlex === 'true';
     const categoria = body.categoria === undefined || body.categoria === null || body.categoria === ''
         ? 'personal'
         : String(body.categoria).trim().toLowerCase();
@@ -8294,6 +8331,8 @@ function normalizeAgendaItemFields(body = {}) {
         : '';
     return {
         tipo,
+        esFlexible,
+        esFlexibleValid,
         categoria,
         estado,
         recordatorioMin,
@@ -8365,22 +8404,33 @@ function resolveAgendaCourseLink(body = {}, categoria = 'personal', settings = n
 
 function validarDatosAgenda(body = {}) {
     const { fecha, hora } = body;
-    const { tipo, categoria, estado, recordatorioMin, duracionValid, materiaId, materiaNombre } = normalizeAgendaItemFields(body);
+    const { tipo, esFlexible, esFlexibleValid, categoria, estado, recordatorioMin, duracionValid, materiaId, materiaNombre } = normalizeAgendaItemFields(body);
+    const rawHoraStr = hora === undefined || hora === null ? '' : String(hora).trim();
     const bloque = body.bloque && BLOQUES_VALIDOS.has(body.bloque)
         ? body.bloque
         : (body.bloque === undefined || body.bloque === null || body.bloque === ''
-            ? inferAgendaBlockFromTimeServer(hora, categoria)
+            ? (esFlexible && !rawHoraStr
+                ? (categoria === 'universidad' ? 'escuela' : 'manana')
+                : inferAgendaBlockFromTimeServer(hora, categoria))
             : body.bloque);
     const actividadCompuesta = composeAgendaActividad(body);
 
+    if (!esFlexibleValid) {
+        return 'es_flexible must be a boolean.';
+    }
+    if (esFlexible && tipo !== 'tarea') {
+        return 'Flexible schedule (es_flexible) is only allowed for tasks (tipo: tarea).';
+    }
     if (!fecha || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
         return 'Date must use YYYY-MM-DD format.';
     }
     if (!bloque || !BLOQUES_VALIDOS.has(bloque)) {
         return 'Invalid day block.';
     }
-    if (!hora || !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(hora)) {
-        return 'Time must use HH:MM format.';
+    if (!(esFlexible && !rawHoraStr)) {
+        if (!hora || !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(hora)) {
+            return 'Time must use HH:MM format.';
+        }
     }
     if (!duracionValid) {
         return 'Duration must be empty or an integer between 5 and 720 minutes.';
@@ -8433,6 +8483,7 @@ app.get('/api/get-agenda', apiReadLimiter.middleware, requireAdmin, (req, res) =
         SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                COALESCE(tipo, 'evento') AS tipo,
+               COALESCE(es_flexible, 0) AS es_flexible,
                COALESCE(categoria, 'personal') AS categoria,
                materia_id,
                materia_nombre,
@@ -8552,7 +8603,10 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
 
     try {
         const { fecha, hora } = req.body;
-        const { tipo, categoria, estado, recordatorioMin, duracionMin } = normalizeAgendaItemFields(req.body);
+        const { tipo, esFlexible, categoria, estado, recordatorioMin, duracionMin } = normalizeAgendaItemFields(req.body);
+        const esFlexibleDb = esFlexible ? 1 : 0;
+        const rawHoraStr = typeof hora === 'string' ? hora.trim() : '';
+        const hasExplicitHora = /^([01]\d|2[0-3]):[0-5]\d/.test(rawHoraStr);
         const settingsForLang = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
         const uiLang = resolveRequestUiLang({ settings: settingsForLang, req });
         let courseLink = { error: null, materia_id: null, materia_nombre: null };
@@ -8563,9 +8617,12 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
             }
         }
 
+        const horaNormalizada = (esFlexible && !hasExplicitHora) ? null : rawHoraStr.slice(0, 5);
         const bloque = req.body.bloque && BLOQUES_VALIDOS.has(req.body.bloque)
             ? req.body.bloque
-            : inferAgendaBlockFromTimeServer(hora, categoria);
+            : (!horaNormalizada
+                ? (categoria === 'universidad' ? 'escuela' : 'manana')
+                : inferAgendaBlockFromTimeServer(horaNormalizada, categoria));
         let actividad = composeAgendaActividad(req.body);
         if (subcategoria === 'tarea_larga' && !actividad.startsWith('[Proyecto/Tarea Larga]')) {
             actividad = `[Proyecto/Tarea Larga] ${actividad}`.slice(0, 255);
@@ -8574,11 +8631,11 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         }
 
         const { titulo, descripcion } = splitAgendaTitleAndDescription(actividad, req.body.titulo, req.body.descripcion);
-        const horaNormalizada = hora.slice(0, 5);
         const completada = estado === 'done' ? 1 : 0;
         const nowActionDate = resolveActionNowDate(req.body, settingsForLang?.timezone);
         const enProgresoDesde = estado === 'in_progress' ? formatMySqlDateTime(nowActionDate) : null;
         const useNowOnStart = estado === 'in_progress' && (
+            !horaNormalizada ||
             req.body.useNowOnStart === true ||
             req.body.useNowOnStart === 'true' ||
             req.body.simulatedNow !== undefined ||
@@ -8678,33 +8735,35 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                     });
                     continue;
                 }
-                const check = findAgendaTimeConflict({
-                    fecha: occFecha,
-                    hora: occHora,
-                    duracion_min: duracionMin,
-                    estado: occEstado
-                }, simulatedRows);
-                if (check.conflict) {
-                    return { conflictItem: check.conflictingItem };
-                }
-                if (!isAgendaNonBlockingStatus(occEstado)) {
-                    const workoutCheck = findWorkoutAndAgendaConflicts({
+                if (occHora && HHMM_REGEX.test(occHora)) {
+                    const check = findAgendaTimeConflict({
                         fecha: occFecha,
-                        startMin: hhmmToMinutes(occHora),
-                        durationMin: duracionMin,
-                        agendaItems: [],
-                        workoutItems: effectiveWorkouts,
-                        mealBreakItems: effectiveMealBreaks,
-                        habitItems: effectiveHabits
-                    });
-                    if (workoutCheck.workoutConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        hora: occHora,
+                        duracion_min: duracionMin,
+                        estado: occEstado
+                    }, simulatedRows);
+                    if (check.conflict) {
+                        return { conflictItem: check.conflictingItem };
                     }
-                    if (workoutCheck.mealBreakConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
-                    }
-                    if (workoutCheck.habitConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.habitConflicts[0] };
+                    if (!isAgendaNonBlockingStatus(occEstado)) {
+                        const workoutCheck = findWorkoutAndAgendaConflicts({
+                            fecha: occFecha,
+                            startMin: hhmmToMinutes(occHora),
+                            durationMin: duracionMin,
+                            agendaItems: [],
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks,
+                            habitItems: effectiveHabits
+                        });
+                        if (workoutCheck.workoutConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        }
+                        if (workoutCheck.mealBreakConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.mealBreakConflicts[0] };
+                        }
+                        if (workoutCheck.habitConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.habitConflicts[0] };
+                        }
                     }
                 }
                 simulatedRows.push({
@@ -8720,8 +8779,8 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
             }
 
             const sql = `
-                INSERT INTO RegistrosAgenda (fecha, bloque, hora, actividad, tipo, categoria, estado, completada, recordatorio_min, en_progreso_desde, materia_id, materia_nombre, serie_id, duracion_min)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO RegistrosAgenda (fecha, bloque, hora, actividad, tipo, categoria, estado, completada, recordatorio_min, en_progreso_desde, materia_id, materia_nombre, serie_id, duracion_min, es_flexible)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
 
             let firstInsertId = null;
@@ -8747,7 +8806,8 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                     courseLink.materia_id,
                     courseLink.materia_nombre,
                     serieId,
-                    duracionMin
+                    duracionMin,
+                    esFlexibleDb
                 ]);
                 createdIds.push(result.insertId);
                 if (occ === 0 || occFecha === fecha) {
@@ -8784,9 +8844,9 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
         const { firstInsertId, createdIds } = insertOutcome;
         const startShiftRes = insertOutcome.startShiftResult || { shiftedCount: 0, shiftedItems: [], roundedNextHora: null, affectedScopes: [] };
         const finalItemFecha = targetDates[0] || fecha;
-        const finalItemHora = occ0Hora;
+        const finalItemHora = occ0Hora || null;
         const finalItemBloque = occ0Bloque;
-        const mHoraResp = /^([01]\d|2[0-3]):([0-5]\d)/.exec(finalItemHora);
+        const mHoraResp = finalItemHora ? /^([01]\d|2[0-3]):([0-5]\d)/.exec(finalItemHora) : null;
         const endHoraResp = duracionMin && mHoraResp
             ? formatClockMinutesModServer(Number(mHoraResp[1]) * 60 + Number(mHoraResp[2]) + duracionMin)
             : null;
@@ -8811,6 +8871,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
             roundedNextHora: startShiftRes.roundedNextHora,
             fecha: finalItemFecha,
             hora: finalItemHora,
+            es_flexible: esFlexibleDb,
             bloque: finalItemBloque,
             item: {
                 id: firstInsertId,
@@ -8822,6 +8883,7 @@ app.post('/api/insert-agenda', apiWriteLimiter.middleware, requireAdmin, require
                 titulo,
                 descripcion,
                 tipo,
+                es_flexible: esFlexibleDb,
                 categoria,
                 materia_id: courseLink.materia_id,
                 materia_nombre: courseLink.materia_nombre,
@@ -8880,7 +8942,10 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
     try {
         const { fecha, hora } = req.body;
         const hasExplicitDuracion = req.body.duracion_min !== undefined || req.body.durationMinutes !== undefined;
-        const { tipo, categoria, estado, recordatorioMin, duracionMin: parsedBodyDur } = normalizeAgendaItemFields(req.body);
+        const { tipo, esFlexible, categoria, estado, recordatorioMin, duracionMin: parsedBodyDur } = normalizeAgendaItemFields(req.body);
+        const esFlexibleDb = esFlexible ? 1 : 0;
+        const rawHoraStr = typeof hora === 'string' ? hora.trim() : '';
+        const hasExplicitHora = /^([01]\d|2[0-3]):[0-5]\d/.test(rawHoraStr);
         const enforcePreventBackdate = req.body.preventBackdate === true || req.body.preventBackdate === 'true';
         let cachedSettings = await loadUserSettings(req.user.id).catch(() => getDefaultUserSettings());
         const uiLang = resolveRequestUiLang({ settings: cachedSettings, req });
@@ -8889,6 +8954,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const existingRows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
                     bloque, recordatorio_min, duracion_min, duracion_original_min, materia_id, materia_nombre,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     completada, en_progreso_desde, hora_fin_real, serie_id
              FROM RegistrosAgenda
@@ -8941,12 +9007,14 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             }
         }
 
+        const horaNormalizada = (esFlexible && !hasExplicitHora) ? null : rawHoraStr.slice(0, 5);
         const bloque = req.body.bloque && BLOQUES_VALIDOS.has(req.body.bloque)
             ? req.body.bloque
-            : inferAgendaBlockFromTimeServer(hora, categoria);
+            : (!horaNormalizada
+                ? (categoria === 'universidad' ? 'escuela' : 'manana')
+                : inferAgendaBlockFromTimeServer(horaNormalizada, categoria));
         const actividad = composeAgendaActividad(req.body);
         const { titulo, descripcion } = splitAgendaTitleAndDescription(actividad, req.body.titulo, req.body.descripcion);
-        const horaNormalizada = hora.slice(0, 5);
         const completada = estado === 'done' ? 1 : 0;
         const tz = cachedSettings?.timezone || 'America/Monterrey';
         const nowActionDate = resolveActionNowDate(req.body, tz);
@@ -8959,7 +9027,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const isReopeningDone = prevEstado === 'done' && (estado === 'in_progress' || estado === 'todo');
         const userChangedScheduleOnEdit = (
             fecha !== sourceFecha ||
-            horaNormalizada !== existingHora ||
+            (horaNormalizada || '') !== existingHora ||
             (hasExplicitDuracion && Number(parsedBodyDur ?? -1) !== Number(existingDurParsed.value ?? -1))
         );
         const reopenSchedStartMs = isReopeningDone && /^\d{4}-\d{2}-\d{2}$/.test(sourceFecha) && HHMM_REGEX.test(existingHora)
@@ -8990,14 +9058,14 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             ? getLocalNowParts(tz, nowActionDate)
             : null;
         const effectiveFecha = useSmartReopenDominoUpd ? sourceFecha : (localNowUpd ? localNowUpd.dateStr : fecha);
-        const effectiveHora = useSmartReopenDominoUpd ? existingHora : (localNowUpd ? localNowUpd.hhmm : horaNormalizada);
+        const effectiveHora = useSmartReopenDominoUpd ? (existingHora || null) : (localNowUpd ? localNowUpd.hhmm : horaNormalizada);
         const effectiveBloque = useSmartReopenDominoUpd
             ? existingRow.bloque
             : (localNowUpd ? computePostponedAgendaBlock(effectiveHora, categoria) : bloque);
         const completionNowUpd = (prevEstado !== 'done' && estado === 'done')
-            ? resolveCompletionEffectiveNowDate(req.body, effectiveFecha, effectiveHora, cachedSettings)
+            ? resolveCompletionEffectiveNowDate(req.body, effectiveFecha, effectiveHora || '09:00', cachedSettings)
             : nowActionDate;
-        const exactTimingUpd = (prevEstado !== 'done' && estado === 'done' && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFecha) && HHMM_REGEX.test(effectiveHora))
+        const exactTimingUpd = (prevEstado !== 'done' && estado === 'done' && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFecha) && effectiveHora && HHMM_REGEX.test(effectiveHora))
             ? computeCompletedExactTiming({
                 startMs: zonedDateTimeToUtcMs(effectiveFecha, effectiveHora, tz, 0),
                 currentDurMin: duracionMin,
@@ -9047,7 +9115,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             })
             : { shouldApply: false };
 
-        const mHoraUpd = /^([01]\d|2[0-3]):([0-5]\d)/.exec(effectiveHora);
+        const mHoraUpd = effectiveHora ? /^([01]\d|2[0-3]):([0-5]\d)/.exec(effectiveHora) : null;
         const endHoraUpd = finalDuracionMin && mHoraUpd
             ? formatClockMinutesModServer(Number(mHoraUpd[1]) * 60 + Number(mHoraUpd[2]) + finalDuracionMin)
             : null;
@@ -9064,7 +9132,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                         return { activeSessionConflict: activeSession };
                     }
                 }
-                if (!isTransitioningToInProgress && !useSmartReopenDominoUpd) {
+                if (!isTransitioningToInProgress && !useSmartReopenDominoUpd && effectiveHora && HHMM_REGEX.test(effectiveHora)) {
                     const windowRows = await queryAgendaWindowRows(queryTx, effectiveFecha, effectiveFecha);
                     const conflictRes = findAgendaTimeConflict({
                         id,
@@ -9103,7 +9171,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
 
                 const sql = `
                     UPDATE RegistrosAgenda
-                    SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, hora_fin_real = ?, materia_id = ?, materia_nombre = ?, duracion_min = ?, duracion_original_min = ?
+                    SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, hora_fin_real = ?, materia_id = ?, materia_nombre = ?, duracion_min = ?, duracion_original_min = ?, es_flexible = ?
                     WHERE id = ?
                 `;
                 const result = await queryTx(sql, [
@@ -9122,6 +9190,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     courseLink.materia_nombre,
                     finalDuracionMin,
                     nextDurOriginalMin,
+                    esFlexibleDb,
                     id
                 ]);
                 if (!result || result.affectedRows === 0) {
@@ -9253,6 +9322,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     titulo,
                     descripcion,
                     tipo,
+                    es_flexible: esFlexibleDb,
                     categoria,
                     materia_id: courseLink.materia_id,
                     materia_nombre: courseLink.materia_nombre,
@@ -9272,6 +9342,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
         const candidateRows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
                     bloque, recordatorio_min, duracion_min, duracion_original_min, materia_id, materia_nombre,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     completada, en_progreso_desde, hora_fin_real, serie_id
              FROM RegistrosAgenda
@@ -9317,7 +9388,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
 
         const propagatedBloque = categoria === 'universidad'
             ? 'escuela'
-            : inferAgendaBlockFromTimeServer(horaNormalizada, 'personal');
+            : (!horaNormalizada ? 'manana' : inferAgendaBlockFromTimeServer(horaNormalizada, 'personal'));
 
         const plannedUpdates = futureRows.map((row) => {
             const rId = Number(row.id);
@@ -9364,31 +9435,33 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
             const simulatedRows = windowRows.filter((w) => !allMovingIds.includes(Number(w.id)));
 
             for (const plan of plannedUpdates) {
-                const check = findAgendaTimeConflict({
-                    id: plan.rId,
-                    excludeIds: allMovingIds,
-                    fecha: plan.targetFecha,
-                    hora: horaNormalizada,
-                    duracion_min: duracionMin,
-                    estado: plan.targetEstado
-                }, simulatedRows);
-                if (check.conflict) {
-                    return { conflictItem: check.conflictingItem };
-                }
-                if (!isAgendaNonBlockingStatus(plan.targetEstado)) {
-                    const workoutCheck = findWorkoutAndAgendaConflicts({
+                if (horaNormalizada && HHMM_REGEX.test(horaNormalizada)) {
+                    const check = findAgendaTimeConflict({
+                        id: plan.rId,
+                        excludeIds: allMovingIds,
                         fecha: plan.targetFecha,
-                        startMin: hhmmToMinutes(horaNormalizada),
-                        durationMin: duracionMin,
-                        agendaItems: [],
-                        workoutItems: effectiveWorkouts,
-                        mealBreakItems: effectiveMealBreaks
-                    });
-                    if (workoutCheck.workoutConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        hora: horaNormalizada,
+                        duracion_min: duracionMin,
+                        estado: plan.targetEstado
+                    }, simulatedRows);
+                    if (check.conflict) {
+                        return { conflictItem: check.conflictingItem };
                     }
-                    if (workoutCheck.mealBreakConflicts.length > 0) {
-                        return { conflictItem: workoutCheck.mealBreakConflicts[0] };
+                    if (!isAgendaNonBlockingStatus(plan.targetEstado)) {
+                        const workoutCheck = findWorkoutAndAgendaConflicts({
+                            fecha: plan.targetFecha,
+                            startMin: hhmmToMinutes(horaNormalizada),
+                            durationMin: duracionMin,
+                            agendaItems: [],
+                            workoutItems: effectiveWorkouts,
+                            mealBreakItems: effectiveMealBreaks
+                        });
+                        if (workoutCheck.workoutConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.workoutConflicts[0] };
+                        }
+                        if (workoutCheck.mealBreakConflicts.length > 0) {
+                            return { conflictItem: workoutCheck.mealBreakConflicts[0] };
+                        }
                     }
                 }
                 simulatedRows.push({
@@ -9405,7 +9478,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
 
             const updateSql = `
                 UPDATE RegistrosAgenda
-                SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, materia_id = ?, materia_nombre = ?, duracion_min = ?
+                SET fecha = ?, bloque = ?, hora = ?, actividad = ?, tipo = ?, categoria = ?, estado = ?, completada = ?, recordatorio_min = ?, en_progreso_desde = ?, materia_id = ?, materia_nombre = ?, duracion_min = ?, es_flexible = ?
                 WHERE id = ?
             `;
             const updatedIds = [];
@@ -9425,6 +9498,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                     courseLink.materia_id,
                     courseLink.materia_nombre,
                     duracionMin,
+                    esFlexibleDb,
                     plan.rId
                 ]);
 
@@ -9501,6 +9575,7 @@ app.put('/api/update-agenda/:id', apiWriteLimiter.middleware, requireAdmin, requ
                 titulo,
                 descripcion,
                 tipo,
+                es_flexible: esFlexibleDb,
                 categoria,
                 materia_id: courseLink.materia_id,
                 materia_nombre: courseLink.materia_nombre,
@@ -9542,6 +9617,7 @@ const handleAgendaToggleOrEstado = async (req, res) => {
         const prevRows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
                     bloque, categoria, actividad, duracion_min, duracion_original_min, completada,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     en_progreso_desde, hora_fin_real
              FROM RegistrosAgenda
@@ -9614,7 +9690,7 @@ const handleAgendaToggleOrEstado = async (req, res) => {
             : (localNowToggle ? computePostponedAgendaBlock(effectiveHora, prevRow.categoria || 'personal') : prevRow.bloque);
 
         const completionNowDate = (prevEstado !== 'done' && nextEstado === 'done')
-            ? resolveCompletionEffectiveNowDate(body, effectiveFecha, effectiveHora, cachedSettings)
+            ? resolveCompletionEffectiveNowDate(body, effectiveFecha, effectiveHora || '09:00', cachedSettings)
             : nowActionDate;
         const exactTiming = (prevEstado !== 'done' && nextEstado === 'done' && /^\d{4}-\d{2}-\d{2}$/.test(effectiveFecha) && HHMM_REGEX.test(effectiveHora))
             ? computeCompletedExactTiming({
@@ -9819,7 +9895,8 @@ const handleAgendaToggleOrEstado = async (req, res) => {
             completada: nextCompletada,
             estado: nextEstado,
             fecha: effectiveFecha,
-            hora: effectiveHora,
+            hora: effectiveHora || null,
+            es_flexible: Number(prevRow.es_flexible) ? 1 : 0,
             bloque: effectiveBloque,
             duracion_min: nextDurVal,
             duracion_original_min: nextDurOriginalVal,
@@ -9853,7 +9930,7 @@ app.post('/api/agenda/:id/extend', apiWriteLimiter.middleware, requireAdmin, req
         const uiLang = resolveRequestUiLang({ settings, req });
         const rows = await dbQueryAsync(
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(hora, '%H:%i') AS hora,
-                    bloque, actividad, tipo, categoria, materia_id, materia_nombre,
+                    bloque, actividad, tipo, COALESCE(es_flexible, 0) AS es_flexible, categoria, materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
                     completada, recordatorio_min, duracion_min, duracion_original_min, en_progreso_desde, hora_fin_real, serie_id
              FROM RegistrosAgenda
@@ -10010,6 +10087,7 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                     TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                     COALESCE(tipo, 'evento') AS tipo,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -10036,7 +10114,45 @@ app.patch('/api/postpone-agenda/:id', apiWriteLimiter.middleware, requireAdmin, 
             : null;
         const actionNow = resolveActionNowDate(body, settings.timezone);
         const itemWasOverdue = isAgendaItemOverdue(currentRow, actionNow, settings.timezone);
+        const isFlexNoTime = !HHMM_REGEX.test(origHora);
         const isolatedMode = Boolean(reqNoCascade || reqFindNextFreeSlot || validTargetTime || (itemWasOverdue && body.noCascade !== false));
+
+        if (isFlexNoTime && !validTargetTime && !hasOffsetMinutes && !reqFindNextFreeSlot) {
+            const targetFlexFecha = validTargetDate || (hasValidDays ? shiftAgendaYmdDaysServer(origFecha, daysNum) : origFecha);
+            await dbQueryAsync(
+                'UPDATE RegistrosAgenda SET fecha = ?, estado = ?, completada = ?, en_progreso_desde = ? WHERE id = ?',
+                [targetFlexFecha, nextEstado, nextCompletada, nextEnProgresoDesde, id]
+            );
+            await clearAgendaReminders(dbQueryAsync, id, { userId: req.user.id });
+            const updatedFlexItem = enrichAgendaRow({
+                ...currentRow,
+                fecha: targetFlexFecha,
+                hora: null,
+                estado: nextEstado,
+                completada: nextCompletada,
+                en_progreso_desde: nextEnProgresoDesde
+            }, { nowDate: actionNow, timeZone: settings.timezone });
+            bumpSyncRevision('agenda');
+            return res.json({
+                ok: true,
+                message: 'Activity postponed successfully.',
+                id,
+                previousFecha: origFecha,
+                previousHora: null,
+                fecha: targetFlexFecha,
+                newFecha: targetFlexFecha,
+                hora: null,
+                newHora: null,
+                crossedMidnight: Boolean(targetFlexFecha && origFecha && targetFlexFecha > origFecha),
+                bloque: currentRow.bloque,
+                estado: nextEstado,
+                completada: nextCompletada,
+                noCascade: true,
+                cascadedCount: 0,
+                cascadedItems: [],
+                item: updatedFlexItem
+            });
+        }
 
         if (isolatedMode) {
             let desiredFecha = origFecha;
@@ -11423,12 +11539,33 @@ app.post('/api/workout/save-day', apiWriteLimiter.middleware, requireAdmin, requ
         const rawDur = body.duracion_programada_min !== undefined
             ? body.duracion_programada_min
             : (body.duracionMin !== undefined ? body.duracionMin : body.duracion_min);
+        const rawHoraFin = body.hora_fin !== undefined
+            ? body.hora_fin
+            : (body.horaFin !== undefined ? body.horaFin : body.endTime);
         let duracionMin = defaultDur;
         if (rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== '') {
             if (typeof rawDur === 'boolean' || !Number.isInteger(Number(rawDur)) || Number(rawDur) < 10 || Number(rawDur) > 300) {
                 return res.status(400).send('duracion_programada_min must be an integer between 10 and 300.');
             }
             duracionMin = Number(rawDur);
+        } else if (rawHoraFin !== undefined && rawHoraFin !== null && String(rawHoraFin).trim() !== '') {
+            if (typeof rawHoraFin === 'boolean') {
+                return res.status(400).send('hora_fin must use HH:MM or HH:MM:SS format.');
+            }
+            const endTimeInfo = normalizeWorkoutTimeInput(rawHoraFin);
+            if (!endTimeInfo) {
+                return res.status(400).send('hora_fin must use HH:MM or HH:MM:SS format.');
+            }
+            const startMin = hhmmToMinutes(timeInfo.hhmm);
+            const endMin = hhmmToMinutes(endTimeInfo.hhmm);
+            if (endMin <= startMin) {
+                return res.status(400).send('End time (hora_fin) must be after start time within the same day.');
+            }
+            const calcDur = endMin - startMin;
+            if (!Number.isInteger(calcDur) || calcDur < 10 || calcDur > 300) {
+                return res.status(400).send('duracion_programada_min must be an integer between 10 and 300.');
+            }
+            duracionMin = calcDur;
         }
 
         let existingRow = null;
@@ -12603,13 +12740,14 @@ async function executeMealBreakSaveOrPostpone({
         });
         const effectiveHabits = await queryEffectiveHabitWindow(queryTx, userId, targetFecha, targetFecha, settings);
 
-        const excludeVirtualId = cleanSlotClave
-            ? (targetTipo === 'meal' ? `meal:${targetFecha}:${cleanSlotClave}` : `brk:${targetFecha}:${cleanSlotClave}`)
+        const effectiveExcludeSlot = cleanSlotClave && !isExtraMealSlot(cleanSlotClave) ? cleanSlotClave : null;
+        const excludeVirtualId = effectiveExcludeSlot
+            ? (targetTipo === 'meal' ? `meal:${targetFecha}:${effectiveExcludeSlot}` : `brk:${targetFecha}:${effectiveExcludeSlot}`)
             : null;
         const filteredMealsBreaks = effectiveMealBreaks.filter((m) => {
             if (existingId && Number(m.id) === existingId) return false;
             if (excludeVirtualId && String(m.id) === excludeVirtualId) return false;
-            if (cleanSlotClave && (!previousFecha || previousFecha === targetFecha) && m.fecha === targetFecha && String(m.slot_clave || '').toLowerCase() === cleanSlotClave.toLowerCase()) {
+            if (effectiveExcludeSlot && (!previousFecha || previousFecha === targetFecha) && m.fecha === targetFecha && String(m.slot_clave || '').toLowerCase() === effectiveExcludeSlot.toLowerCase()) {
                 return false;
             }
             return true;
@@ -12624,7 +12762,7 @@ async function executeMealBreakSaveOrPostpone({
             mealBreakItems: filteredMealsBreaks,
             habitItems: effectiveHabits,
             excludeMealBreakId: existingId,
-            excludeMealSlot: cleanSlotClave
+            excludeMealSlot: effectiveExcludeSlot
         });
 
         if (conflictResult.mealBreakConflicts.length > 0) {
@@ -12680,7 +12818,7 @@ async function executeMealBreakSaveOrPostpone({
                 workoutItems: effectiveWorkouts,
                 mealBreakItems: filteredMealsBreaks,
                 excludeMealBreakId: existingId,
-                excludeMealSlot: cleanSlotClave
+                excludeMealSlot: effectiveExcludeSlot
             });
 
             if (!conflictResolution || conflictResolution === 'ask') {
@@ -12698,7 +12836,7 @@ async function executeMealBreakSaveOrPostpone({
             }
 
             if (conflictResolution === 'keep_agenda') {
-                if (skipBreakOnKeepAgenda && targetTipo !== 'meal') {
+                if (skipBreakOnKeepAgenda && !isMandatoryMealRow(targetTipo, cleanSlotClave)) {
                     const skippedPayload = {
                         usuario_id: userId,
                         fecha: targetFecha,
@@ -13097,15 +13235,25 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
         ? body.slot_clave.trim().slice(0, 48)
         : (typeof body.slot === 'string' && body.slot.trim() ? body.slot.trim().slice(0, 48) : null);
 
+    const isExtraMealReq = body.isExtraMeal === true || body.isExtraMeal === 'true' || body.isExtraMeal === 1 ||
+        body.is_extra_meal === true || body.is_extra_meal === 'true' || body.is_extra_meal === 1 ||
+        isExtraMealSlot(slotClave);
+
     if (rawTipo === 'meal') {
         const cleanSlot = String(slotClave || '').trim().toLowerCase();
-        if (!MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
-            return res.status(400).send('Mandatory meals require slot_clave: breakfast, lunch, or dinner.');
+        if (isExtraMealReq) {
+            slotClave = (cleanSlot.startsWith('extra:') && cleanSlot.length > 6)
+                ? slotClave.trim().slice(0, 48)
+                : 'extra_meal';
+        } else {
+            if (!MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+                return res.status(400).send('Mandatory meals require slot_clave: breakfast, lunch, or dinner.');
+            }
+            slotClave = cleanSlot;
         }
-        slotClave = cleanSlot;
     }
 
-    const defaultTitulo = rawTipo === 'meal' ? 'Comida' : (rawTipo === 'nap' ? 'Siesta' : 'Break');
+    const defaultTitulo = rawTipo === 'meal' ? (isExtraMealReq ? 'Colación / Extra' : 'Comida') : (rawTipo === 'nap' ? 'Siesta' : 'Break');
     const titulo = typeof body.titulo === 'string' && body.titulo.trim()
         ? body.titulo.replace(/\s+/g, ' ').trim().slice(0, 120)
         : defaultTitulo;
@@ -13118,7 +13266,7 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
         }
     }
 
-    if (body.estado && String(body.estado).trim().toLowerCase() === 'omitido' && rawTipo === 'meal') {
+    if (body.estado && String(body.estado).trim().toLowerCase() === 'omitido' && rawTipo === 'meal' && !isExtraMealReq) {
         return res.status(400).send('The 3 daily mandatory meals cannot be skipped.');
     }
 
@@ -13147,13 +13295,13 @@ app.post('/api/meals-breaks/save-day', apiWriteLimiter.middleware, requireAdmin,
                 existingRow = found[0];
             }
         }
-        if (!existingRow && slotClave) {
+        if (!existingRow && slotClave && !isExtraMealSlot(slotClave)) {
             const dayRows = await queryMealBreakRangeRows(dbQueryAsync, req.user.id, fecha, fecha);
             existingRow = dayRows.find((r) => String(r.slot_clave || '').trim().toLowerCase() === slotClave.toLowerCase()) || null;
         }
 
         const prevEstado = existingRow ? String(existingRow.estado || 'programado').toLowerCase() : 'programado';
-        const nextEstado = prevEstado === 'omitido' && rawTipo !== 'meal' ? 'programado' : prevEstado;
+        const nextEstado = prevEstado === 'omitido' && !isMandatoryMealRow(rawTipo, slotClave) ? 'programado' : prevEstado;
 
         const outcome = await executeMealBreakSaveOrPostpone({
             userId: req.user.id,
@@ -13728,7 +13876,7 @@ app.post('/api/meals-breaks/:id/postpone', apiWriteLimiter.middleware, requireAd
             }
             duracionMin = durRes.duracion_min;
         }
-        const nextEstado = prevEstado === 'omitido' && row.tipo !== 'meal' ? 'programado' : prevEstado;
+        const nextEstado = prevEstado === 'omitido' && !isMandatoryMealRow(row, row.slot_clave || resolved.slotClave) ? 'programado' : prevEstado;
         const updatedRealStartSql = prevEstado === 'en_progreso'
             ? formatMySqlDateTime(new Date(zonedDateTimeToUtcMs(nextTargetFecha, nextTimeInfo.hhmm, settings?.timezone || 'America/Monterrey', 0)))
             : undefined;
@@ -13775,7 +13923,7 @@ const handleMealBreakSkip = async (req, res) => {
 
         const row = resolved.row;
         const cleanSlot = String(row.slot_clave || resolved.slotClave || '').trim().toLowerCase();
-        if (row.tipo === 'meal' || MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+        if (isMandatoryMealRow(row, cleanSlot)) {
             return res.status(400).json({
                 error: 'The 3 daily mandatory meals (Desayuno, Comida, Cena) cannot be skipped — you can only reschedule or postpone them.',
                 message: 'The 3 daily mandatory meals (Desayuno, Comida, Cena) cannot be skipped — you can only reschedule or postpone them.',
@@ -13846,7 +13994,7 @@ app.delete('/api/meals-breaks/:id', apiWriteLimiter.middleware, requireAdmin, as
         }
         const row = rows[0];
         const cleanSlot = String(row.slot_clave || '').trim().toLowerCase();
-        if (row.tipo === 'meal' || MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+        if (isMandatoryMealRow(row, cleanSlot)) {
             return res.status(400).json({
                 error: 'The 3 daily mandatory meals cannot be deleted.',
                 message: 'The 3 daily mandatory meals cannot be deleted.',
@@ -18206,6 +18354,21 @@ function sanitizeWorkoutSchedule(rawSchedule, defaultDurationMin = 60) {
 }
 
 const MANDATORY_MEAL_SLOTS = ['breakfast', 'lunch', 'dinner'];
+function isExtraMealSlot(slotClave) {
+    const s = String(slotClave || '').trim().toLowerCase();
+    return s === 'extra' || s === 'extra_meal' || s.startsWith('extra:') || s.startsWith('extra_');
+}
+function isMandatoryMealRow(rowOrTipo, rawSlotClave = null) {
+    const tipo = typeof rowOrTipo === 'object' && rowOrTipo !== null
+        ? String(rowOrTipo.tipo || '').trim().toLowerCase()
+        : String(rowOrTipo || '').trim().toLowerCase();
+    const slot = typeof rowOrTipo === 'object' && rowOrTipo !== null
+        ? String(rowOrTipo.slot_clave ?? rowOrTipo.slot ?? rawSlotClave ?? '').trim().toLowerCase()
+        : String(rawSlotClave || '').trim().toLowerCase();
+    if (tipo !== 'meal') return false;
+    if (isExtraMealSlot(slot)) return false;
+    return MANDATORY_MEAL_SLOTS.includes(slot) || !slot;
+}
 const DEFAULT_MANDATORY_MEALS_SCHEDULE = [
     { slot: 'breakfast', titulo: 'Desayuno', hora: '08:30', duracionMin: 40 },
     { slot: 'lunch', titulo: 'Comida', hora: '14:00', duracionMin: 50 },
@@ -20327,6 +20490,7 @@ async function runAutoPostponeOverdueAgendaItems({
                 `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                         TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                         COALESCE(tipo, 'evento') AS tipo,
+                        COALESCE(es_flexible, 0) AS es_flexible,
                         COALESCE(categoria, 'personal') AS categoria,
                         materia_id, materia_nombre,
                         COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -20340,6 +20504,7 @@ async function runAutoPostponeOverdueAgendaItems({
                 `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                         TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                         COALESCE(tipo, 'evento') AS tipo,
+                        COALESCE(es_flexible, 0) AS es_flexible,
                         COALESCE(categoria, 'personal') AS categoria,
                         materia_id, materia_nombre,
                         COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -21054,6 +21219,7 @@ function evaluateMealBreakReminders({
                 type: 'meals',
                 itemStatus: estado === 'en_progreso' ? 'en_progreso' : 'programado',
                 mealKind: item.tipo,
+                isExtraMeal: Boolean(item.isExtraMeal || isExtraMealSlot(item.slot_clave)),
                 mealStage: 'ended',
                 endHora: endHHMM,
                 refId: numericId,
@@ -21076,6 +21242,7 @@ function evaluateMealBreakReminders({
                 type: 'meals',
                 itemStatus: estado === 'en_progreso' ? 'en_progreso' : 'programado',
                 mealKind: item.tipo,
+                isExtraMeal: Boolean(item.isExtraMeal || isExtraMealSlot(item.slot_clave)),
                 mealStage: 'ending',
                 leadMin,
                 endHora: endHHMM,
@@ -21107,6 +21274,7 @@ function evaluateMealBreakReminders({
                     type: 'meals',
                     itemStatus: 'programado',
                     mealKind: item.tipo,
+                    isExtraMeal: Boolean(item.isExtraMeal || isExtraMealSlot(item.slot_clave)),
                     mealStage: 'pre',
                     refId: numericId,
                     mealTargetId,
@@ -21131,6 +21299,7 @@ function evaluateMealBreakReminders({
                     type: 'meals',
                     itemStatus: 'programado',
                     mealKind: item.tipo,
+                    isExtraMeal: Boolean(item.isExtraMeal || isExtraMealSlot(item.slot_clave)),
                     mealStage: 'start',
                     refId: numericId,
                     mealTargetId,
@@ -21414,7 +21583,7 @@ function computeCandidateReminders({
                     { id: dActs.start, action: dActs.start, label: tServer(uiLang, 'action.start_now') },
                     { id: 'snooze_default', action: 'snooze', label: tServer(uiLang, 'action.snooze_xm', { minutes: snoozeMin }), minutes: snoozeMin }
                 );
-                if (item.type === 'meals' && item.mealKind === 'meal') {
+                if (item.type === 'meals' && item.mealKind === 'meal' && !item.isExtraMeal) {
                     actions.push(
                         { id: dActs.complete, action: dActs.complete, label: tServer(uiLang, 'action.complete') },
                         { id: 'ack', action: 'ack', label: tServer(uiLang, 'action.ok') }
@@ -21657,7 +21826,8 @@ function computeCandidateReminders({
             if (offsets.length === 0) return;
 
             const itemDate = item.fecha ? String(item.fecha).slice(0, 10) : dateStr;
-            const itemTime = String(item.hora || '09:00').slice(0, 5);
+            const itemTime = String(item.hora || '').trim().slice(0, 5);
+            if (!HHMM_REGEX.test(itemTime)) return;
             const eventStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
             const parsedItemDur = parseAgendaDurationMin(item.duracion_min);
             const itemDurMin = parsedItemDur.valid ? parsedItemDur.value : null;
@@ -21756,7 +21926,9 @@ function computeCandidateReminders({
             if (item.recordatorio_min !== null && item.recordatorio_min !== undefined && Number(item.recordatorio_min) < 0) continue;
 
             const itemDate = item.fecha ? String(item.fecha).slice(0, 10) : dateStr;
-            const itemTime = String(item.hora || '09:00').slice(0, 5);
+            const rawItemTime = String(item.hora || '').trim().slice(0, 5);
+            if (!HHMM_REGEX.test(rawItemTime) && !(estado === 'in_progress' && item.en_progreso_desde)) continue;
+            const itemTime = HHMM_REGEX.test(rawItemTime) ? rawItemTime : '09:00';
             const schedStartMs = zonedDateTimeToUtcMs(itemDate, itemTime, evalTz, 0);
             let eventStartMs = schedStartMs;
             if (estado === 'in_progress' && item.en_progreso_desde) {
@@ -22881,6 +23053,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                     TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                     COALESCE(tipo, 'evento') AS tipo,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -22894,6 +23067,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                     TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                     COALESCE(tipo, 'evento') AS tipo,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -22907,6 +23081,7 @@ async function evaluateAndDispatchUserReminders(user, { dispatchPush = true, req
             `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                     TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                     COALESCE(tipo, 'evento') AS tipo,
+                    COALESCE(es_flexible, 0) AS es_flexible,
                     COALESCE(categoria, 'personal') AS categoria,
                     materia_id, materia_nombre,
                     COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -24908,6 +25083,7 @@ async function rescheduleAgendaItemOnSnooze({ userId, key, type, refId, safeMins
         `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                 TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                 COALESCE(tipo, 'evento') AS tipo,
+                COALESCE(es_flexible, 0) AS es_flexible,
                 COALESCE(categoria, 'personal') AS categoria,
                 materia_id, materia_nombre,
                 COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,
@@ -25901,7 +26077,7 @@ async function executeMealBreakReminderAction({
 
     if (action === 'skip_meal' || action === 'skip') {
         const cleanSlot = String(slotKey || '').trim().toLowerCase();
-        if (row.tipo === 'meal' || MANDATORY_MEAL_SLOTS.includes(cleanSlot)) {
+        if (isMandatoryMealRow(row, cleanSlot)) {
             const msg = tServer(uiLang, 'meals.error_cannot_skip_mandatory');
             return {
                 status: 400,
@@ -26233,6 +26409,7 @@ async function executeAgendaReminderAction({
         `SELECT id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, bloque,
                 TIME_FORMAT(hora, '%H:%i') AS hora, actividad,
                 COALESCE(tipo, 'evento') AS tipo,
+                COALESCE(es_flexible, 0) AS es_flexible,
                 COALESCE(categoria, 'personal') AS categoria,
                 duracion_min, duracion_original_min, completada,
                 COALESCE(estado, CASE WHEN completada = 1 THEN 'done' ELSE 'todo' END) AS estado,

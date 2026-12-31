@@ -2342,6 +2342,45 @@
         ['Resume in progress', 'Reanudar en progreso'],
         ['Return to To Do', 'Volver a Por hacer'],
         ['Could not reopen block.', 'No se pudo reabrir el bloque.'],
+        ['🍽️ Meal (Mandatory or Extra)', '🍽️ Comida (Obligatoria o Extra)'],
+        ['🏋️ Workout (Training)', '🏋️ Entrenamiento (Workout)'],
+        ['🌱 Habit (Fixed or Flexible)', '🌱 Hábito (Fijo o Flexible)'],
+        ['Meal slot:', 'Ranura de comida:'],
+        ['🍳 Breakfast (Mandatory)', '🍳 Desayuno (Obligatoria)'],
+        ['🍲 Lunch (Mandatory)', '🍲 Comida (Obligatoria)'],
+        ['🍽️ Dinner (Mandatory)', '🍽️ Cena (Obligatoria)'],
+        ['🥪 Extra Meal / Snack', '🥪 Comida extra / Colación'],
+        ['Breakfast', 'Desayuno'],
+        ['Lunch', 'Comida'],
+        ['Dinner', 'Cena'],
+        ['Extra Meal / Snack', 'Colación / Snack'],
+        ['Strength / Weights', 'Fuerza / Pesas'],
+        ['Core & Back', 'Core y Espalda'],
+        ['Full Body', 'Cuerpo completo'],
+        ['Read a Book', 'Leer'],
+        ['Study Duolingo', 'Estudiar Duolingo'],
+        ['Meditate', 'Meditar'],
+        ['Practice Languages', 'Practicar Idiomas'],
+        ['Stretch', 'Estirar'],
+        ['🕒 Flexible schedule (no fixed time)', '🕒 Horario flexible (sin hora fija)'],
+        ['Save Meal', 'Guardar Comida'],
+        ['Save Workout', 'Guardar Entrenamiento'],
+        ['Meal saved to your day!', '¡Comida guardada en tu día!'],
+        ['Extra meal / snack added to your day!', '¡Comida extra / colación agregada a tu día!'],
+        ['Workout added to your day!', '¡Entrenamiento agregado a tu día!'],
+        ['🥪 Extra / Snack', '🥪 Extra / Colación'],
+        ['🥪 Meal · Extra', '🥪 Comida · Extra'],
+        ['🕒 Flexible Today (Anytime)', '🕒 Flexibles del día (Sin hora fija)'],
+        ['🕒 Flexible', '🕒 Flexible'],
+        ['+ Flexible', '+ Flexible'],
+        ['🕒 Flex', '🕒 Flex'],
+        ['Skipped for today.', 'Omitido por hoy.'],
+        ['Please fill in habit title and start date.', 'Por favor completa el nombre y la fecha de inicio del hábito.'],
+        ['Please enter a valid start time or enable flexible schedule.', 'Ingresa una hora de inicio válida o activa el horario flexible.'],
+        ['Habit duration must be between 5 and 360 minutes.', 'La duración del hábito debe ser entre 5 y 360 minutos.'],
+        ['Goal days must be between 1 and 3650.', 'La meta en días debe ser entre 1 y 3650.'],
+        ['🌱 Plant', '🌱 Planta'],
+        ['📚 Books', '📚 Libros'],
         ['☕ Break / Recharge (Rest / YouTube)', '☕ Break / Despeje (Descanso / YouTube)'],
         ['💤 Scheduled Nap (Counts as Break)', '💤 Siesta programada (Cuenta como Break)'],
         ['Chilling / Rest', 'Descanso / Chilling'],
@@ -3584,12 +3623,16 @@
                         }
                     }
                 }
-                var plannerWdBtns = rootEl.querySelectorAll('.agenda-weekday-btn[data-weekday]');
+                var plannerWdBtns = rootEl.querySelectorAll('.agenda-weekday-btn[data-weekday], .agenda-weekday-btn[data-habit-weekday]');
                 for (var pIdx = 0; pIdx < plannerWdBtns.length; pIdx++) {
                     var pBtn = plannerWdBtns[pIdx];
-                    var wdNum = Number(pBtn.getAttribute('data-weekday'));
-                    if (wdNum >= 1 && wdNum <= 7 && pBtn.textContent !== wdList[wdNum - 1]) {
-                        pBtn.textContent = wdList[wdNum - 1];
+                    var rawWd = pBtn.hasAttribute('data-habit-weekday')
+                        ? pBtn.getAttribute('data-habit-weekday')
+                        : pBtn.getAttribute('data-weekday');
+                    var wdNum = Number(rawWd);
+                    var wdIdx = wdNum === 0 ? 6 : (wdNum >= 1 && wdNum <= 7 ? wdNum - 1 : -1);
+                    if (wdIdx >= 0 && wdIdx < 7 && pBtn.textContent !== wdList[wdIdx]) {
+                        pBtn.textContent = wdList[wdIdx];
                     }
                 }
             }

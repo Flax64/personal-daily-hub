@@ -5952,4 +5952,261 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         assert.strictEqual(agendaInserts.find((x) => x.id === idC).hora, '17:00');
         assert.strictEqual(tz, 'America/Monterrey');
     });
+
+    it('Agenda ampliada: tareas flexibles (es_flexible), comida extra opcional y workout con hora_fin', async () => {
+        const tz = 'America/Monterrey';
+        const dFlex = '2028-04-10';
+        const backupAgenda = agendaInserts.map((x) => ({ ...x }));
+        const backupMealBreak = mealBreakInserts.map((x) => ({ ...x }));
+        const backupWorkout = workoutInserts.map((x) => ({ ...x }));
+
+        try {
+            agendaInserts.length = 0;
+            mealBreakInserts.length = 0;
+            workoutInserts.length = 0;
+
+            // 1. Validación estricta: hora vacía SIN es_flexible sigue devolviendo 400
+            const noFlexErr = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'flex-err-1' },
+                body: { fecha: dFlex, bloque: 'manana', hora: '', titulo: 'Sin hora', tipo: 'tarea', categoria: 'personal' }
+            });
+            assert.strictEqual(noFlexErr.status, 400);
+            assert.match(noFlexErr.body, /HH:MM/);
+
+            // es_flexible en tipo 'evento' debe devolver 400
+            const eventFlexErr = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'flex-err-2' },
+                body: { fecha: dFlex, hora: '', es_flexible: true, titulo: 'Evento flex', tipo: 'evento', categoria: 'personal' }
+            });
+            assert.strictEqual(eventFlexErr.status, 400);
+
+            // 2. Crear tarea flexible -> 201 con hora: null, es_flexible: 1
+            const flexRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'flex-ok-1' },
+                body: {
+                    fecha: dFlex,
+                    hora: '',
+                    es_flexible: true,
+                    titulo: 'Organizar apuntes flex',
+                    tipo: 'tarea',
+                    categoria: 'universidad',
+                    duracion_min: 30
+                }
+            });
+            assert.strictEqual(flexRes.status, 201, flexRes.body);
+            const flexItem = JSON.parse(flexRes.body).item;
+            assert.strictEqual(flexItem.hora, null);
+            assert.strictEqual(flexItem.es_flexible, 1);
+
+            // 3. No choca con tareas con hora fija del mismo día (ni a las 00:00 ni a las 10:15)
+            const fixedRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'flex-peer-1' },
+                body: {
+                    fecha: dFlex,
+                    bloque: 'manana',
+                    hora: '10:15',
+                    duracion_min: 30,
+                    titulo: 'Tarea fija colisionadora',
+                    tipo: 'tarea',
+                    categoria: 'personal'
+                }
+            });
+            assert.strictEqual(fixedRes.status, 201);
+            const fixedId = JSON.parse(fixedRes.body).item.id;
+
+            // isOverdue en mismo día = false, día siguiente = true
+            const sameDayGet = JSON.parse((await request({
+                port,
+                reqPath: `/api/get-agenda?begin=${dFlex}&end=${dFlex}&simulatedNow=${encodeURIComponent(`${dFlex}T23:55:00`)}`,
+                headers: { Cookie: adminCookie }
+            })).body);
+            assert.strictEqual(sameDayGet.find((i) => i.id === flexItem.id).isOverdue, false);
+
+            const nextDayGet = JSON.parse((await request({
+                port,
+                reqPath: `/api/get-agenda?begin=${dFlex}&end=${dFlex}&simulatedNow=${encodeURIComponent('2028-04-11T08:00:00')}`,
+                headers: { Cookie: adminCookie }
+            })).body);
+            assert.strictEqual(nextDayGet.find((i) => i.id === flexItem.id).isOverdue, true);
+
+            // 4. Pasar tarea flexible a in_progress -> ancla hora actual y corre dominó (10:00 + 30m choca con 10:15 -> mueve a 10:30)
+            const startFlexRes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${flexItem.id}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'in_progress', simulatedNow: `${dFlex}T10:00:00` }
+            });
+            assert.strictEqual(startFlexRes.status, 200, startFlexRes.body);
+            const startFlexJson = JSON.parse(startFlexRes.body);
+            assert.strictEqual(startFlexJson.hora, '10:00');
+            assert.strictEqual(startFlexJson.estado, 'in_progress');
+            assert.strictEqual(startFlexJson.shiftedCount, 1);
+            assert.strictEqual(agendaInserts.find((a) => a.id === fixedId).hora, '10:30');
+
+            // Completar tarea flexible
+            const doneFlexRes = await request({
+                port,
+                method: 'PATCH',
+                reqPath: `/api/toggle-agenda/${flexItem.id}`,
+                headers: { Cookie: adminCookie },
+                body: { estado: 'done', simulatedNow: `${dFlex}T10:25:00` }
+            });
+            assert.strictEqual(doneFlexRes.status, 200);
+            assert.strictEqual(JSON.parse(doneFlexRes.body).estado, 'done');
+            assert.ok(JSON.parse(doneFlexRes.body).hora_fin_real);
+
+            // 5. Comida extra desde Agenda: se crea, participa en anti-empalmes, no altera X/3, permite skip y DELETE
+            const extraRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: dFlex,
+                    tipo: 'meal',
+                    isExtraMeal: true,
+                    titulo: 'Colación vespertina',
+                    hora_programada: '17:00',
+                    hora_fin: '17:30'
+                }
+            });
+            assert.strictEqual(extraRes.status, 201, extraRes.body);
+            const extraItem = JSON.parse(extraRes.body).item;
+            assert.strictEqual(extraItem.slot_clave, 'extra_meal');
+            assert.strictEqual(extraItem.isExtraMeal, true);
+            assert.strictEqual(extraItem.isMandatoryMeal, false);
+
+            // Summary conserva mealsTotal === 3
+            const mbSummaryRes = JSON.parse((await request({
+                port,
+                reqPath: `/api/get-meals-breaks?begin=${dFlex}&end=${dFlex}`,
+                headers: { Cookie: adminCookie }
+            })).body);
+            assert.strictEqual(mbSummaryRes.summary.mealsTotal, 3);
+            assert.strictEqual(mbSummaryRes.summary.extraMealsCount, 1);
+
+            // Empalme contra comida extra -> 409 MEAL_BREAK_TIME_CONFLICT
+            const clashExtraRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: {
+                    fecha: dFlex,
+                    tipo: 'break',
+                    titulo: 'Break choca extra',
+                    hora_programada: '17:10',
+                    hora_fin: '17:30'
+                }
+            });
+            assert.strictEqual(clashExtraRes.status, 409);
+            assert.strictEqual(JSON.parse(clashExtraRes.body).code, 'MEAL_BREAK_TIME_CONFLICT');
+
+            // Skip y DELETE permitidos en comida extra
+            const skipExtraRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${extraItem.id}/skip`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dFlex }
+            });
+            assert.strictEqual(skipExtraRes.status, 200);
+            assert.strictEqual(JSON.parse(skipExtraRes.body).item.estado, 'omitido');
+
+            const delExtraRes = await request({
+                port,
+                method: 'DELETE',
+                reqPath: `/api/meals-breaks/${extraItem.id}`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(delExtraRes.status, 200);
+
+            // Comidas obligatorias siguen protegidas (400 en skip y delete)
+            for (const slot of ['breakfast', 'lunch', 'dinner']) {
+                const sRes = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: `/api/meals-breaks/meal:${dFlex}:${slot}/skip`,
+                    headers: { Cookie: adminCookie },
+                    body: { fecha: dFlex }
+                });
+                assert.strictEqual(sRes.status, 400);
+                const dRes = await request({
+                    port,
+                    method: 'DELETE',
+                    reqPath: `/api/meals-breaks/meal:${dFlex}:${slot}`,
+                    headers: { Cookie: adminCookie }
+                });
+                assert.strictEqual(dRes.status, 400);
+            }
+
+            // 6. Workout con hora_programada + hora_fin calcula duracion_programada_min y valida conflictos
+            const wkRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dFlex, titulo: 'Fuerza Superior', hora_programada: '18:00', hora_fin: '19:15' }
+            });
+            assert.strictEqual(wkRes.status, 201, wkRes.body);
+            assert.strictEqual(JSON.parse(wkRes.body).item.duracion_programada_min, 75);
+
+            const wkBadRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dFlex, titulo: 'Corto', hora_programada: '19:00', hora_fin: '19:05' }
+            });
+            assert.strictEqual(wkBadRes.status, 400);
+
+            const wkConflictAgenda = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: '2028-04-11', titulo: 'Choque Agenda', hora_programada: '15:00', hora_fin: '16:00' }
+            });
+            assert.strictEqual(wkConflictAgenda.status, 201);
+            const agBlockRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'wk-ag-clash' },
+                body: { fecha: '2028-04-12', bloque: 'tarde', hora: '15:00', duracion_min: 45, titulo: 'Clase Fija', tipo: 'evento', categoria: 'universidad' }
+            });
+            assert.strictEqual(agBlockRes.status, 201);
+            const wkAgClashRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: '2028-04-12', titulo: 'Cardio', hora_programada: '15:10', hora_fin: '15:50' }
+            });
+            assert.strictEqual(wkAgClashRes.status, 409);
+            assert.strictEqual(JSON.parse(wkAgClashRes.body).code, 'WORKOUT_AGENDA_CONFLICT');
+
+            assert.strictEqual(tz, 'America/Monterrey');
+        } finally {
+            agendaInserts.length = 0;
+            agendaInserts.push(...backupAgenda);
+            mealBreakInserts.length = 0;
+            mealBreakInserts.push(...backupMealBreak);
+            workoutInserts.length = 0;
+            workoutInserts.push(...backupWorkout);
+        }
+    });
 };

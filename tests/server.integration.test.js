@@ -177,9 +177,14 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, { affectedRows: 1 });
                 }
 
+                if (normalized.startsWith("SHOW COLUMNS FROM RegistrosAgenda LIKE 'hora'")) {
+                    return finish(null, [{ Field: 'hora', Null: 'YES' }]);
+                }
+
                 if (normalized.startsWith('SHOW COLUMNS FROM RegistrosAgenda')) {
                     return finish(null, [
                         { Field: 'tipo' },
+                        { Field: 'es_flexible' },
                         { Field: 'categoria' },
                         { Field: 'materia_id' },
                         { Field: 'materia_nombre' },
@@ -492,9 +497,11 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     const hasEnProgresoCol = normalized.includes('en_progreso_desde');
                     const hasSerieCol = normalized.includes('serie_id');
                     const hasDuracionCol = normalized.includes('duracion_min');
+                    const hasEsFlexibleCol = normalized.includes('es_flexible');
                     const matOffset = hasEnProgresoCol ? 10 : 9;
                     const serieOffset = matOffset + 2;
                     const durOffset = hasSerieCol ? (serieOffset + 1) : serieOffset;
+                    const flexOffset = hasDuracionCol ? (durOffset + 1) : durOffset;
                     const newItem = {
                         id: agendaInserts.length + 1,
                         fecha: params[0],
@@ -502,6 +509,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                         hora: params[2],
                         actividad: params[3],
                         tipo: params[4] || 'evento',
+                        es_flexible: hasEsFlexibleCol ? (Number(params[flexOffset]) ? 1 : 0) : 0,
                         categoria: params[5] || 'personal',
                         estado: params[6] || 'todo',
                         completada: params[7] ?? 0,

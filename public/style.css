@@ -15962,3 +15962,179 @@ body.agenda-dragging-active {
         flex: 1 1 100%;
     }
 }
+
+/* =========================================
+   AGENDA FLEXIBLE SECTION & UNIFIED MODAL
+   ========================================= */
+.agenda-flexible-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    border: 1px dashed rgba(56, 189, 248, 0.42);
+    background: rgba(15, 23, 42, 0.55);
+}
+
+.agenda-flexible-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+}
+
+.agenda-flexible-card {
+    background: rgba(30, 41, 59, 0.85);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-left: 4px solid #38bdf8;
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    color: var(--text-primary);
+    min-width: 0;
+}
+
+.agenda-flexible-card.is-kind-habit {
+    border-left-color: #10b981;
+}
+
+.agenda-flexible-card.is-overdue {
+    border-color: rgba(245, 158, 11, 0.58);
+    border-left-color: #f59e0b;
+}
+
+.agenda-flexible-card.is-done,
+.agenda-flexible-card.is-skipped,
+.agenda-flexible-card.is-state-completado,
+.agenda-flexible-card.is-state-omitido {
+    opacity: 0.72;
+}
+
+.agenda-flexible-card.is-compact-chip {
+    padding: 7px 9px;
+    gap: 5px;
+    font-size: 0.8rem;
+}
+
+.agenda-flexible-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.agenda-flexible-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+}
+
+.agenda-flexible-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #7dd3fc;
+    white-space: nowrap;
+}
+
+.agenda-flexible-title {
+    font-weight: 700;
+    font-size: 0.92rem;
+    color: var(--text-primary);
+    word-break: break-word;
+}
+
+.agenda-flexible-card.is-compact-chip .agenda-flexible-title {
+    font-size: 0.8rem;
+}
+
+.agenda-flexible-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+
+.agenda-flexible-actions .btn-small {
+    min-height: 30px;
+    padding: 4px 9px;
+    font-size: 0.75rem;
+}
+
+.agenda-flexible-grid-cell {
+    background: rgba(56, 189, 248, 0.04);
+    min-width: 0;
+}
+
+.is-flexible-block-header {
+    background: rgba(56, 189, 248, 0.1);
+}
+
+.agenda-routine-pill.is-extra-meal {
+    background: rgba(251, 191, 36, 0.16);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: #fde68a;
+}
+
+.agenda-flexible-check-group {
+    margin: 4px 0 10px;
+}
+
+.agenda-flexible-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 0.88rem;
+    cursor: pointer;
+    color: var(--text-primary);
+}
+
+.agenda-flexible-check-label input[type="checkbox"] {
+    width: 17px;
+    height: 17px;
+    accent-color: var(--brand-primary);
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.agenda-habit-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border-color);
+    background: rgba(15, 23, 42, 0.45);
+}
+
+@media (max-width: 1024px) {
+    .agenda-flexible-list {
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    }
+}
+
+@media (max-width: 640px) {
+    .agenda-flexible-section {
+        padding: 10px;
+    }
+
+    .agenda-flexible-list {
+        grid-template-columns: 1fr;
+    }
+
+    .agenda-flexible-actions .btn-small {
+        flex: 1 1 auto;
+        text-align: center;
+    }
+}
