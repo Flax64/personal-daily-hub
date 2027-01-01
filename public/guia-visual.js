@@ -37,8 +37,8 @@
                         '2. Usa el filtro Rutina fija para mostrar u ocultar Comidas, Breaks, Siestas y Entrenamientos junto a Agenda.',
                         '3. En celular o tablet, desliza a izquierda/derecha en Vista Día o Vista Unificada para cambiar de día (desactivado en PC).'
                     ],
-                    keyRuleEn: 'Key rule: Fixed Routine cards cannot be dragged as Agenda tasks, keeping Jira Drag & Drop protected.',
-                    keyRuleEs: 'Regla clave: Las tarjetas de rutina fija no se arrastran como tareas de Agenda para proteger tu Drag & Drop.',
+                    keyRuleEn: 'Key rule: All Agenda tasks, Meals, Breaks, Naps, Workouts, and Habits (fixed or flexible) can be started, extended, completed, postponed, skipped, edited, deleted, and dragged — mandatory meals keep skip/delete locked.',
+                    keyRuleEs: 'Regla clave: Todas las tareas, Comidas, Breaks, Siestas, Entrenamientos y Hábitos (fijos o flexibles) se pueden empezar, extender, completar, posponer, skipear, editar, eliminar y arrastrar; las 3 comidas obligatorias siguen protegidas.',
                     targetView: 'agenda',
                     tagEn: 'Personal + Uni + Routine in 1 timeline',
                     tagEs: 'Personal + Univ + Rutina en 1 línea'
@@ -430,23 +430,23 @@
                 },
                 {
                     icon: '💰',
-                    titleEn: 'Private Finance & Investments (Admin Only)',
-                    titleEs: 'Finanzas e Inversiones Privadas (Solo Admin)',
+                    titleEn: 'Simple Finance: Buckets, Recurring & Comparator (Admin Only)',
+                    titleEs: 'Finanzas Simples: Apartados, Periódicos y Comparador (Solo Admin)',
                     flowEn: [
-                        '1. Track total net worth across Cash/Bank, GBM (manual prices, weighted avg cost & P&L), Nu (13% up to $25,000 + 6.25% base + frozen boxes), and Mercado Pago (12%).',
-                        '2. Use Hide Amounts for privacy, record transfers with atomic reversal on delete, and mature frozen boxes straight into Nu liquid.',
-                        '3. All /api/finance/* routes and the finance SSE scope are strictly blocked (HTTP 403) for psychiatrist accounts.'
+                        '1. See your real Global Total Money across all account buckets (Efectivo, Nu, Mercado Pago, GBM, or custom) with zero theoretical percentages.',
+                        '2. Log Income, Expenses, Transfers between buckets, and Recurring Income rules (e.g. $9.03 daily yield or biweekly work pay).',
+                        '3. Use the Balance Comparator to compare your registered balance vs real app balance and save the exact difference in 1 click as Income (Yield) or Expense.'
                     ],
                     flowEs: [
-                        '1. Controla tu patrimonio total en Efectivo/Banco, GBM (precios manuales, costo promedio y P&L), Nu (13% hasta $25,000 + 6.25% base + cajitas congeladas) y Mercado Pago (12%).',
-                        '2. Usa Ocultar montos para privacidad, registra transferencias reversibles y vence cajitas congeladas directo a Nu disponible.',
-                        '3. Todas las rutas /api/finance/* y el scope SSE finance están bloqueados (HTTP 403) para cuentas psiquiatra.'
+                        '1. Consulta tu Dinero Total real sumando todos tus apartados (Efectivo, Nu, Mercado Pago, GBM o propios) sin porcentajes teóricos.',
+                        '2. Registra Ingresos, Egresos, Transferencias entre apartados e Ingresos Periódicos (ej. $9.03 diarios o pago de trabajo quincenal).',
+                        '3. Usa el Comparador de Saldo para calcular cuánto te dieron de rendimiento real y guardarlo en 1 clic como Ingreso (Rendimiento) o Egreso.'
                     ],
-                    keyRuleEn: 'Key rule: Strict DECIMAL(14,2) / DECIMAL(16,6) precision in MySQL — never FLOAT or DOUBLE.',
-                    keyRuleEs: 'Regla clave: Precisión estricta DECIMAL(14,2) / DECIMAL(16,6) en MySQL — nunca FLOAT ni DOUBLE.',
+                    keyRuleEn: 'Key rule: Strict DECIMAL(14,2) precision in MySQL and HTTP 403 for psychiatrist accounts on all /api/finance/* routes.',
+                    keyRuleEs: 'Regla clave: Precisión estricta DECIMAL(14,2) en MySQL y HTTP 403 para cuentas psiquiatra en todas las rutas /api/finance/*.',
                     targetView: 'finance',
-                    tagEn: 'Admin-only · DECIMAL precision',
-                    tagEs: 'Solo admin · Precisión DECIMAL'
+                    tagEn: 'Admin-only · Real balance comparator',
+                    tagEs: 'Solo admin · Comparador real'
                 }
             ]
         }
