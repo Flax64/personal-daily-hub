@@ -15999,6 +15999,159 @@ body.agenda-dragging-active {
     border-left-color: #10b981;
 }
 
+.agenda-draggable-card {
+    cursor: grab;
+    touch-action: pan-y;
+}
+
+.agenda-draggable-card.is-dragging {
+    cursor: grabbing;
+    opacity: 0.65;
+}
+
+.agenda-routine-card .agenda-drag-handle,
+.agenda-flexible-card .agenda-drag-handle {
+    touch-action: none;
+    cursor: grab;
+    margin-right: 4px;
+    user-select: none;
+    display: inline-flex;
+    align-items: center;
+}
+
+.agenda-flexible-head-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.finance-kpi-grid-simple {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.finance-kpi-total-hero {
+    font-size: 1.7rem;
+}
+
+.finance-mov-type-switch {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.finance-type-btn {
+    flex: 1 1 auto;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-color, #334155);
+    background: rgba(15, 23, 42, 0.72);
+    color: var(--text-primary, #e2e8f0);
+    font-size: 0.84rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.finance-type-btn.is-income.active {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: #34d399;
+    color: #6ee7b7;
+}
+
+.finance-type-btn.is-expense.active {
+    background: rgba(244, 63, 94, 0.22);
+    border-color: #fb7185;
+    color: #fda4af;
+}
+
+.finance-type-btn.is-transfer.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: #38bdf8;
+    color: #7dd3fc;
+}
+
+.finance-cat-chips {
+    margin-top: 6px;
+}
+
+.finance-reconcile-registered {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(15, 23, 42, 0.6);
+    font-variant-numeric: tabular-nums;
+}
+
+.finance-reconcile-banner {
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    font-size: 0.9rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.finance-reconcile-banner.is-income {
+    background: rgba(16, 185, 129, 0.18);
+    border: 1px solid rgba(52, 211, 153, 0.5);
+    color: #6ee7b7;
+}
+
+.finance-reconcile-banner.is-expense {
+    background: rgba(244, 63, 94, 0.18);
+    border: 1px solid rgba(251, 113, 133, 0.5);
+    color: #fda4af;
+}
+
+.finance-reconcile-banner.is-exact {
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+}
+
+.finance-mov-amount.is-transfer {
+    color: #7dd3fc;
+}
+
+.finance-history-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+@media (max-width: 768px) {
+    .finance-kpi-grid-simple {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 480px) {
+    .finance-kpi-grid-simple {
+        grid-template-columns: 1fr;
+    }
+
+    .finance-mov-type-switch {
+        flex-direction: column;
+    }
+
+    .finance-history-filters {
+        width: 100%;
+    }
+
+    .finance-history-filters select {
+        flex: 1 1 0;
+        min-width: 0;
+    }
+}
+
 .agenda-flexible-card.is-overdue {
     border-color: rgba(245, 158, 11, 0.58);
     border-left-color: #f59e0b;

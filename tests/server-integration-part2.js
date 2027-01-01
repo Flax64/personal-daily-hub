@@ -17,6 +17,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         financeGbmAssets,
         financeGbmMovements,
         financeMovements,
+        financeRecurringIncomes,
         userSettingsMap,
         reminderStatesMap,
         ROOT,
@@ -5645,40 +5646,222 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         }
     });
 
-    it('Finanzas e Inversiones (#view-finance): RBAC 403, Nu 13%/6.25%/congeladas, Mercado Pago 12%, GBM costo promedio/sobreventa y reversión atómica', async () => {
+    it('Agenda acciones completas y reschedule: POST /api/habits/:habitoId/reschedule, skip desde en_progreso, DELETE workout y protección 3 comidas', async () => {
+        const dResch = '2028-04-12';
+        const dReschNext = '2028-04-13';
+        const backupAgenda = agendaInserts.map((r) => ({ ...r }));
+        const backupWorkout = workoutInserts.map((r) => ({ ...r }));
+        const backupMealBreak = mealBreakInserts.map((r) => ({ ...r }));
+        const backupHabitCfg = habitConfigInserts.map((r) => ({ ...r }));
+        const backupHabitLogs = habitLogInserts.map((r) => ({ ...r }));
+
+        try {
+            agendaInserts.length = 0;
+            workoutInserts.length = 0;
+            mealBreakInserts.length = 0;
+            habitConfigInserts.length = 0;
+            habitLogInserts.length = 0;
+
+            // 1. Hábito flexible -> reschedule a hora fija (09:30, sin chocar con desayuno 08:30-09:10) y choque 409 + shift_agenda_block
+            const habFlexRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/habits',
+                headers: { Cookie: adminCookie },
+                body: { titulo: 'Leer flexible', icono: '📚', categoria: 'lectura', hora_programada: null, duracion_min: 30, dias_semana: '0,1,2,3,4,5,6', fecha_inicio: dResch }
+            });
+            assert.strictEqual(habFlexRes.status, 201);
+            const habId = JSON.parse(habFlexRes.body).habit.id;
+
+            const moveToFixed = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${habId}/reschedule`,
+                headers: { Cookie: adminCookie },
+                body: { sourceFecha: dResch, targetFecha: dResch, hora_programada: '09:30' }
+            });
+            assert.strictEqual(moveToFixed.status, 200);
+            const fixedJson = JSON.parse(moveToFixed.body);
+            assert.strictEqual(fixedJson.item.hora, '09:30');
+            assert.strictEqual(fixedJson.item.isFlexible, false);
+
+            // Crear actividad de Agenda a las 10:15 - 10:45 y tratar de mover el hábito a 10:00 (30m -> choca 10:15)
+            const agRes = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/insert-agenda',
+                headers: { Cookie: adminCookie, 'X-Idempotency-Key': 'hab-resch-clash-ag' },
+                body: { fecha: dResch, bloque: 'manana', hora: '10:15', duracion_min: 30, titulo: 'Reunión', tipo: 'tarea', categoria: 'personal' }
+            });
+            assert.strictEqual(agRes.status, 201);
+
+            const clashRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${habId}/reschedule`,
+                headers: { Cookie: adminCookie },
+                body: { sourceFecha: dResch, targetFecha: dResch, hora_programada: '10:00' }
+            });
+            assert.strictEqual(clashRes.status, 409);
+            assert.strictEqual(JSON.parse(clashRes.body).code, 'HABIT_AGENDA_CONFLICT');
+
+            const shiftRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${habId}/reschedule`,
+                headers: { Cookie: adminCookie },
+                body: { sourceFecha: dResch, targetFecha: dResch, hora_programada: '10:00', conflictResolution: 'shift_agenda_block' }
+            });
+            assert.strictEqual(shiftRes.status, 200);
+            const shiftJson = JSON.parse(shiftRes.body);
+            assert.strictEqual(shiftJson.action, 'shifted_agenda_block');
+            assert.ok(shiftJson.cascadedCount >= 1);
+
+            // Mover hábito al día siguiente -> libera el día origen como omitido
+            const nextDayRes = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${habId}/reschedule`,
+                headers: { Cookie: adminCookie },
+                body: { sourceFecha: dResch, targetFecha: dReschNext, hora_programada: '11:00' }
+            });
+            assert.strictEqual(nextDayRes.status, 200);
+            const srcLog = habitLogInserts.find(l => Number(l.habito_id) === Number(habId) && l.fecha === dResch);
+            assert.strictEqual(srcLog.estado, 'omitido');
+
+            // 2. Skip desde en_progreso en Break, Workout y Hábito
+            const brkSave = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/meals-breaks/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dResch, tipo: 'break', titulo: 'Pausa café', hora_programada: '16:00', duracion_min: 20 }
+            });
+            assert.strictEqual(brkSave.status, 201);
+            const brkId = JSON.parse(brkSave.body).item.id;
+            const brkStart = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${brkId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dResch, simulatedNow: `${dResch}T16:00:00` }
+            });
+            assert.strictEqual(brkStart.status, 200);
+            const brkSkip = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/meals-breaks/${brkId}/skip`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dResch }
+            });
+            assert.strictEqual(brkSkip.status, 200);
+            assert.strictEqual(JSON.parse(brkSkip.body).item.estado, 'omitido');
+
+            const wkSave = await request({
+                port,
+                method: 'POST',
+                reqPath: '/api/workout/save-day',
+                headers: { Cookie: adminCookie },
+                body: { fecha: dResch, titulo: 'Cardio corto', hora_programada: '18:00', duracion_programada_min: 30 }
+            });
+            assert.strictEqual(wkSave.status, 201);
+            const wkId = JSON.parse(wkSave.body).item.id;
+            const wkStart = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dResch, simulatedNow: `${dResch}T18:00:00` }
+            });
+            assert.strictEqual(wkStart.status, 200);
+            const wkSkip = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/workout/${wkId}/skip`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dResch }
+            });
+            assert.strictEqual(wkSkip.status, 200);
+            assert.strictEqual(JSON.parse(wkSkip.body).item.estado, 'omitido');
+
+            const wkDel = await request({
+                port,
+                method: 'DELETE',
+                reqPath: `/api/workout/${wkId}`,
+                headers: { Cookie: adminCookie }
+            });
+            assert.strictEqual(wkDel.status, 200);
+
+            const habStart = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${habId}/start`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dReschNext, simulatedNow: `${dReschNext}T11:00:00` }
+            });
+            assert.strictEqual(habStart.status, 200);
+            const habSkip = await request({
+                port,
+                method: 'POST',
+                reqPath: `/api/habits/${habId}/skip`,
+                headers: { Cookie: adminCookie },
+                body: { fecha: dReschNext }
+            });
+            assert.strictEqual(habSkip.status, 200);
+            assert.strictEqual(JSON.parse(habSkip.body).item.estado, 'omitido');
+
+            // 3. Protección intacta: las 3 comidas obligatorias rechazan skip y DELETE con 400
+            for (const slot of ['breakfast', 'lunch', 'dinner']) {
+                const mSave = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: '/api/meals-breaks/save-day',
+                    headers: { Cookie: adminCookie },
+                    body: { fecha: dResch, tipo: 'meal', slot_clave: slot, titulo: slot, hora_programada: slot === 'breakfast' ? '07:30' : (slot === 'lunch' ? '13:30' : '20:30'), duracion_min: 40 }
+                });
+                assert.strictEqual(mSave.status, 201);
+                const mId = JSON.parse(mSave.body).item.id;
+                const mSkip = await request({
+                    port,
+                    method: 'POST',
+                    reqPath: `/api/meals-breaks/${mId}/skip`,
+                    headers: { Cookie: adminCookie },
+                    body: { fecha: dResch, slot_clave: slot }
+                });
+                assert.strictEqual(mSkip.status, 400, `Comida obligatoria ${slot} debe rechazar skip con 400`);
+                const mDel = await request({
+                    port,
+                    method: 'DELETE',
+                    reqPath: `/api/meals-breaks/${mId}`,
+                    headers: { Cookie: adminCookie }
+                });
+                assert.strictEqual(mDel.status, 400, `Comida obligatoria ${slot} debe rechazar DELETE con 400`);
+            }
+        } finally {
+            agendaInserts.length = 0; agendaInserts.push(...backupAgenda);
+            workoutInserts.length = 0; workoutInserts.push(...backupWorkout);
+            mealBreakInserts.length = 0; mealBreakInserts.push(...backupMealBreak);
+            habitConfigInserts.length = 0; habitConfigInserts.push(...backupHabitCfg);
+            habitLogInserts.length = 0; habitLogInserts.push(...backupHabitLogs);
+        }
+    });
+
+    it('Finanzas simplificadas (#view-finance): RBAC 403, apartados sin rendimiento, ingresos/egresos/transferencias, ingresos periódicos ($9.03/d) y comparador de saldo', async () => {
         const srv = require(path.join(ROOT, 'server.js'));
 
-        // 1. Helpers puros Nu (20k, 40k, cajita congelada 10k @ 14.5% x 90d)
-        const nu20k = srv.computeNuYieldBreakdown({ liquidBalance: 20000, prefRate: 13, prefCap: 25000, baseRate: 6.25 });
-        assert.strictEqual(nu20k.tier1Balance, 20000);
-        assert.strictEqual(nu20k.tier2Balance, 0);
-        assert.strictEqual(nu20k.estimatedAnnualYield, 2600);
+        // 1. Helpers puros
+        assert.strictEqual(srv.computeFinanceNextRecurringDate('2027-01-01', 'diario'), '2027-01-02');
+        assert.strictEqual(srv.computeFinanceNextRecurringDate('2027-01-01', 'semanal'), '2027-01-08');
+        assert.strictEqual(srv.computeFinanceNextRecurringDate('2027-01-01', 'quincenal'), '2027-01-16');
+        assert.strictEqual(srv.computeFinanceNextRecurringDate('2027-01-31', 'mensual'), '2027-02-28');
+        assert.strictEqual(srv.computeFinanceNextRecurringDate('2027-01-01', 'cada_n_dias', 10), '2027-01-11');
 
-        const nu40k = srv.computeNuYieldBreakdown({ liquidBalance: 40000, prefRate: 13, prefCap: 25000, baseRate: 6.25 });
-        assert.strictEqual(nu40k.tier1Balance, 25000);
-        assert.strictEqual(nu40k.tier2Balance, 15000);
-        assert.strictEqual(nu40k.estimatedAnnualYield, 4187.5);
-
-        const nuWithBox = srv.computeNuYieldBreakdown({
-            liquidBalance: 25000,
-            prefRate: 13,
-            prefCap: 25000,
-            baseRate: 6.25,
-            frozenBoxes: [{
-                id: 1,
-                nombre: 'Cajita 90d',
-                monto: 10000,
-                tasa_anual: 14.5,
-                plazo_dias: 90,
-                fecha_inicio: '2026-12-01',
-                fecha_vencimiento: '2027-03-01',
-                estado: 'activa'
-            }],
-            referenceDate: '2026-12-01'
-        });
-        assert.strictEqual(nuWithBox.frozenTotal, 10000);
-        assert.strictEqual(nuWithBox.totalNuBalance, 35000);
-        assert.strictEqual(nuWithBox.frozenBoxes[0].termYield, 357.53);
+        const recPos = srv.computeFinanceBalanceReconciliation({ previousBalance: 10000, currentActualBalance: 10128.45 });
+        assert.deepStrictEqual(recPos, { diff: 128.45, direction: 'income', suggestedType: 'ingreso', suggestedCategory: 'Rendimiento', absAmount: 128.45 });
+        const recNeg = srv.computeFinanceBalanceReconciliation({ previousBalance: 500, currentActualBalance: 475.25 });
+        assert.deepStrictEqual(recNeg, { diff: -24.75, direction: 'expense', suggestedType: 'gasto', suggestedCategory: 'Ajuste', absAmount: 24.75 });
+        const recZero = srv.computeFinanceBalanceReconciliation({ previousBalance: 300.1, currentActualBalance: 300.1 });
+        assert.deepStrictEqual(recZero, { diff: 0, direction: 'none', suggestedType: null, suggestedCategory: null, absAmount: 0 });
 
         // 2. RBAC estricto: psiquiatra recibe 403 en todos los endpoints /api/finance/* y no ve finance en sync/revisions
         const psychEndpoints = [
@@ -5688,13 +5871,11 @@ module.exports = function registerServerIntegrationPart2(ctx) {
             { method: 'DELETE', reqPath: '/api/finance/accounts/1' },
             { method: 'POST', reqPath: '/api/finance/movements', body: { cuenta_id: 1, tipo: 'ingreso', monto: 100 } },
             { method: 'DELETE', reqPath: '/api/finance/movements/1' },
-            { method: 'POST', reqPath: '/api/finance/frozen-boxes', body: { nombre: 'X', monto: 1000, tasa_anual: 14, plazo_dias: 30 } },
-            { method: 'PUT', reqPath: '/api/finance/frozen-boxes/1', body: { nombre: 'Y' } },
-            { method: 'POST', reqPath: '/api/finance/frozen-boxes/1/mature', body: {} },
-            { method: 'DELETE', reqPath: '/api/finance/frozen-boxes/1' },
-            { method: 'POST', reqPath: '/api/finance/gbm/transactions', body: { ticker: 'VOO', tipo: 'compra', cantidad: 1, precio_unitario: 100 } },
-            { method: 'PATCH', reqPath: '/api/finance/gbm/assets/1/price', body: { precio_actual: 120 } },
-            { method: 'DELETE', reqPath: '/api/finance/gbm/transactions/1' }
+            { method: 'POST', reqPath: '/api/finance/recurring-incomes', body: { cuenta_id: 1, titulo: 'X', monto: 9.03, frecuencia: 'diario', fecha_inicio: '2027-01-01' } },
+            { method: 'PUT', reqPath: '/api/finance/recurring-incomes/1', body: { titulo: 'Y' } },
+            { method: 'PATCH', reqPath: '/api/finance/recurring-incomes/1/toggle', body: { activo: false } },
+            { method: 'DELETE', reqPath: '/api/finance/recurring-incomes/1' },
+            { method: 'POST', reqPath: '/api/finance/reconcile', body: { cuenta_id: 1, saldo_actual_real: 200 } }
         ];
         for (const ep of psychEndpoints) {
             const r = await request({ port, method: ep.method, reqPath: ep.reqPath, headers: { Cookie: medicoCookie }, body: ep.body || null });
@@ -5702,9 +5883,7 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         }
         const psychRevs = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: medicoCookie } })).body).revisions;
         assert.strictEqual(psychRevs.finance, undefined, 'Psiquiatra no debe ver scope finance en /api/sync/revisions');
-
         const revBefore = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
-        assert.strictEqual(typeof revBefore.finance, 'number');
 
         // Limpiar estado de prueba previo
         financeAccounts.length = 0;
@@ -5712,155 +5891,132 @@ module.exports = function registerServerIntegrationPart2(ctx) {
         financeGbmAssets.length = 0;
         financeGbmMovements.length = 0;
         financeMovements.length = 0;
+        financeRecurringIncomes.length = 0;
 
-        // 3. Auto-siembra de cuentas base en GET /api/finance/summary
+        // 3. Auto-siembra de 4 apartados base sin tasas
         const initRes = await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } });
         assert.strictEqual(initRes.status, 200);
         const initSum = JSON.parse(initRes.body);
         assert.strictEqual(initSum.accounts.length, 4);
+        assert.strictEqual(initSum.totalBalanceMxn, 0);
         const cashAcc = initSum.accounts.find((a) => a.clave === 'cash');
         const nuAcc = initSum.accounts.find((a) => a.clave === 'nu_liquido');
         const mpAcc = initSum.accounts.find((a) => a.clave === 'mercadopago');
         assert.ok(cashAcc && nuAcc && mpAcc);
+        assert.strictEqual(nuAcc.tasa_anual, 0);
+        assert.strictEqual(mpAcc.tasa_anual, 0);
 
-        // 4. Nu cajita congelada 10,000 @ 14.5% x 90d + vencimiento atómico hacia Nu líquido
-        const boxRes = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/frozen-boxes',
-            headers: { Cookie: adminCookie },
-            body: { plataforma: 'nu', nombre: 'Cajita 90d Test', monto: 10000, tasa_anual: 14.5, plazo_dias: 90, fecha_inicio: '2026-12-01' }
-        });
-        assert.strictEqual(boxRes.status, 201);
-        const boxId = JSON.parse(boxRes.body).box.id;
-        const matureRes = await request({
-            port,
-            method: 'POST',
-            reqPath: `/api/finance/frozen-boxes/${boxId}/mature`,
-            headers: { Cookie: adminCookie },
-            body: { creditToLiquid: true }
-        });
-        assert.strictEqual(matureRes.status, 200);
-        const matureJson = JSON.parse(matureRes.body);
-        assert.strictEqual(matureJson.termYield, 357.53);
-        assert.strictEqual(matureJson.totalCredited, 10357.53);
-
-        // 5. Mercado Pago 12%: depósito 5000, retiro 1000 -> saldo 4000 y rendimientos exactos
-        const mpDep = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/movements',
-            headers: { Cookie: adminCookie },
-            body: { cuenta_id: mpAcc.id, tipo: 'deposito', monto: 5000, fecha: '2026-12-10', descripcion: 'Dep MP' }
-        });
-        assert.strictEqual(mpDep.status, 201);
-        const mpWit = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/movements',
-            headers: { Cookie: adminCookie },
-            body: { cuenta_id: mpAcc.id, tipo: 'retiro', monto: 1000, fecha: '2026-12-11', descripcion: 'Ret MP' }
-        });
-        assert.strictEqual(mpWit.status, 201);
-
-        // 6. GBM variable: compras múltiples (costo promedio), venta parcial (P&L realizado), dividendo, actualización precio y rechazo 400 en sobreventa
-        const buy1 = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/gbm/transactions',
-            headers: { Cookie: adminCookie },
-            body: { ticker: 'VOO', tipo: 'compra', mercado: 'ETF', moneda: 'MXN', cantidad: 2, precio_unitario: 100, fecha: '2026-12-01' }
-        });
-        assert.strictEqual(buy1.status, 201);
-        const vooId = JSON.parse(buy1.body).asset.id;
-
-        const buy2 = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/gbm/transactions',
-            headers: { Cookie: adminCookie },
-            body: { ticker: 'VOO', tipo: 'compra', cantidad: 2, precio_unitario: 140, fecha: '2026-12-05' }
-        });
-        assert.strictEqual(buy2.status, 201); // 4 títulos @ 120 avg cost
-
-        const sell1 = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/gbm/transactions',
-            headers: { Cookie: adminCookie },
-            body: { ticker: 'VOO', tipo: 'venta', cantidad: 1, precio_unitario: 150, fecha: '2026-12-08' }
-        });
-        assert.strictEqual(sell1.status, 201); // 3 títulos @ 120 avg, realized P&L = +30
-
-        const overSell = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/gbm/transactions',
-            headers: { Cookie: adminCookie },
-            body: { ticker: 'VOO', tipo: 'venta', cantidad: 10, precio_unitario: 150, fecha: '2026-12-09' }
-        });
-        assert.strictEqual(overSell.status, 400, 'Sobreventa GBM debe rechazarse con HTTP 400');
-
-        const divRes = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/gbm/transactions',
-            headers: { Cookie: adminCookie },
-            body: { ticker: 'VOO', tipo: 'dividendo', cantidad: 3, precio_unitario: 5, monto_total: 15, fecha: '2026-12-10' }
-        });
-        assert.strictEqual(divRes.status, 201);
-
-        const priceRes = await request({
-            port,
-            method: 'PATCH',
-            reqPath: `/api/finance/gbm/assets/${vooId}/price`,
-            headers: { Cookie: adminCookie },
-            body: { precio_actual: 160 }
-        });
-        assert.strictEqual(priceRes.status, 200);
-
-        // 7. Transferencia + reversión atómica al eliminar movimiento
-        const incCash = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/movements',
-            headers: { Cookie: adminCookie },
-            body: { cuenta_id: cashAcc.id, tipo: 'ingreso', monto: 2000, fecha: '2026-12-12' }
-        });
-        assert.strictEqual(incCash.status, 201);
+        // 4. Ingreso +$5,000 en Nu, Egreso -$1,200 en Nu, Transferencia Nu -> Efectivo $1,000 -> total sigue $3,800
+        assert.strictEqual((await request({
+            port, method: 'POST', reqPath: '/api/finance/movements', headers: { Cookie: adminCookie },
+            body: { cuenta_id: nuAcc.id, tipo: 'ingreso', monto: 5000, fecha: initSum.today, categoria: 'Trabajo' }
+        })).status, 201);
+        assert.strictEqual((await request({
+            port, method: 'POST', reqPath: '/api/finance/movements', headers: { Cookie: adminCookie },
+            body: { cuenta_id: nuAcc.id, tipo: 'gasto', monto: 1200, fecha: initSum.today, categoria: 'Comida' }
+        })).status, 201);
         const trRes = await request({
-            port,
-            method: 'POST',
-            reqPath: '/api/finance/movements',
-            headers: { Cookie: adminCookie },
-            body: { cuenta_id: cashAcc.id, cuenta_destino_id: mpAcc.id, tipo: 'transferencia', monto: 500, fecha: '2026-12-13' }
+            port, method: 'POST', reqPath: '/api/finance/movements', headers: { Cookie: adminCookie },
+            body: { cuenta_id: nuAcc.id, cuenta_destino_id: cashAcc.id, tipo: 'transferencia', monto: 1000, fecha: initSum.today }
         });
         assert.strictEqual(trRes.status, 201);
         const trId = JSON.parse(trRes.body).movement.id;
 
         const sumMid = JSON.parse((await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } })).body);
-        assert.strictEqual(sumMid.cashBankMxn, 1500);
-        assert.strictEqual(sumMid.mercadoPago.balance, 4500);
-        assert.strictEqual(sumMid.mercadoPago.estimatedAnnualYield, 540);
-        assert.strictEqual(sumMid.mercadoPago.estimatedMonthlyYield, 45);
-        assert.strictEqual(sumMid.mercadoPago.estimatedDailyYield, 1.48);
-        assert.strictEqual(sumMid.gbm.marketValueMxn, 480);
-        assert.strictEqual(sumMid.gbm.costBasisMxn, 360);
-        assert.strictEqual(sumMid.gbm.unrealizedPnlMxn, 120);
-        assert.strictEqual(sumMid.gbm.realizedPnlMxn, 30);
-        assert.strictEqual(sumMid.gbm.dividendsTotalMxn, 15);
-        assert.strictEqual(sumMid.totalNetWorthMxn, 16837.53); // 1500 + 10357.53 + 4500 + 480
+        assert.strictEqual(sumMid.accounts.find(a => a.id === nuAcc.id).saldo, 2800);
+        assert.strictEqual(sumMid.accounts.find(a => a.id === cashAcc.id).saldo, 1000);
+        assert.strictEqual(sumMid.totalBalanceMxn, 3800);
 
-        const delTr = await request({
-            port,
-            method: 'DELETE',
-            reqPath: `/api/finance/movements/${trId}`,
-            headers: { Cookie: adminCookie }
-        });
-        assert.strictEqual(delTr.status, 200);
+        // Revertir transferencia
+        assert.strictEqual((await request({ port, method: 'DELETE', reqPath: `/api/finance/movements/${trId}`, headers: { Cookie: adminCookie } })).status, 200);
         const sumAfterRev = JSON.parse((await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } })).body);
-        assert.strictEqual(sumAfterRev.cashBankMxn, 2000);
-        assert.strictEqual(sumAfterRev.mercadoPago.balance, 4000);
+        assert.strictEqual(sumAfterRev.accounts.find(a => a.id === nuAcc.id).saldo, 3800);
+        assert.strictEqual(sumAfterRev.accounts.find(a => a.id === cashAcc.id).saldo, 0);
+
+        // 5. Ingresos Periódicos: $9.03 diario (3 días vencidos) y $3,000 quincenal (2 ocurrencias vencidas)
+        const dailyStart = srv.computeFinanceNextRecurringDate ? (() => {
+            const dt = new Date(`${initSum.today}T00:00:00Z`);
+            dt.setUTCDate(dt.getUTCDate() - 2);
+            return dt.toISOString().slice(0, 10);
+        })() : initSum.today;
+        const biweeklyStart = (() => {
+            const dt = new Date(`${initSum.today}T00:00:00Z`);
+            dt.setUTCDate(dt.getUTCDate() - 15);
+            return dt.toISOString().slice(0, 10);
+        })();
+
+        const recDailyRes = await request({
+            port, method: 'POST', reqPath: '/api/finance/recurring-incomes', headers: { Cookie: adminCookie },
+            body: { cuenta_id: mpAcc.id, titulo: 'Rendimiento diario MP', monto: 9.03, frecuencia: 'diario', categoria: 'Rendimiento', fecha_inicio: dailyStart }
+        });
+        assert.strictEqual(recDailyRes.status, 201);
+        const recDailyId = JSON.parse(recDailyRes.body).recurringIncome.id;
+
+        const recWorkRes = await request({
+            port, method: 'POST', reqPath: '/api/finance/recurring-incomes', headers: { Cookie: adminCookie },
+            body: { cuenta_id: cashAcc.id, titulo: 'Pago Trabajo', monto: 3000, frecuencia: 'quincenal', categoria: 'Trabajo', fecha_inicio: biweeklyStart }
+        });
+        assert.strictEqual(recWorkRes.status, 201);
+
+        // Llamar GET /api/finance/summary aplica exactamente 3 * 9.03 = 27.09 y 2 * 3000 = 6000
+        const sumRec1 = JSON.parse((await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } })).body);
+        assert.strictEqual(sumRec1.accounts.find(a => a.id === mpAcc.id).saldo, 27.09);
+        assert.strictEqual(sumRec1.accounts.find(a => a.id === cashAcc.id).saldo, 6000);
+        assert.strictEqual(sumRec1.recurringAppliedCount, 5);
+
+        // Segunda llamada es 100% idempotente (0 nuevos abonos)
+        const sumRec2 = JSON.parse((await request({ port, reqPath: '/api/finance/summary', headers: { Cookie: adminCookie } })).body);
+        assert.strictEqual(sumRec2.accounts.find(a => a.id === mpAcc.id).saldo, 27.09);
+        assert.strictEqual(sumRec2.accounts.find(a => a.id === cashAcc.id).saldo, 6000);
+        assert.strictEqual(sumRec2.recurringAppliedCount, 0);
+
+        // Pausar regla diaria detiene futuros abonos
+        const pauseRes = await request({
+            port, method: 'PATCH', reqPath: `/api/finance/recurring-incomes/${recDailyId}/toggle`, headers: { Cookie: adminCookie },
+            body: { activo: false }
+        });
+        assert.strictEqual(pauseRes.status, 200);
+        assert.strictEqual(JSON.parse(pauseRes.body).activo, false);
+        const futureApply = await srv.applyDueRecurringFinanceIncomes({ userId: 1, todayIso: '2099-01-10' });
+        // Solo aplica la de trabajo que sigue activa (con tope seguro de 90)
+        const mpAfterPause = financeAccounts.find(a => a.id === mpAcc.id);
+        assert.strictEqual(Number(mpAfterPause.saldo), 27.09);
+        assert.ok(futureApply.appliedCount > 0);
+
+        // 6. Comparador de Saldo (POST /api/finance/reconcile)
+        // Fijar Nu exactamente en 10,000.00
+        await request({ port, method: 'PUT', reqPath: `/api/finance/accounts/${nuAcc.id}`, headers: { Cookie: adminCookie }, body: { saldo: 10000 } });
+
+        const reconUp = await request({
+            port, method: 'POST', reqPath: '/api/finance/reconcile', headers: { Cookie: adminCookie },
+            body: { cuenta_id: nuAcc.id, saldo_actual_real: 10128.45, fecha: initSum.today }
+        });
+        assert.strictEqual(reconUp.status, 200);
+        const upJson = JSON.parse(reconUp.body);
+        assert.strictEqual(upJson.previousBalance, 10000);
+        assert.strictEqual(upJson.newBalance, 10128.45);
+        assert.strictEqual(upJson.difference, 128.45);
+        assert.strictEqual(upJson.movementType, 'ingreso');
+        assert.strictEqual(upJson.movement.categoria, 'Rendimiento');
+
+        const reconDown = await request({
+            port, method: 'POST', reqPath: '/api/finance/reconcile', headers: { Cookie: adminCookie },
+            body: { cuenta_id: nuAcc.id, saldo_actual_real: 10100.00, fecha: initSum.today }
+        });
+        assert.strictEqual(reconDown.status, 200);
+        const downJson = JSON.parse(reconDown.body);
+        assert.strictEqual(downJson.difference, -28.45);
+        assert.strictEqual(downJson.movementType, 'gasto');
+
+        const reconSame = await request({
+            port, method: 'POST', reqPath: '/api/finance/reconcile', headers: { Cookie: adminCookie },
+            body: { cuenta_id: nuAcc.id, saldo_actual_real: 10100.00, fecha: initSum.today }
+        });
+        assert.strictEqual(reconSame.status, 200);
+        const sameJson = JSON.parse(reconSame.body);
+        assert.strictEqual(sameJson.difference, 0);
+        assert.strictEqual(sameJson.direction, 'none');
+        assert.strictEqual(sameJson.movement, null);
 
         const revAfter = JSON.parse((await request({ port, reqPath: '/api/sync/revisions', headers: { Cookie: adminCookie } })).body).revisions;
         assert.ok(revAfter.finance > revBefore.finance, 'La revisión SSE finance debe incrementarse tras escrituras');

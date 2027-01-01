@@ -376,6 +376,25 @@ CREATE TABLE IF NOT EXISTS FinanzasMovimientos (
     INDEX idx_fin_mov_user_fecha (usuario_id, fecha)
 );
 
+CREATE TABLE IF NOT EXISTS FinanzasIngresosPeriodicos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario_id INT NOT NULL DEFAULT 1,
+    cuenta_id INT NOT NULL,
+    titulo VARCHAR(120) NOT NULL,
+    monto DECIMAL(14, 2) NOT NULL,
+    frecuencia ENUM('diario','semanal','quincenal','mensual','cada_n_dias') NOT NULL DEFAULT 'diario',
+    intervalo_dias INT NULL DEFAULT NULL,
+    categoria VARCHAR(60) NOT NULL DEFAULT 'Rendimiento',
+    fecha_inicio DATE NOT NULL,
+    proxima_fecha DATE NOT NULL,
+    ultima_fecha_aplicada DATE NULL DEFAULT NULL,
+    activo TINYINT(1) NOT NULL DEFAULT 1,
+    notas VARCHAR(250) NULL,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_fin_rec_user_next (usuario_id, activo, proxima_fecha)
+);
+
 -- =========================================================================
 -- CONTROL DE REVISIONES EN TIEMPO REAL ENTRE SESIONES Y RÉPLICAS (SSE)
 -- =========================================================================

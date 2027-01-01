@@ -72,6 +72,8 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
     let financeGbmMovIdSeq = 1;
     const financeMovements = [];
     let financeMovIdSeq = 1;
+    const financeRecurringIncomes = [];
+    let financeRecurringIdSeq = 1;
     const syncRevisions = {
         mood: 1,
         sleep: 1,
@@ -848,6 +850,14 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     return finish(null, { affectedRows: 1 });
                 }
 
+                if (normalized.startsWith('DELETE FROM RegistrosWorkout WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = workoutInserts.findIndex((w) => w.id === Number(id) && w.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    workoutInserts.splice(idx, 1);
+                    return finish(null, { affectedRows: 1 });
+                }
+
                 if (normalized.startsWith('SELECT') && normalized.includes('FROM RegistrosWorkout') && normalized.includes('WHERE id = ? AND usuario_id = ?')) {
                     const [id, uid] = params;
                     const row = workoutInserts.find((w) => w.id === Number(id) && w.usuario_id === Number(uid));
@@ -1425,6 +1435,89 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
                     const rows = financeMovements
                         .filter((m) => m.usuario_id === uid)
                         .sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)) || b.id - a.id);
+                    return finish(null, rows.map((r) => ({ ...r })));
+                }
+
+                if (normalized.startsWith('INSERT INTO FinanzasIngresosPeriodicos')) {
+                    const row = {
+                        id: financeRecurringIdSeq++,
+                        usuario_id: Number(params[0]) || 1,
+                        cuenta_id: Number(params[1]),
+                        titulo: params[2],
+                        monto: String(params[3]),
+                        frecuencia: params[4] || 'diario',
+                        intervalo_dias: params[5] !== null && params[5] !== undefined ? Number(params[5]) : null,
+                        categoria: params[6] || 'Rendimiento',
+                        fecha_inicio: params[7],
+                        proxima_fecha: params[8],
+                        ultima_fecha_aplicada: null,
+                        activo: 1,
+                        notas: params[9] ?? null
+                    };
+                    financeRecurringIncomes.push(row);
+                    return finish(null, { insertId: row.id, affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasIngresosPeriodicos SET proxima_fecha = ?, ultima_fecha_aplicada = ? WHERE id = ? AND usuario_id = ?')) {
+                    const [prox, last, id, uid] = params;
+                    const row = financeRecurringIncomes.find((r) => r.id === Number(id) && r.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.proxima_fecha = prox;
+                    row.ultima_fecha_aplicada = last;
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasIngresosPeriodicos SET activo = ?, proxima_fecha = ? WHERE id = ? AND usuario_id = ?')) {
+                    const [act, prox, id, uid] = params;
+                    const row = financeRecurringIncomes.find((r) => r.id === Number(id) && r.usuario_id === Number(uid));
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.activo = Number(act) ? 1 : 0;
+                    row.proxima_fecha = prox;
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('UPDATE FinanzasIngresosPeriodicos SET cuenta_id = ?')) {
+                    const id = Number(params[9]);
+                    const uid = Number(params[10]);
+                    const row = financeRecurringIncomes.find((r) => r.id === id && r.usuario_id === uid);
+                    if (!row) return finish(null, { affectedRows: 0 });
+                    row.cuenta_id = Number(params[0]);
+                    row.titulo = params[1];
+                    row.monto = String(params[2]);
+                    row.frecuencia = params[3];
+                    row.intervalo_dias = params[4] !== null && params[4] !== undefined ? Number(params[4]) : null;
+                    row.categoria = params[5] || 'Rendimiento';
+                    row.fecha_inicio = params[6];
+                    row.proxima_fecha = params[7];
+                    row.notas = params[8] ?? null;
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('DELETE FROM FinanzasIngresosPeriodicos WHERE id = ? AND usuario_id = ?')) {
+                    const [id, uid] = params;
+                    const idx = financeRecurringIncomes.findIndex((r) => r.id === Number(id) && r.usuario_id === Number(uid));
+                    if (idx === -1) return finish(null, { affectedRows: 0 });
+                    financeRecurringIncomes.splice(idx, 1);
+                    return finish(null, { affectedRows: 1 });
+                }
+
+                if (normalized.startsWith('SELECT') && normalized.includes('FROM FinanzasIngresosPeriodicos')) {
+                    if (normalized.includes('WHERE id = ? AND usuario_id = ?')) {
+                        const [id, uid] = params;
+                        const row = financeRecurringIncomes.find((r) => r.id === Number(id) && r.usuario_id === Number(uid));
+                        return finish(null, row ? [{ ...row }] : []);
+                    }
+                    if (normalized.includes('WHERE usuario_id = ? AND activo = 1 AND proxima_fecha <= ?')) {
+                        const [uid, todayIso] = params;
+                        const rows = financeRecurringIncomes
+                            .filter((r) => r.usuario_id === Number(uid) && Number(r.activo) === 1 && String(r.proxima_fecha) <= String(todayIso))
+                            .sort((a, b) => String(a.proxima_fecha).localeCompare(String(b.proxima_fecha)) || a.id - b.id);
+                        return finish(null, rows.map((r) => ({ ...r })));
+                    }
+                    const uid = Number(params[0]);
+                    const rows = financeRecurringIncomes
+                        .filter((r) => r.usuario_id === uid)
+                        .sort((a, b) => Number(b.activo) - Number(a.activo) || String(a.proxima_fecha).localeCompare(String(b.proxima_fecha)) || a.id - b.id);
                     return finish(null, rows.map((r) => ({ ...r })));
                 }
 
@@ -10222,6 +10315,7 @@ describe('API y seguridad de server.js (pruebas de integración)', () => {
         financeGbmAssets,
         financeGbmMovements,
         financeMovements,
+        financeRecurringIncomes,
         userSettingsMap,
         reminderStatesMap,
         ROOT,
