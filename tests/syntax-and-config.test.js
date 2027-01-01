@@ -4628,4 +4628,85 @@ describe('Mejoras V5: Vista Unificada de Agenda, Rutina Fija, Carry-Over y Guía
         assert.ok(frontendJs.includes('videoFrame.appendChild(iframe);'));
         assert.ok(frontendJs.includes('embedBox.replaceChildren(videoFrame, toolbar, fallbackNode);'));
     });
+
+    it('Agenda Semanal ampliada: #agendaTipo completo, campos flexibles/comida/hábito, flexibleEntries en VM y paridad EN/ES', () => {
+        const indexHtml = readText('public/index.html');
+        const frontendJs = readText('public/frontend.js');
+        const i18nJs = readText('public/i18n.js');
+        const serverI18n = require('../lib/server-i18n');
+
+        // 1. #agendaTipo incluye las 7 opciones requeridas
+        const tipoStart = indexHtml.indexOf('id="agendaTipo"');
+        const tipoEnd = indexHtml.indexOf('</select>', tipoStart);
+        assert.ok(tipoStart > 0 && tipoEnd > tipoStart);
+        const tipoHtml = indexHtml.slice(tipoStart, tipoEnd);
+        for (const optVal of ['evento', 'tarea', 'meal', 'break', 'nap', 'workout', 'habit']) {
+            assert.ok(tipoHtml.includes(`value="${optVal}"`), `#agendaTipo debe incluir option value="${optVal}"`);
+        }
+
+        // 2. Controles dentro de #agendaModal
+        const modalStart = indexHtml.indexOf('id="agendaModal"');
+        const modalEnd = indexHtml.indexOf('id="e2eeKeyModal"', modalStart);
+        const modalHtml = indexHtml.slice(modalStart, modalEnd);
+        for (const reqId of ['agendaTaskFlexible', 'agendaMealSlot', 'agendaHabitFields', 'agendaHabitFlexible']) {
+            assert.ok(modalHtml.includes(`id="${reqId}"`), `Falta #${reqId} dentro de #agendaModal`);
+        }
+
+        // 3. VM test de normalizeAgendaFixedRoutineEntriesForDate -> flexibleEntries sin descartar hábitos flexibles
+        const fnStart = frontendJs.indexOf('function normalizeAgendaFixedRoutineEntriesForDate(');
+        const fnEnd = frontendJs.indexOf('\nfunction buildMidnightCrossPostponeToast(', fnStart);
+        assert.ok(fnStart > 0 && fnEnd > fnStart, 'Debe existir normalizeAgendaFixedRoutineEntriesForDate');
+        const vmSb = {
+            agendaState: {
+                showFixedRoutine: true,
+                workoutItems: [],
+                mealBreakItems: [],
+                carryOverMealBreaks: [],
+                carryOverHabits: [],
+                habitItems: [
+                    { id: 1, habito_id: 1, fecha: '2026-12-20', hora: null, duracion_min: 20, estado: 'programado', titulo: 'Leer' },
+                    { id: 2, habito_id: 2, fecha: '2026-12-20', hora: '08:30', duracion_min: 15, estado: 'en_progreso', titulo: 'Meditar' }
+                ]
+            },
+            tUi: (en) => en,
+            parseAgendaHhMmToMinutes: (hhmm) => {
+                const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm || '').slice(0, 5));
+                return m ? (Number(m[1]) * 60 + Number(m[2])) : null;
+            },
+            formatAgendaMinutesModClient: (min) => {
+                const mod = ((Math.round(Number(min) || 0) % 1440) + 1440) % 1440;
+                return `${String(Math.floor(mod / 60)).padStart(2, '0')}:${String(mod % 60).padStart(2, '0')}`;
+            }
+        };
+        vm.runInNewContext(`${frontendJs.slice(fnStart, fnEnd)}\nthis.__norm = normalizeAgendaFixedRoutineEntriesForDate;`, vmSb);
+        const resNorm = vmSb.__norm('2026-12-20', '2026-12-20');
+        assert.strictEqual(resNorm.flexibleEntries.length, 1, 'Hábito flexible sin hora debe ir en flexibleEntries');
+        assert.strictEqual(resNorm.flexibleEntries[0].titulo, 'Leer');
+        assert.strictEqual(resNorm.flexibleEntries[0].isFlexible, true);
+        assert.strictEqual(resNorm.dayRoutineEntries.length, 1, 'Hábito en_progreso debe ir en dayRoutineEntries');
+        assert.strictEqual(resNorm.dayRoutineEntries[0].titulo, 'Meditar');
+
+        // 4. renderAgendaBoard renderiza #agendaFlexibleSection respetando agendaHideCompleted
+        const renderStart = frontendJs.indexOf('function renderAgendaBoard(');
+        const renderEnd = frontendJs.indexOf('\nfunction captureAgendaScrollSnapshot(', renderStart);
+        const renderBody = frontendJs.slice(renderStart, renderEnd);
+        assert.ok(renderBody.includes('agendaFlexibleSection'), 'renderAgendaBoard debe renderizar #agendaFlexibleSection');
+        assert.ok(renderBody.includes('agenda-flexible-section'), 'renderAgendaBoard debe usar .agenda-flexible-section');
+        assert.ok(renderBody.includes('filterRenderableRoutine(rawFlexHabits)'), 'renderAgendaBoard debe respetar hideCompleted en hábitos flexibles');
+        assert.ok(renderBody.includes('flexibleRenderableItems'), 'renderAgendaBoard debe incluir tareas flexibles filtradas por hideCompleted');
+
+        // 5. Paridad EN/ES en public/i18n.js y lib/server-i18n.js
+        for (const pair of [
+            "['🍽️ Meal (Mandatory or Extra)', '🍽️ Comida (Obligatoria o Extra)']",
+            "['🏋️ Workout (Training)', '🏋️ Entrenamiento (Workout)']",
+            "['🌱 Habit (Fixed or Flexible)', '🌱 Hábito (Fijo o Flexible)']",
+            "['🕒 Flexible schedule (no fixed time)', '🕒 Horario flexible (sin hora fija)']",
+            "['🕒 Flexible Today (Anytime)', '🕒 Flexibles del día (Sin hora fija)']"
+        ]) {
+            assert.ok(i18nJs.includes(pair), `Falta par EN/ES en public/i18n.js: ${pair}`);
+        }
+        const enKeys = Object.keys(serverI18n.DICTIONARIES.en).sort();
+        const esKeys = Object.keys(serverI18n.DICTIONARIES.es).sort();
+        assert.deepStrictEqual(enKeys, esKeys, 'lib/server-i18n.js debe mantener paridad exacta EN/ES');
+    });
 });
